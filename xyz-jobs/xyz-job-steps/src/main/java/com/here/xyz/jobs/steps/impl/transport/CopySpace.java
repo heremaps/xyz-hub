@@ -29,6 +29,8 @@ import static com.here.xyz.util.db.pg.LazySpaceTables.Profile.FULL;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonView;
 import com.here.xyz.events.PropertiesQuery;
+import com.here.xyz.jobs.JobClientInfo;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.models.filters.SpatialFilter;
 import com.here.xyz.jobs.steps.execution.StepException;
 import com.here.xyz.jobs.steps.execution.db.Database;
@@ -92,6 +94,9 @@ public class CopySpace extends SpaceBasedStep<CopySpace> {
   private int estimatedSeconds = -1;
   @JsonView({Internal.class, Static.class}) //TODO: Remove static
   private long targetVersion = 0;
+  //The max version H of the target space at submit, -1 if unknown
+  @JsonView({Internal.class, Static.class})
+  private long targetMaxSpaceVersion = -1;
   //The source params in which never written lazy levels read from the empty-space template, set by #execute()
   @JsonIgnore
   private Map<String, Object> readableSourceParams;
@@ -188,6 +193,19 @@ public class CopySpace extends SpaceBasedStep<CopySpace> {
  }
 
 
+  public long getTargetMaxSpaceVersion() {
+    return targetMaxSpaceVersion;
+  }
+
+  public void setTargetMaxSpaceVersion(long targetMaxSpaceVersion) {
+    this.targetMaxSpaceVersion = targetMaxSpaceVersion;
+  }
+
+  public CopySpace withTargetMaxSpaceVersion(long targetMaxSpaceVersion) {
+    setTargetMaxSpaceVersion(targetMaxSpaceVersion);
+    return this;
+  }
+
   private long getTargetVersion() {
     return targetVersion;
   }
@@ -255,6 +273,53 @@ public class CopySpace extends SpaceBasedStep<CopySpace> {
   @Override
   public String getDescription() {
     return "Copy space " + getSpaceId() + " to space " + getTargetSpaceId();
+  }
+
+  /**
+   * Loads the max version H of the target, unless it was set already (e.g., by a compiler), and resolves the source ref to a
+   * version, if the source keeps a history. Never fails because of that: on an error, H stays unknown or the ref stays as it is.
+   */
+  @Override
+  public void prepare(String owner, JobClientInfo ownerAuth) throws ValidationException {
+    super.prepare(owner, ownerAuth);
+    if (targetMaxSpaceVersion < 0 && getTargetSpaceId() != null)
+      targetMaxSpaceVersion = loadMaxSpaceVersionOrUnknown(getTargetSpaceId());
+    resolveSourceVersionRef();
+  }
+
+  private void resolveSourceVersionRef() {
+    Ref ref = sourceVersionRef == null ? new Ref(Ref.HEAD) : sourceVersionRef;
+    try {
+      /*
+      Without history, the ref stays symbolic: a numeric ref on a space with versionsToKeep <= 1 makes the query require the version
+      to be the max version, so the copy would return no rows after any write between submit and execution.
+       */
+      if (space().getVersionsToKeep() > 1 && !ref.isOnlyNumeric())
+        sourceVersionRef = hubWebClient().resolveRef(getSpaceId(), space().getExtension() != null ? EXTENSION : null, ref);
+    }
+    catch (WebClientException | RuntimeException e) {
+      logger.warn("[{}] Unable to resolve the source ref \"{}\" of {}, keeping it: {}", getGlobalStepId(), ref, getSpaceId(),
+          e.getMessage());
+    }
+  }
+
+  /**
+   * Reads the source at the source ref (SNAPSHOT for a numeric ref, LIVE otherwise) with context EXTENSION, so no base is claimed,
+   * and writes versions above H into the target (EXCLUSIVE(H), or STRUCTURAL for a lazy target or a target without history).
+   * Nested composites, as source or as target, get no claims.
+   */
+  @Override
+  public List<Claim> declareClaims() {
+    try {
+      if (isNestedComposite(space()) || isNestedComposite(targetSpace()))
+        return null;
+      if (targetMaxSpaceVersion < 0)
+        throw new IllegalStateException("The max version of " + getTargetSpaceId() + " is unknown.");
+      return List.of(readClaim(space(), sourceVersionRef), writeClaim(targetSpace(), targetMaxSpaceVersion));
+    }
+    catch (WebClientException e) {
+      throw new IllegalStateException("Unable to declare the claims of the copy of " + getSpaceId() + " to " + getTargetSpaceId(), e);
+    }
   }
 
   @Override
@@ -487,8 +552,10 @@ public class CopySpace extends SpaceBasedStep<CopySpace> {
       return new SQLQuery("geo");
   }
 
-  private SQLQuery buildCopyContentQuery(int threadCount, int threadId) throws WebClientException, QueryBuildingException,
+  SQLQuery buildCopyContentQuery(int threadCount, int threadId) throws WebClientException, QueryBuildingException,
       TooManyResourcesClaimed {
+    if (readableSourceParams == null)
+      readableSourceParams = resolveReadableSpaceParamsOrFail(space());
 
     Database db = !isRemoteCopy()
         ? loadDatabase(space().getStorage().getId(), WRITER)

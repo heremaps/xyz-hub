@@ -35,6 +35,7 @@ import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonView;
 import com.here.xyz.events.ContextAwareEvent.SpaceContext;
 import com.here.xyz.jobs.steps.Config;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.execution.StepException;
 import com.here.xyz.jobs.steps.execution.db.Database;
 import com.here.xyz.jobs.steps.execution.db.Database.DatabaseRole;
@@ -417,8 +418,63 @@ public abstract class SpaceBasedStep<T extends SpaceBasedStep> extends DatabaseB
    * one extension level. See {@link #superSpace()} for why that matters.
    */
   protected boolean isNestedComposite() throws WebClientException {
-    Space superSpace = superSpace();
+    return isNestedComposite(space());
+  }
+
+  /**
+   * Whether the provided space extends a space which is itself a composite space. See {@link #isNestedComposite()}.
+   */
+  protected boolean isNestedComposite(Space space) throws WebClientException {
+    Space superSpace = resolveExtendedSpace(space);
     return superSpace != null && superSpace.getExtension() != null;
+  }
+
+  /*
+  Claim helpers for the declarations of the subclasses (see Step#declareClaims()). The resource key of a space is its ID.
+   */
+
+  /**
+   * The claim of a step that writes new versions above H into the provided space: EXCLUSIVE(H) if the space keeps a history and
+   * is not lazy, otherwise STRUCTURAL.
+   */
+  protected final Claim writeClaim(Space space, long h) {
+    return space.getVersionsToKeep() > 1 && !isLazy(space)
+        ? Claim.exclusive(space.getId(), h, space.getVersionsToKeep())
+        : Claim.structural(space.getId());
+  }
+
+  /**
+   * The claim of a step that reads the provided space at the provided ref: SNAPSHOT at the (end) version for a numeric ref,
+   * otherwise LIVE, because a symbolic ref reads HEAD.
+   */
+  protected final Claim readClaim(Space space, Ref ref) {
+    return ref != null && ref.isOnlyNumeric()
+        ? Claim.snapshot(space.getId(), endVersion(ref), space.getVersionsToKeep())
+        : Claim.live(space.getId());
+  }
+
+  /**
+   * @return The version of a numeric single-version ref, or the end version of a numeric range
+   */
+  protected static long endVersion(Ref ref) {
+    return ref.isRange() ? ref.getEnd().getVersion() : ref.getVersion();
+  }
+
+  /**
+   * Loads the max version of the provided space from its fast statistics, for the H of a write claim at submit.
+   * Never throws: on any error, it logs a warning and returns -1 (unknown), so that the submission does not fail because of the
+   * access plan.
+   */
+  protected final long loadMaxSpaceVersionOrUnknown(String spaceId) {
+    try {
+      SpaceContext statisticsContext = space(spaceId).getExtension() != null ? SpaceContext.EXTENSION : null;
+      return loadSpaceStatistics(spaceId, statisticsContext, true).getMaxVersion().getValue();
+    }
+    catch (WebClientException | RuntimeException e) {
+      logger.warn("[{}] Unable to load the max version of space {}, the job gets no access plan: {}", getGlobalStepId(), spaceId,
+          e.getMessage());
+      return -1;
+    }
   }
 
   /*

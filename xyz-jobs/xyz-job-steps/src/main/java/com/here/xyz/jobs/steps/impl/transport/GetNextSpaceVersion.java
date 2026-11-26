@@ -25,11 +25,15 @@ import static com.here.xyz.jobs.steps.impl.SpaceBasedStep.LogPhase.STEP_EXECUTE;
 import static com.here.xyz.jobs.steps.impl.SpaceBasedStep.LogPhase.STEP_RESUME;
 import static com.here.xyz.util.db.pg.LazySpaceTables.Profile.FULL;
 
+import com.fasterxml.jackson.annotation.JsonView;
+import com.here.xyz.jobs.JobClientInfo;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.impl.SpaceBasedStep;
 import com.here.xyz.jobs.steps.outputs.CreatedVersion;
 import com.here.xyz.jobs.steps.resources.Load;
 import com.here.xyz.jobs.steps.resources.TooManyResourcesClaimed;
 import com.here.xyz.util.db.SQLQuery;
+import com.here.xyz.util.service.BaseHttpServerVerticle.ValidationException;
 import com.here.xyz.util.web.XyzWebClient;
 import java.sql.SQLException;
 import java.util.List;
@@ -40,8 +44,53 @@ public class GetNextSpaceVersion<T extends GetNextSpaceVersion> extends SpaceBas
   private static final Logger logger = LogManager.getLogger();
   public static final String VERSION = "version";
 
+  //The max version H of the space at submit, -1 if unknown
+  @JsonView({Internal.class, Static.class})
+  private long maxSpaceVersion = -1;
+
   {
     setOutputSets(List.of(new OutputSet(VERSION, SYSTEM, true)));
+  }
+
+  public long getMaxSpaceVersion() {
+    return maxSpaceVersion;
+  }
+
+  public void setMaxSpaceVersion(long maxSpaceVersion) {
+    this.maxSpaceVersion = maxSpaceVersion;
+  }
+
+  public T withMaxSpaceVersion(long maxSpaceVersion) {
+    setMaxSpaceVersion(maxSpaceVersion);
+    return (T) this;
+  }
+
+  /**
+   * Loads the max version H of the space, unless it was set already (e.g., by a compiler). Never fails because of that.
+   */
+  @Override
+  public void prepare(String owner, JobClientInfo ownerAuth) throws ValidationException {
+    super.prepare(owner, ownerAuth);
+    if (maxSpaceVersion < 0)
+      maxSpaceVersion = loadMaxSpaceVersionOrUnknown(getSpaceId());
+  }
+
+  /**
+   * Takes the next version above H: EXCLUSIVE(H), or STRUCTURAL for a lazy space or a space without history.
+   * Subclasses (e.g., {@link CopySpacePre}) stay undeclared unless they override this method themselves.
+   */
+  @Override
+  public List<Claim> declareClaims() {
+    try {
+      if (isNestedComposite())
+        return null;
+      if (maxSpaceVersion < 0)
+        throw new IllegalStateException("The max version of " + getSpaceId() + " is unknown.");
+      return List.of(writeClaim(space(), maxSpaceVersion));
+    }
+    catch (XyzWebClient.WebClientException e) {
+      throw new IllegalStateException("Unable to declare the claims of the version step of " + getSpaceId(), e);
+    }
   }
 
   @Override

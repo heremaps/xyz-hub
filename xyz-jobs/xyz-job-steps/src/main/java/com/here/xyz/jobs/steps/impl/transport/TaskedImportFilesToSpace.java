@@ -39,6 +39,7 @@ import com.here.xyz.events.ContextAwareEvent;
 import com.here.xyz.events.UpdateStrategy;
 import com.here.xyz.jobs.steps.Config;
 import com.here.xyz.jobs.steps.S3DataFile;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.execution.StepException;
 import com.here.xyz.jobs.steps.impl.tools.ResourceAndTimeCalculator;
 import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.ImportInput;
@@ -429,6 +430,35 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
       infoLog(JOB_EXECUTOR,  "Calculated estimatedSeconds: "+estimatedSeconds );
     }
     return estimatedSeconds;
+  }
+
+  /**
+   * An import with the feature writer (also in express mode) writes versions above the max version H of the target
+   * (EXCLUSIVE(H), or STRUCTURAL for a lazy target or a target without history). An import into an empty layer is STRUCTURAL.
+   * A composite target with context DEFAULT also reads its base: SNAPSHOT at the bound base version, or LIVE if the base is not bound.
+   * With context EXTENSION, no base is read. Nested composites get no claims.
+   */
+  @Override
+  public List<Claim> declareClaims() {
+    try {
+      if (isNestedComposite())
+        return null;
+      if (maxSpaceVersion < 0)
+        throw new IllegalStateException("The max version of " + getSpaceId() + " is unknown.");
+
+      List<Claim> claims = new ArrayList<>();
+      claims.add(useFeatureWriter() ? writeClaim(space(), maxSpaceVersion) : Claim.structural(getSpaceId()));
+      if (space().getExtension() != null && getContext() != EXTENSION) {
+        Space base = superSpace();
+        claims.add(boundBaseVersion != null
+            ? Claim.snapshot(base.getId(), boundBaseVersion, base.getVersionsToKeep())
+            : Claim.live(base.getId()));
+      }
+      return claims;
+    }
+    catch (WebClientException e) {
+      throw new IllegalStateException("Unable to declare the claims of the import into " + getSpaceId(), e);
+    }
   }
 
   @Override

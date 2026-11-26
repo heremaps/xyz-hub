@@ -25,6 +25,8 @@ import static com.here.xyz.jobs.steps.impl.SpaceBasedStep.LogPhase.STEP_EXECUTE;
 import static com.here.xyz.jobs.steps.impl.SpaceBasedStep.LogPhase.STEP_RESUME;
 
 import com.fasterxml.jackson.annotation.JsonView;
+import com.here.xyz.jobs.JobClientInfo;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.impl.SpaceBasedStep;
 import com.here.xyz.jobs.steps.inputs.InputFromOutput;
 import com.here.xyz.jobs.steps.outputs.CreatedVersion;
@@ -33,6 +35,7 @@ import com.here.xyz.jobs.steps.resources.IOResource;
 import com.here.xyz.jobs.steps.resources.Load;
 import com.here.xyz.jobs.steps.resources.TooManyResourcesClaimed;
 import com.here.xyz.util.db.SQLQuery;
+import com.here.xyz.util.service.BaseHttpServerVerticle.ValidationException;
 import com.here.xyz.util.service.Core;
 import com.here.xyz.util.web.XyzWebClient.ErrorResponseException;
 import com.here.xyz.util.web.XyzWebClient.WebClientException;
@@ -59,6 +62,10 @@ public class CopySpacePost extends SpaceBasedStep<CopySpacePost> {
 
   @JsonView({Internal.class, Static.class})
   private long copiedByteSize = 0;
+
+  //The max version H of the target space at submit, -1 if unknown
+  @JsonView({Internal.class, Static.class})
+  private long maxSpaceVersion = -1;
 
   {
     setOutputSets(List.of(new OutputSet(STATISTICS, USER, true)));
@@ -91,6 +98,47 @@ public class CopySpacePost extends SpaceBasedStep<CopySpacePost> {
 
   public void setCopiedByteSize(long copiedByteSize) {
     this.copiedByteSize = copiedByteSize;
+  }
+
+  public long getMaxSpaceVersion() {
+    return maxSpaceVersion;
+  }
+
+  public void setMaxSpaceVersion(long maxSpaceVersion) {
+    this.maxSpaceVersion = maxSpaceVersion;
+  }
+
+  public CopySpacePost withMaxSpaceVersion(long maxSpaceVersion) {
+    setMaxSpaceVersion(maxSpaceVersion);
+    return this;
+  }
+
+  /**
+   * Loads the max version H of the space, unless it was set already (e.g., by a compiler). Never fails because of that.
+   */
+  @Override
+  public void prepare(String owner, JobClientInfo ownerAuth) throws ValidationException {
+    super.prepare(owner, ownerAuth);
+    if (maxSpaceVersion < 0)
+      maxSpaceVersion = loadMaxSpaceVersionOrUnknown(getSpaceId());
+  }
+
+  /**
+   * Reads the version the copy wrote above H and updates the space: EXCLUSIVE(H), or STRUCTURAL for a lazy space or a space without
+   * history.
+   */
+  @Override
+  public List<Claim> declareClaims() {
+    try {
+      if (isNestedComposite())
+        return null;
+      if (maxSpaceVersion < 0)
+        throw new IllegalStateException("The max version of " + getSpaceId() + " is unknown.");
+      return List.of(writeClaim(space(), maxSpaceVersion));
+    }
+    catch (WebClientException e) {
+      throw new IllegalStateException("Unable to declare the claims of the copy post-step of " + getSpaceId(), e);
+    }
   }
 
   public CopySpacePost withSkipCounts(boolean skipCounts)

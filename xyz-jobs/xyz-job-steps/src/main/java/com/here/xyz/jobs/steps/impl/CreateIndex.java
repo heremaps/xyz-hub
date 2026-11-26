@@ -20,6 +20,7 @@
 package com.here.xyz.jobs.steps.impl;
 
 import com.fasterxml.jackson.annotation.JsonView;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.execution.StepException;
 import com.here.xyz.jobs.steps.impl.tools.ResourceAndTimeCalculator;
 import com.here.xyz.jobs.steps.resources.Load;
@@ -51,6 +52,14 @@ public class CreateIndex extends SpaceBasedStep<CreateIndex> {
   //Whether the last execution started no query, because the space has no table yet
   @JsonView({Internal.class, Static.class})
   private boolean skippedNeverMaterialized = false;
+
+  /**
+   * Changes the space's table in a way that is not bound to versions.
+   */
+  @Override
+  public List<Claim> declareClaims() {
+    return List.of(Claim.structural(getSpaceId()));
+  }
 
   @Override
   public List<Load> getNeededResources() {
