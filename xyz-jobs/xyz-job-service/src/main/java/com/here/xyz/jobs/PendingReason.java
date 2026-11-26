@@ -29,6 +29,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonInclude.Include;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonView;
 import com.here.xyz.XyzSerializable;
 import com.here.xyz.jobs.steps.claims.ClaimMode;
 import com.here.xyz.jobs.steps.execution.JobExecutor.ResourceConflict;
@@ -40,19 +41,33 @@ import java.util.Objects;
  * The kind and the modes are stored as strings, so that a value which is unknown to this code version never makes a stored job
  * undeserializable.
  * </p>
+ * <p>
+ * The {@link #getExecutionResource() execution resource} and the {@link #getBlockingJobId() blocking job} are stored and shown by
+ * the admin API, but not by the public API: an execution resource names internals such as a database, and the blocking job can
+ * belong to another owner.
+ * </p>
  */
 @JsonInclude(Include.NON_NULL)
 @JsonIgnoreProperties(ignoreUnknown = true)
 public final class PendingReason implements XyzSerializable {
+  /**
+   * The {@link #getResource() resource} of every {@link Kind#VIRTUAL_UNITS} reason, which does not name the execution resource
+   */
+  public static final String EXECUTION_RESOURCE = "EXECUTION_RESOURCE";
+
   @JsonProperty
   private String kind;
   @JsonProperty
   private String resource;
   @JsonProperty
+  @JsonView({Internal.class, Static.class})
+  private String executionResource;
+  @JsonProperty
   private String ownMode;
   @JsonProperty
   private String otherMode;
   @JsonProperty
+  @JsonView({Internal.class, Static.class})
   private String blockingJobId;
   @JsonProperty
   private int otherBlockers;
@@ -73,9 +88,11 @@ public final class PendingReason implements XyzSerializable {
   //Only needed for deserialization purposes
   private PendingReason() {}
 
-  private PendingReason(Kind kind, String resource, ClaimMode ownMode, ClaimMode otherMode, String blockingJobId, int otherBlockers) {
+  private PendingReason(Kind kind, String resource, String executionResource, ClaimMode ownMode, ClaimMode otherMode,
+      String blockingJobId, int otherBlockers) {
     this.kind = kind.name();
     this.resource = resource;
+    this.executionResource = executionResource;
     this.ownMode = ownMode == null ? null : ownMode.name();
     this.otherMode = otherMode == null ? null : otherMode.name();
     this.blockingJobId = blockingJobId;
@@ -101,15 +118,16 @@ public final class PendingReason implements XyzSerializable {
   }
 
   private static PendingReason conflict(Kind kind, ResourceConflict conflict, String blockingJobId, int otherBlockers) {
-    return conflict == null ? new PendingReason(kind, null, null, null, blockingJobId, otherBlockers)
-        : new PendingReason(kind, conflict.resourceKey(), conflict.ownMode(), conflict.otherMode(), blockingJobId, otherBlockers);
+    return conflict == null ? new PendingReason(kind, null, null, null, null, blockingJobId, otherBlockers)
+        : new PendingReason(kind, conflict.resourceKey(), null, conflict.ownMode(), conflict.otherMode(), blockingJobId, otherBlockers);
   }
 
   /**
-   * @param resource The execution resource without enough free virtual units
+   * @param executionResource The execution resource without enough free virtual units, its {@link #getResource() resource} is
+   *  {@link #EXECUTION_RESOURCE}
    */
-  public static PendingReason virtualUnits(String resource) {
-    return new PendingReason(VIRTUAL_UNITS, resource, null, null, null, 0);
+  public static PendingReason virtualUnits(String executionResource) {
+    return new PendingReason(VIRTUAL_UNITS, EXECUTION_RESOURCE, executionResource, null, null, null, 0);
   }
 
   /**
@@ -117,11 +135,11 @@ public final class PendingReason implements XyzSerializable {
    * @param otherBlockers The number of further RUNNING jobs that match an execution policy of the job
    */
   public static PendingReason policy(String blockingJobId, int otherBlockers) {
-    return new PendingReason(POLICY, null, null, null, blockingJobId, otherBlockers);
+    return new PendingReason(POLICY, null, null, null, null, blockingJobId, otherBlockers);
   }
 
   public static PendingReason paused() {
-    return new PendingReason(PAUSED, null, null, null, null, 0);
+    return new PendingReason(PAUSED, null, null, null, null, null, 0);
   }
 
   /**
@@ -131,8 +149,21 @@ public final class PendingReason implements XyzSerializable {
     return kind;
   }
 
+  /**
+   * @return The resource the job waits for, if the reason concerns one resource: the conflicting resource key, or
+   *  {@link #EXECUTION_RESOURCE} for {@link Kind#VIRTUAL_UNITS}
+   */
   public String getResource() {
     return resource;
+  }
+
+  /**
+   * Only stored and shown by the admin API, see {@link PendingReason}.
+   *
+   * @return The execution resource without enough free virtual units, if the kind is {@link Kind#VIRTUAL_UNITS}
+   */
+  public String getExecutionResource() {
+    return executionResource;
   }
 
   public String getOwnMode() {
@@ -143,6 +174,11 @@ public final class PendingReason implements XyzSerializable {
     return otherMode;
   }
 
+  /**
+   * Only stored and shown by the admin API, see {@link PendingReason}.
+   *
+   * @return The ID of the job that blocks the job, the oldest one if several jobs block it
+   */
   public String getBlockingJobId() {
     return blockingJobId;
   }
@@ -158,19 +194,21 @@ public final class PendingReason implements XyzSerializable {
     if (!(o instanceof PendingReason other))
       return false;
     return otherBlockers == other.otherBlockers && Objects.equals(kind, other.kind) && Objects.equals(resource, other.resource)
-        && Objects.equals(ownMode, other.ownMode) && Objects.equals(otherMode, other.otherMode)
-        && Objects.equals(blockingJobId, other.blockingJobId);
+        && Objects.equals(executionResource, other.executionResource) && Objects.equals(ownMode, other.ownMode)
+        && Objects.equals(otherMode, other.otherMode) && Objects.equals(blockingJobId, other.blockingJobId);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(kind, resource, ownMode, otherMode, blockingJobId, otherBlockers);
+    return Objects.hash(kind, resource, executionResource, ownMode, otherMode, blockingJobId, otherBlockers);
   }
 
   @Override
   public String toString() {
     StringBuilder sb = new StringBuilder(String.valueOf(kind));
-    if (resource != null)
+    if (executionResource != null)
+      sb.append(" on ").append(executionResource);
+    else if (resource != null)
       sb.append(" on ").append(resource);
     if (ownMode != null || otherMode != null)
       sb.append(" (own mode ").append(ownMode).append(", other mode ").append(otherMode).append(")");

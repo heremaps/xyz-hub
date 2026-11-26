@@ -231,7 +231,9 @@ public class PendingReasonTest {
         return "some-resource";
       }
     };
-    assertEquals("some-resource", PendingReason.virtualUnits(String.valueOf(resource)).getResource());
+    PendingReason reason = PendingReason.virtualUnits(String.valueOf(resource));
+    assertEquals("some-resource", reason.getExecutionResource());
+    assertEquals(PendingReason.EXECUTION_RESOURCE, reason.getResource());
   }
 
   private static void assertReason(Kind kind, String resource, String ownMode, String otherMode, String blockingJobId,
