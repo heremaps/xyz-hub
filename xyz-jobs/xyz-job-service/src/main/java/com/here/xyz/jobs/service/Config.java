@@ -103,6 +103,13 @@ public class Config extends com.here.xyz.jobs.steps.Config {
   public boolean PARALLEL_STEPS_SUPPORTED = true;
 
   /**
+   * Whether the scheduler compares the access plans of two jobs instead of their resource keys to decide whether they may run
+   * in parallel. The access plans are only compared if both jobs have a supported plan, otherwise the resource keys are compared.
+   * The access plans are computed and stored at submit also while this is disabled.
+   */
+  public boolean VERSION_AWARE_CONFLICT_CHECK_ENABLED = false;
+
+  /**
    * A string that contains the full qualified class names of Job plugins, separated by comma
    */
   public String JOB_PLUGINS;

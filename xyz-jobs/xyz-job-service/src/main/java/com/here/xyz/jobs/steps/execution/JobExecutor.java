@@ -35,8 +35,11 @@ import com.here.xyz.XyzSerializable;
 import com.here.xyz.jobs.Job;
 import com.here.xyz.jobs.RuntimeInfo.State;
 import com.here.xyz.jobs.config.JobConfigClient;
+import com.here.xyz.jobs.service.Config;
 import com.here.xyz.jobs.steps.Step;
 import com.here.xyz.jobs.steps.StepGraph;
+import com.here.xyz.jobs.steps.claims.AccessPlan;
+import com.here.xyz.jobs.steps.claims.ClaimMode;
 import com.here.xyz.jobs.steps.inputs.ModelBasedInput;
 import com.here.xyz.jobs.steps.resources.ResourcesRegistry;
 import com.here.xyz.util.service.Core;
@@ -482,8 +485,8 @@ public abstract class JobExecutor implements Initializable {
 
   /**
    * Returns the PENDING jobs that are older than the given job and conflict with it on at least one resource.
-   * See {@link #resourcesConflict(Job, Job)} for the conflict semantics. Only the jobs' IDs, creation times and
-   * resource keys are read, so the pending jobs do not need to have their steps loaded.
+   * See {@link #resourcesConflict(Job, Job)} for the conflict semantics. Only the jobs' IDs, creation times,
+   * resource keys and access plans are read, so the pending jobs do not need to have their steps loaded.
    *
    * @param job The job to be checked
    * @param pendingJobs The PENDING jobs sharing at least one resource key with the job
@@ -499,30 +502,73 @@ public abstract class JobExecutor implements Initializable {
   }
 
   /**
-   * Checks whether two jobs must not run in parallel, because they share at least one resource.
+   * Checks whether two jobs must not run in parallel, see {@link #findResourceConflict(Job, Job)}.
+   *
+   * @return true, if the jobs must not run in parallel
+   */
+  static boolean resourcesConflict(Job job, Job otherJob) {
+    return findResourceConflict(job, otherJob) != null;
+  }
+
+  /**
+   * Finds the resource because of which two jobs must not run in parallel.
    * <p>
+   * If the version-aware conflict check is enabled ({@link Config#VERSION_AWARE_CONFLICT_CHECK_ENABLED}) and both jobs have a
+   * supported access plan, the claims of both plans on their shared resources are compared, see {@link AccessPlan#findConflict}.
+   * <p>
+   * Otherwise, the resource keys of both jobs are compared:
    * A shared non-base resource is always a conflict.
    * A shared base resource (e.g., a global layer extended by composite layers) is only a conflict, if it is the primary
    * resource ({@link Job#getResourceKey()}) of at least one of both jobs. If both jobs only inherit it (e.g., jobs on two
    * different composite layers extending the same base layer), they may run in parallel.
    *
-   * @return true, if the jobs must not run in parallel
+   * @return The first conflicting resource in sorted order, or null if the jobs may run in parallel
    */
-  static boolean resourcesConflict(Job job, Job otherJob) {
+  static ResourceConflict findResourceConflict(Job job, Job otherJob) {
+    AccessPlan accessPlan = job.getAccessPlan();
+    AccessPlan otherAccessPlan = otherJob.getAccessPlan();
+    if (isVersionAwareConflictCheckEnabled() && accessPlan != null && accessPlan.isSupported()
+        && otherAccessPlan != null && otherAccessPlan.isSupported()) {
+      AccessPlan.Conflict conflict = accessPlan.findConflict(otherAccessPlan);
+      return conflict == null ? null
+          : new ResourceConflict(conflict.resourceKey(), conflict.own().getClaimMode(), conflict.other().getClaimMode());
+    }
+    return findResourceKeyConflict(job, otherJob);
+  }
+
+  private static ResourceConflict findResourceKeyConflict(Job job, Job otherJob) {
     Set<String> resourceKeys = job.getResourceKeys();
     Set<String> otherResourceKeys = otherJob.getResourceKeys();
     if (resourceKeys == null || otherResourceKeys == null)
-      return false;
-
+      return null;
     String primaryResourceKey = job.getResourceKey();
     String otherPrimaryResourceKey = otherJob.getResourceKey();
-
     return resourceKeys.stream()
         .filter(otherResourceKeys::contains)
-        .anyMatch(sharedResourceKey -> !isBaseResource(sharedResourceKey)
+        .filter(sharedResourceKey -> !isBaseResource(sharedResourceKey)
             || sharedResourceKey.equals(primaryResourceKey)
-            || sharedResourceKey.equals(otherPrimaryResourceKey));
+            || sharedResourceKey.equals(otherPrimaryResourceKey))
+        .sorted()
+        .findFirst()
+        .map(sharedResourceKey -> new ResourceConflict(sharedResourceKey, null, null))
+        .orElse(null);
   }
+
+  /**
+   * @return Whether the scheduler compares the access plans of jobs, see {@link Config#VERSION_AWARE_CONFLICT_CHECK_ENABLED}
+   */
+  public static boolean isVersionAwareConflictCheckEnabled() {
+    return Config.instance != null && Config.instance.VERSION_AWARE_CONFLICT_CHECK_ENABLED;
+  }
+
+  /**
+   * A resource because of which two jobs must not run in parallel.
+   *
+   * @param resourceKey The key of the resource
+   * @param ownMode The mode of the claim of the checked job on the resource, null if the resource keys were compared
+   * @param otherMode The mode of the claim of the other job on the resource, null if the resource keys were compared
+   */
+  public record ResourceConflict(String resourceKey, ClaimMode ownMode, ClaimMode otherMode) {}
 
   private static boolean isBaseResource(String resourceKey) {
     //TODO: Remove this hotfix, once the base resource-keys were separated from the rest of the resource-keys
