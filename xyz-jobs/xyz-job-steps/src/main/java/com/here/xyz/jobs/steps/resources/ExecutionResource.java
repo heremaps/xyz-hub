@@ -58,6 +58,11 @@ public abstract class ExecutionResource {
   protected abstract String getId();
 
   @Override
+  public String toString() {
+    return getId();
+  }
+
+  @Override
   public int hashCode() {
     return getId().hashCode();
   }

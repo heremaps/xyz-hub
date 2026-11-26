@@ -26,9 +26,12 @@ import static com.here.xyz.jobs.RuntimeInfo.State.PENDING;
 import static com.here.xyz.jobs.RuntimeInfo.State.RUNNING;
 import static com.here.xyz.jobs.RuntimeInfo.State.SUBMITTED;
 import static com.here.xyz.jobs.RuntimeInfo.State.SUCCEEDED;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.EXCLUSIVE;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.LIVE;
 import static com.here.xyz.util.Random.randomAlpha;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -38,6 +41,7 @@ import com.amazonaws.services.dynamodbv2.document.spec.UpdateItemSpec;
 import com.here.xyz.XyzSerializable;
 import com.here.xyz.XyzSerializable.Static;
 import com.here.xyz.jobs.Job;
+import com.here.xyz.jobs.PendingReason;
 import com.here.xyz.jobs.RuntimeInfo.State;
 import com.here.xyz.jobs.RuntimeStatus;
 import com.here.xyz.jobs.config.JobConfigClient.FilteredValues;
@@ -48,6 +52,7 @@ import com.here.xyz.jobs.service.Config;
 import com.here.xyz.jobs.steps.Step;
 import com.here.xyz.jobs.steps.StepGraph;
 import com.here.xyz.jobs.steps.execution.JobExecutor;
+import com.here.xyz.jobs.steps.execution.JobExecutor.ResourceConflict;
 import com.here.xyz.jobs.steps.execution.fusion.SimpleTestStep;
 import com.here.xyz.util.service.Core;
 import com.here.xyz.util.service.aws.dynamo.DynamoClient;
@@ -283,6 +288,49 @@ public class DynamoJobConfigClientIT {
 
     assertTrue(JobConfigClient.isStateConflict(conflict), "Unexpected error: " + conflict);
     assertEquals(SUBMITTED, await(client.loadJob(job.getId())).getStatus().getState());
+  }
+
+  @Test
+  public void updatePendingReasonOnlyWritesTheReason() throws Exception {
+    Job job = storeJobForConditions("_pendingReason", PENDING, PENDING);
+    Map<String, Object> statusBefore = rawStatus(job.getId());
+    PendingReason reason = PendingReason.runningConflict(new ResourceConflict(PREFIX + "-conditions", EXCLUSIVE, LIVE),
+        PREFIX + "_blocker", 1);
+
+    await(client.updatePendingReason(job, reason));
+
+    Map<String, Object> statusAfter = rawStatus(job.getId());
+    assertEquals(statusBefore.get("updatedAt"), statusAfter.get("updatedAt"), "The update time of the status must not change");
+    assertEquals(statusBefore.get("state"), statusAfter.get("state"));
+    assertEquals(Set.of("kind", "resource", "ownMode", "otherMode", "blockingJobId", "otherBlockers"),
+        ((Map<String, Object>) statusAfter.get("pendingReason")).keySet());
+    assertEquals(reason, await(client.loadJob(job.getId())).getStatus().getPendingReason());
+
+    //null removes the reason
+    await(client.updatePendingReason(job, null));
+    Map<String, Object> statusAfterRemoval = rawStatus(job.getId());
+    assertFalse(statusAfterRemoval.containsKey("pendingReason"));
+    assertEquals(statusBefore.get("updatedAt"), statusAfterRemoval.get("updatedAt"));
+    assertNull(await(client.loadJob(job.getId())).getStatus().getPendingReason());
+  }
+
+  @Test
+  public void updatePendingReasonFailsIfTheJobIsNotPending() throws Exception {
+    Job job = storeJobForConditions("_pendingReasonRunning", RUNNING, RUNNING);
+
+    ExecutionException conflict = assertThrows(ExecutionException.class,
+        () -> await(client.updatePendingReason(job, PendingReason.paused())));
+
+    assertTrue(JobConfigClient.isStateConflict(conflict), "Unexpected error: " + conflict);
+    assertFalse(rawStatus(job.getId()).containsKey("pendingReason"));
+    assertEquals(RUNNING, await(client.loadJob(job.getId())).getStatus().getState());
+  }
+
+  /**
+   * Reads the status of the job item directly from the table, without deserializing it.
+   */
+  private static Map<String, Object> rawStatus(String jobId) {
+    return new DynamoClient(TABLE_ARN_PREFIX + "jobs", null).getTable().getItem("id", jobId).getMap("status");
   }
 
   @Test
