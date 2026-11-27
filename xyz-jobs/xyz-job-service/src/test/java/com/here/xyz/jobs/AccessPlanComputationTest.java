@@ -32,6 +32,7 @@ import com.here.xyz.XyzSerializable.Public;
 import com.here.xyz.XyzSerializable.Static;
 import com.here.xyz.jobs.datasets.DatasetDescription;
 import com.here.xyz.jobs.datasets.DatasetDescription.Space;
+import com.here.xyz.jobs.datasets.Datasets;
 import com.here.xyz.jobs.datasets.Files;
 import com.here.xyz.jobs.service.Config;
 import com.here.xyz.jobs.steps.Step;
@@ -127,6 +128,18 @@ public class AccessPlanComputationTest {
     assertEquals(List.of(), new Files<>().declareClaims(true));
     assertEquals(List.of(), space("s").declareClaims(false));
     assertNull(new DatasetDescription.Map().declareClaims(false));
+  }
+
+  @Test
+  public void aDatasetsSourceAddsTheClaimsOfItsDatasets() {
+    Datasets source = new Datasets().withDatasets(Map.of("input", space("s")));
+    assertClaims(buildAccessPlan(graph(export("s")), source, new Files<>()), Claim.snapshot("s", 5, HISTORY));
+  }
+
+  @Test
+  public void aDatasetsSourceWithAnUndeclaredDatasetGivesNoPlan() {
+    Datasets source = new Datasets().withDatasets(Map.of("input", new DatasetDescription.Map()));
+    assertNull(buildAccessPlan(graph(export("s")), source, new Files<>()));
   }
 
   @Test
