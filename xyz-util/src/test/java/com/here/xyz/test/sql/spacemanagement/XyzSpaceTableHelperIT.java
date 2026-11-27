@@ -146,6 +146,7 @@ public class XyzSpaceTableHelperIT extends SQLITBase {
     }
 
     @Test
+    @Tag("history-partition-lock-timeout")
     public void spareHistoryPartitionIsSkippedOnLockTimeout() throws Exception {
         try (DataSourceProvider dsp = getDataSourceProvider(); Connection reader = holdAccessShareLock(dsp);
             Connection writer = dsp.getWriter().getConnection(); Statement statement = writer.createStatement()) {
@@ -164,6 +165,7 @@ public class XyzSpaceTableHelperIT extends SQLITBase {
     }
 
     @Test
+    @Tag("history-partition-lock-timeout")
     public void currentHistoryPartitionFailsOnLockTimeout() throws Exception {
         try (DataSourceProvider dsp = getDataSourceProvider(); Connection reader = holdAccessShareLock(dsp);
             Connection writer = dsp.getWriter().getConnection(); Statement statement = writer.createStatement()) {
@@ -182,6 +184,7 @@ public class XyzSpaceTableHelperIT extends SQLITBase {
     }
 
     @Test
+    @Tag("history-partition-lock-timeout")
     public void historyPartitionCreationRestoresTheLockTimeout() throws Exception {
         try (DataSourceProvider dsp = getDataSourceProvider(); Connection writer = dsp.getWriter().getConnection();
             Statement statement = writer.createStatement()) {
@@ -203,6 +206,7 @@ public class XyzSpaceTableHelperIT extends SQLITBase {
     }
 
     @Test
+    @Tag("history-partition-lock-timeout")
     public void existingHistoryPartitionDoesNotWaitForTheLock() throws Exception {
         try (DataSourceProvider dsp = getDataSourceProvider(); Connection reader = holdAccessShareLock(dsp);
             Connection writer = dsp.getWriter().getConnection(); Statement statement = writer.createStatement()) {
