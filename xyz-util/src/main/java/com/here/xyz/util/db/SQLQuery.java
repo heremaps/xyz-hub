@@ -791,8 +791,8 @@ public class SQLQuery {
   }
 
   public SQLQuery withLabel(String labelIdentifier, String labelValue) {
-    if (labelIdentifier.contains("*/") || labelValue.contains("*/"))
-      throw new IllegalArgumentException("The char-sequence \"*/\" is not allowed in SQLQuery labels.");
+    if (labelIdentifier.contains("*/") || labelValue.contains("*/") || labelIdentifier.contains("/*") || labelValue.contains("/*"))
+      throw new IllegalArgumentException("The char-sequences \"/*\" and \"*/\" are not allowed in SQLQuery labels.");
     labels.put(labelIdentifier, labelValue);
     return this;
   }

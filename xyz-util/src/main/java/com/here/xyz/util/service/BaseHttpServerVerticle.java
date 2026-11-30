@@ -402,9 +402,8 @@ public class BaseHttpServerVerticle extends AbstractVerticle {
     final String customStreamInfoKey = getCustomStreamInfoKey();
 
     return context -> {
-      if (context.request().getHeader(STREAM_ID) == null) {
-        context.request().headers().add(STREAM_ID, randomAlphaNumeric(10));
-      }
+      String streamId = LogUtil.sanitizeStreamId(context.request().getHeader(STREAM_ID));
+      context.request().headers().set(STREAM_ID, streamId != null ? streamId : randomAlphaNumeric(10));
 
       //Log the request information.
       LogUtil.addRequestInfo(context);
