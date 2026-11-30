@@ -72,7 +72,6 @@ public class PendingReasonTest {
   private static Object previousConfigClient;
   private static CountingConfigClient client;
   private static SchedulerState previousSchedulerState;
-  private boolean previousSwitch;
 
   @BeforeAll
   public static void setUp() throws Exception {
@@ -94,16 +93,14 @@ public class PendingReasonTest {
 
   @BeforeEach
   public void enableChecks() {
-    previousSwitch = Config.instance.VERSION_AWARE_CONFLICT_CHECK_ENABLED;
-    Config.instance.VERSION_AWARE_CONFLICT_CHECK_ENABLED = true;
-    JobExecutor.applySchedulerState(new SchedulerStatePatch(SchedulerState.SchedulerRuntimeState.RUNNING, null, true));
+    JobExecutor.applySchedulerState(new SchedulerStatePatch(SchedulerState.SchedulerRuntimeState.RUNNING, null, true, true));
   }
 
   @AfterEach
   public void restore() {
-    Config.instance.VERSION_AWARE_CONFLICT_CHECK_ENABLED = previousSwitch;
     JobExecutor.applySchedulerState(new SchedulerStatePatch(previousSchedulerState.state(),
-        previousSchedulerState.singleJobAllowedPoliciesEnabled(), previousSchedulerState.singleJobPerResourceEnabled()));
+        previousSchedulerState.singleJobAllowedPoliciesEnabled(), previousSchedulerState.singleJobPerResourceEnabled(),
+        previousSchedulerState.versionAwareConflictCheckEnabled()));
   }
 
   @Test
@@ -159,7 +156,7 @@ public class PendingReasonTest {
   @Test
   public void aPausedSchedulerIsRecorded() throws Exception {
     Job job = storeJob("_paused_job", PENDING, 100, layer("paused"), Claim.live(layer("paused")));
-    JobExecutor.applySchedulerState(new SchedulerStatePatch(PAUSED, null, null));
+    JobExecutor.applySchedulerState(new SchedulerStatePatch(PAUSED, null, null, null));
     int writes = client.writes.get();
 
     await(JobExecutor.getInstance().startExecution(job, null));

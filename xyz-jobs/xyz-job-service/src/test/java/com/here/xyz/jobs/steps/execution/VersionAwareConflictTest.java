@@ -42,6 +42,8 @@ import com.here.xyz.jobs.service.Config;
 import com.here.xyz.jobs.steps.claims.AccessPlan;
 import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.execution.JobExecutor.ResourceConflict;
+import com.here.xyz.jobs.steps.execution.JobExecutor.SchedulerState;
+import com.here.xyz.jobs.steps.execution.JobExecutor.SchedulerStatePatch;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -60,7 +62,7 @@ public class VersionAwareConflictTest {
   private static final String CATALOG = "catalog-1";
   //Base / global resource (detected by the "-stable-" naming convention)
   private static final String STABLE_BASE = "base-stable-1";
-  private boolean previousSwitch;
+  private static SchedulerState previousSchedulerState;
 
   @BeforeAll
   public static void initConfig() {
@@ -70,19 +72,21 @@ public class VersionAwareConflictTest {
 
   @BeforeEach
   public void enableVersionAwareConflictCheck() {
-    previousSwitch = Config.instance.VERSION_AWARE_CONFLICT_CHECK_ENABLED;
-    Config.instance.VERSION_AWARE_CONFLICT_CHECK_ENABLED = true;
+    previousSchedulerState = JobExecutor.loadSchedulerState().result();
+    switchVersionAwareConflictCheck(true);
   }
 
   @AfterEach
   public void restoreSwitch() {
-    Config.instance.VERSION_AWARE_CONFLICT_CHECK_ENABLED = previousSwitch;
+    JobExecutor.applySchedulerState(new SchedulerStatePatch(previousSchedulerState.state(),
+        previousSchedulerState.singleJobAllowedPoliciesEnabled(), previousSchedulerState.singleJobPerResourceEnabled(),
+        previousSchedulerState.versionAwareConflictCheckEnabled()));
   }
 
   //(a) Switch off
   @Test
   public void withTheSwitchOffTwoPlanReadersOfOneLayerConflictAsToday() {
-    Config.instance.VERSION_AWARE_CONFLICT_CHECK_ENABLED = false;
+    switchVersionAwareConflictCheck(false);
     assertFalse(JobExecutor.isVersionAwareConflictCheckEnabled());
     assertConflict(layerReader("reader-1", 5), layerReader("reader-2", 7), true);
   }
@@ -93,6 +97,50 @@ public class VersionAwareConflictTest {
     com.here.xyz.jobs.steps.Config stepsConfig = com.here.xyz.jobs.steps.Config.instance;
     try {
       assertFalse(new Config().VERSION_AWARE_CONFLICT_CHECK_ENABLED);
+    }
+    finally {
+      //The constructor replaces the global instances
+      Config.instance = config;
+      com.here.xyz.jobs.steps.Config.instance = stepsConfig;
+    }
+  }
+
+  @Test
+  public void theSwitchIsChangedAtRuntimeWithoutChangingTheOtherSchedulerSettings() {
+    SchedulerState before = JobExecutor.loadSchedulerState().result();
+    Job reader = layerReader("reader-1", 5);
+    Job otherReader = layerReader("reader-2", 7);
+    assertConflict(reader, otherReader, false);
+
+    assertTrue(JobExecutor.applySchedulerState(new SchedulerStatePatch(null, null, null, false)));
+    assertFalse(JobExecutor.loadSchedulerState().result().versionAwareConflictCheckEnabled());
+    assertConflict(reader, otherReader, true);
+
+    assertTrue(JobExecutor.applySchedulerState(new SchedulerStatePatch(null, null, null, true)));
+    assertEquals(before, JobExecutor.loadSchedulerState().result());
+    assertConflict(reader, otherReader, false);
+  }
+
+  @Test
+  public void aPatchWithoutTheSwitchKeepsIt() {
+    assertTrue(JobExecutor.applySchedulerState(new SchedulerStatePatch(null, null, false, null)));
+    assertTrue(JobExecutor.isVersionAwareConflictCheckEnabled());
+    assertFalse(JobExecutor.applySchedulerState(new SchedulerStatePatch(null, null, null, null)));
+    assertTrue(JobExecutor.isVersionAwareConflictCheckEnabled());
+  }
+
+  @Test
+  public void theConfiguredValueIsTheInitialValue() {
+    Config config = Config.instance;
+    com.here.xyz.jobs.steps.Config stepsConfig = com.here.xyz.jobs.steps.Config.instance;
+    try {
+      Config configured = new Config();
+      configured.VERSION_AWARE_CONFLICT_CHECK_ENABLED = false;
+      JobExecutor.initSchedulerState(configured);
+      assertFalse(JobExecutor.isVersionAwareConflictCheckEnabled());
+      configured.VERSION_AWARE_CONFLICT_CHECK_ENABLED = true;
+      JobExecutor.initSchedulerState(configured);
+      assertTrue(JobExecutor.isVersionAwareConflictCheckEnabled());
     }
     finally {
       //The constructor replaces the global instances
@@ -177,7 +225,7 @@ public class VersionAwareConflictTest {
 
   @Test
   public void aMapReaderAndAMapWriterConflictToday() {
-    Config.instance.VERSION_AWARE_CONFLICT_CHECK_ENABLED = false;
+    switchVersionAwareConflictCheck(false);
     assertConflict(mapReader("map-reader", 900), mapWriter("map-writer", 957), true);
   }
 
@@ -381,6 +429,10 @@ public class VersionAwareConflictTest {
 
   private static DatasetDescription map(String id) {
     return (DatasetDescription) new DatasetDescription.Map().withId(id);
+  }
+
+  private static void switchVersionAwareConflictCheck(boolean enabled) {
+    JobExecutor.applySchedulerState(new SchedulerStatePatch(null, null, null, enabled));
   }
 
   private static List<String> ids(Collection<Job> jobs) {

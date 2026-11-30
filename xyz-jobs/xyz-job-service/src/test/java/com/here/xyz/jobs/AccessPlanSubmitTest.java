@@ -90,13 +90,14 @@ public class AccessPlanSubmitTest {
   @BeforeEach
   public void pauseScheduler() {
     //The scheduler is paused, so that submitted jobs stay PENDING
-    JobExecutor.applySchedulerState(new SchedulerStatePatch(PAUSED, null, null));
+    JobExecutor.applySchedulerState(new SchedulerStatePatch(PAUSED, null, null, null));
   }
 
   @AfterEach
   public void resetScheduler() {
     JobExecutor.applySchedulerState(new SchedulerStatePatch(previousSchedulerState.state(),
-        previousSchedulerState.singleJobAllowedPoliciesEnabled(), previousSchedulerState.singleJobPerResourceEnabled()));
+        previousSchedulerState.singleJobAllowedPoliciesEnabled(), previousSchedulerState.singleJobPerResourceEnabled(),
+        previousSchedulerState.versionAwareConflictCheckEnabled()));
   }
 
   @Test

@@ -603,7 +603,8 @@ public class JobAdminApi extends JobApiBase {
 
     if (!changeApplied)
       throw new HttpException(BAD_REQUEST,
-          "Nothing to update. Provide 'state', 'singleJobAllowedPoliciesEnabled' and/or 'singleJobPerResourceEnabled'.");
+          "Nothing to update. Provide 'state', 'singleJobAllowedPoliciesEnabled', 'singleJobPerResourceEnabled' and/or "
+              + "'versionAwareConflictCheckEnabled'.");
 
     JobExecutor.loadSchedulerState()
         .onSuccess(state -> sendResponse(context, OK, state))

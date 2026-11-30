@@ -70,10 +70,11 @@ public abstract class JobExecutor implements Initializable {
   /**
    * Live scheduler configuration.
    * <p>Defaults: state={@code RUNNING}, singleJobAllowedPoliciesEnabled={@code true},
-   * singleJobPerResourceEnabled={@code false}.
+   * singleJobPerResourceEnabled={@code false}, versionAwareConflictCheckEnabled={@code false} (set from
+   * {@link Config#VERSION_AWARE_CONFLICT_CHECK_ENABLED} at startup, see {@link #initSchedulerState(Config)}).
    */
   private static volatile SchedulerState schedulerState = new SchedulerState(
-      SchedulerState.SchedulerRuntimeState.RUNNING, true, true
+      SchedulerState.SchedulerRuntimeState.RUNNING, true, true, false
   );
   private static final long CANCELLATION_TIMEOUT = 10 * 60 * 1_000; //10 min
   private static final long CANCELLATION_CHECK_RERUN_PERIOD = 10_000; //10 sec
@@ -83,7 +84,8 @@ public abstract class JobExecutor implements Initializable {
   public record SchedulerState(
           SchedulerRuntimeState state,
           boolean singleJobAllowedPoliciesEnabled,
-          boolean singleJobPerResourceEnabled
+          boolean singleJobPerResourceEnabled,
+          boolean versionAwareConflictCheckEnabled
   ) implements XyzSerializable {
     public enum SchedulerRuntimeState {
       RUNNING,
@@ -99,7 +101,8 @@ public abstract class JobExecutor implements Initializable {
   public record SchedulerStatePatch(
           SchedulerState.SchedulerRuntimeState state,
           Boolean singleJobAllowedPoliciesEnabled,
-          Boolean singleJobPerResourceEnabled
+          Boolean singleJobPerResourceEnabled,
+          Boolean versionAwareConflictCheckEnabled
   ) implements XyzSerializable {}
 
   {
@@ -588,7 +591,7 @@ public abstract class JobExecutor implements Initializable {
   /**
    * Finds the resource because of which two jobs must not run in parallel.
    * <p>
-   * If the version-aware conflict check is enabled ({@link Config#VERSION_AWARE_CONFLICT_CHECK_ENABLED}) and both jobs have a
+   * If the version-aware conflict check is enabled ({@link #isVersionAwareConflictCheckEnabled()}) and both jobs have a
    * supported access plan, the claims of both plans on their shared resources are compared, see {@link AccessPlan#findConflict}.
    * <p>
    * Otherwise, the resource keys of both jobs are compared:
@@ -630,10 +633,11 @@ public abstract class JobExecutor implements Initializable {
   }
 
   /**
-   * @return Whether the scheduler compares the access plans of jobs, see {@link Config#VERSION_AWARE_CONFLICT_CHECK_ENABLED}
+   * @return Whether the scheduler compares the access plans of jobs. Initially {@link Config#VERSION_AWARE_CONFLICT_CHECK_ENABLED},
+   *  changed at runtime by {@link #applySchedulerState(SchedulerStatePatch)}.
    */
   public static boolean isVersionAwareConflictCheckEnabled() {
-    return Config.instance != null && Config.instance.VERSION_AWARE_CONFLICT_CHECK_ENABLED;
+    return schedulerState.versionAwareConflictCheckEnabled();
   }
 
   /**
@@ -772,7 +776,8 @@ public abstract class JobExecutor implements Initializable {
     if (patch == null
         || (patch.state() == null
             && patch.singleJobAllowedPoliciesEnabled() == null
-            && patch.singleJobPerResourceEnabled() == null))
+            && patch.singleJobPerResourceEnabled() == null
+            && patch.versionAwareConflictCheckEnabled() == null))
       return false;
 
     SchedulerState current = schedulerState;
@@ -781,9 +786,20 @@ public abstract class JobExecutor implements Initializable {
         patch.singleJobAllowedPoliciesEnabled() != null
             ? patch.singleJobAllowedPoliciesEnabled() : current.singleJobAllowedPoliciesEnabled(),
         patch.singleJobPerResourceEnabled() != null
-            ? patch.singleJobPerResourceEnabled() : current.singleJobPerResourceEnabled()
+            ? patch.singleJobPerResourceEnabled() : current.singleJobPerResourceEnabled(),
+        patch.versionAwareConflictCheckEnabled() != null
+            ? patch.versionAwareConflictCheckEnabled() : current.versionAwareConflictCheckEnabled()
     );
     return true;
+  }
+
+  /**
+   * Sets the parts of the scheduler state that are configured, once the configuration is loaded.
+   * NOTE: The scheduler state lives in the memory of each node. A change by {@link #applySchedulerState(SchedulerStatePatch)}
+   * applies to the node that receives it, until that node restarts.
+   */
+  public static void initSchedulerState(Config config) {
+    applySchedulerState(new SchedulerStatePatch(null, null, null, config.VERSION_AWARE_CONFLICT_CHECK_ENABLED));
   }
 
   public static Future<SchedulerState> loadSchedulerState() {
