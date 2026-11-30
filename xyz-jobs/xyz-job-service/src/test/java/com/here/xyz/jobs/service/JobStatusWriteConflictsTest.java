@@ -295,33 +295,7 @@ public class JobStatusWriteConflictsTest {
         .put("State", "FAILED")
         .put("StateDetails", THROTTLING_STATE_DETAILS)
         .encode();
-    JsonObject event = sfnEvent(job.getId(), "FAILED");
-    event.getJsonObject("detail")
-        .put("executionArn", "arn:aws:states:us-east-1:000000000000:execution:test:" + job.getId())
-        .put("error", "States.TaskFailed")
-        .put("cause", cause);
-    SfnAsyncClient previousSfnClient = getAsyncSfnClient();
-    setAsyncSfnClient(createAsyncSfnClient(request -> GetExecutionHistoryResponse.builder()
-        .events(
-            HistoryEvent.builder()
-                .id(1L)
-                .type(HistoryEventType.TASK_STATE_ENTERED)
-                .stateEnteredEventDetails(StateEnteredEventDetails.builder().name("RunEmrJob." + failedStepId).build())
-                .build(),
-            HistoryEvent.builder()
-                .id(2L)
-                .previousEventId(1L)
-                .type(HistoryEventType.TASK_FAILED)
-                .taskFailedEventDetails(TaskFailedEventDetails.builder().error("States.TaskFailed").cause(cause).build())
-                .build())
-        .build()));
-
-    try {
-      await(JobAdminApi.processSfnStateChangeEvent(event));
-    }
-    finally {
-      setAsyncSfnClient(previousSfnClient);
-    }
+    failStepThroughStateMachine(job.getId(), failedStepId, cause);
 
     Job storedJob = await(Job.load(job.getId()));
     RuntimeInfo stepStatus = storedJob.getStepById(failedStepId).getStatus();
@@ -355,6 +329,30 @@ public class JobStatusWriteConflictsTest {
     assertEquals(RUNNING, await(Job.load(failedJob.getId())).getStepById(failedStepId).getStatus().getState());
     await(await(Job.load(failedJob.getId())).updateStepStatus(failedStepId, new RuntimeInfo().withState(SUCCEEDED), false));
     assertEquals(SUCCEEDED, await(Job.load(failedJob.getId())).getStepById(failedStepId).getStatus().getState());
+  }
+
+  @Test
+  public void resumedStepThatFailsAgainWithoutAnEmrJobRunCauseDoesNotKeepTheRetryableFlag() throws Exception {
+    Job failedJob = failFirstStepAfterOthersSucceeded(PREFIX + "_resumeFailsAgain", true);
+    String failedStepId = stepIds(failedJob).get(0);
+    //The scheduler is paused, so the resumed job stays PENDING
+    pauseScheduler();
+    assertTrue(await(await(Job.load(failedJob.getId())).resume()));
+    Job resumedJob = await(Job.load(failedJob.getId()));
+    assertFalse(resumedJob.getStepById(failedStepId).getStatus().isFailedRetryable());
+    resumedJob.getStatus().setState(RUNNING);
+    await(resumedJob.storeStatus(PENDING));
+    await(await(Job.load(failedJob.getId())).updateStepStatus(failedStepId, new RuntimeInfo().withState(RUNNING), false));
+
+    //E.g., startJobRun was rejected, so the cause of the failed task is not an EMR job run
+    failStepThroughStateMachine(failedJob.getId(), failedStepId, "Application app-1 is not in a valid state to start job runs.");
+
+    Job storedJob = await(Job.load(failedJob.getId()));
+    RuntimeInfo stepStatus = storedJob.getStepById(failedStepId).getStatus();
+    assertEquals(FAILED, stepStatus.getState());
+    assertFalse(stepStatus.isFailedRetryable());
+    assertEquals(FAILED, storedJob.getStatus().getState());
+    assertFalse(storedJob.isResumable());
   }
 
   /**
@@ -408,6 +406,39 @@ public class JobStatusWriteConflictsTest {
 
   private static String emrJobRunName(String jobId, String stepId) {
     return "step:" + jobId + "." + stepId;
+  }
+
+  /**
+   * Processes the failure event of the state machine for a failed task of the given step, with the given cause.
+   */
+  private static void failStepThroughStateMachine(String jobId, String failedStepId, String cause) throws Exception {
+    JsonObject event = sfnEvent(jobId, "FAILED");
+    event.getJsonObject("detail")
+        .put("executionArn", "arn:aws:states:us-east-1:000000000000:execution:test:" + jobId)
+        .put("error", "States.TaskFailed")
+        .put("cause", cause);
+    SfnAsyncClient previousSfnClient = getAsyncSfnClient();
+    setAsyncSfnClient(createAsyncSfnClient(request -> GetExecutionHistoryResponse.builder()
+        .events(
+            HistoryEvent.builder()
+                .id(1L)
+                .type(HistoryEventType.TASK_STATE_ENTERED)
+                .stateEnteredEventDetails(StateEnteredEventDetails.builder().name("RunEmrJob." + failedStepId).build())
+                .build(),
+            HistoryEvent.builder()
+                .id(2L)
+                .previousEventId(1L)
+                .type(HistoryEventType.TASK_FAILED)
+                .taskFailedEventDetails(TaskFailedEventDetails.builder().error("States.TaskFailed").cause(cause).build())
+                .build())
+        .build()));
+
+    try {
+      await(JobAdminApi.processSfnStateChangeEvent(event));
+    }
+    finally {
+      setAsyncSfnClient(previousSfnClient);
+    }
   }
 
   private static void pauseScheduler() {

@@ -574,15 +574,20 @@ public class Job implements XyzSerializable {
 
   /**
    * Clears all runtime error fields on the global job status and all step statuses.
+   * That includes the failedRetryable flag, so only a failure of the resumed execution can make the job resumable again.
    */
   private void clearErrors() {
-    if (getStatus() != null)
+    if (getStatus() != null) {
       getStatus().clearErrors();
+      getStatus().setFailedRetryable(false);
+    }
 
     if (getSteps() != null)
       getSteps().stepStream().forEach(step -> {
-        if (step.getStatus() != null)
+        if (step.getStatus() != null) {
           step.getStatus().clearErrors();
+          step.getStatus().setFailedRetryable(false);
+        }
       });
   }
 

@@ -481,7 +481,7 @@ public class JobAdminApi extends JobApiBase {
       }
     }
 
-    //The latest EMR job run failure decides, the flag of an earlier attempt survives a resume (see Job.resume)
+    //The latest EMR job run failure decides, in addition to the reset of the flag on a resume (see Job.resume)
     if (emrFailure != null && target.isFailedRetryable() != emrFailure.isTransient()) {
       target.setFailedRetryable(emrFailure.isTransient());
       changed = true;

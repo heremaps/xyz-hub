@@ -78,7 +78,6 @@ public class EmrJobRunFailureTest {
     assertFalse(EmrJobRunFailure.isTransient(null));
   }
 
-
   /**
    * @return A job run as it is reported in the cause of a failed startJobRun.sync task
    */
