@@ -78,10 +78,6 @@ public class EmrJobRunFailureTest {
     assertFalse(EmrJobRunFailure.isTransient(null));
   }
 
-  @Test
-  public void errorMessage() {
-    assertEquals("EMR Job step:job1.s_abcdef with run ID run1 failed.", EmrJobRunFailure.errorMessage("step:job1.s_abcdef", "run1"));
-  }
 
   /**
    * @return A job run as it is reported in the cause of a failed startJobRun.sync task

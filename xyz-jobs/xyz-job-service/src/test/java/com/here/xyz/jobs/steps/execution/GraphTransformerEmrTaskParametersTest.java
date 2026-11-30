@@ -22,6 +22,8 @@ package com.here.xyz.jobs.steps.execution;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
+import com.here.xyz.XyzSerializable;
+import com.here.xyz.XyzSerializable.Static;
 import com.here.xyz.jobs.service.Config;
 import com.here.xyz.jobs.steps.StepGraph;
 import com.here.xyz.util.ARN;
@@ -101,18 +103,20 @@ public class GraphTransformerEmrTaskParametersTest {
   }
 
   @Test
-  public void compiledStateMachineContainsTheLoggingConfiguration() {
+  public void compiledStateMachineContainsTheLoggingConfiguration() throws Exception {
     URI previousLocalstackEndpoint = Config.instance.LOCALSTACK_ENDPOINT;
     Config.instance.LOCALSTACK_ENDPOINT = null;
     try {
       RunEmrJob step = emrStep().withCloudWatchLogGroupName(LOG_GROUP_NAME).withCloudWatchLogTypes(DRIVER_LOG_TYPES);
+      //Queued jobs are compiled from their stored steps
+      RunEmrJob storedStep = XyzSerializable.deserialize(step.serialize(Static.class), RunEmrJob.class);
 
       String stateMachineDefinition = new GraphTransformer(new ARN("arn:aws:lambda:us-east-1:000000000000:function:test"), null,
-          false, Map.of()).compileToStateMachine("test", new StepGraph().addExecution(step));
+          false, Map.of()).compileToStateMachine("test", new StepGraph().addExecution(storedStep));
 
       JsonObject cloudWatchLoggingConfiguration = new JsonObject(stateMachineDefinition)
           .getJsonObject("States")
-          .getJsonObject("RunEmrJob." + step.getId())
+          .getJsonObject("RunEmrJob." + storedStep.getId())
           .getJsonObject("Parameters")
           .getJsonObject("ConfigurationOverrides")
           .getJsonObject("MonitoringConfiguration")
