@@ -417,7 +417,9 @@ public class Job implements XyzSerializable {
     return updateStep(step, existingStep.getStatus().getState(), true);
   }
 
-  //NOTE: This method is currently only used to update a step by its ID from incoming events (e.g., from EMR) rather than using an incoming step payload
+  //NOTE: Updates a step from a status only, not from a full step payload: for EMR job run state change events and for the
+  //status-only updates of async steps (e.g., a failure during STATE_CHECK, see JobAdminApi.postStepStatus).
+  //For FAILED, the status's failedRetryable is applied, so a retryable failure makes the job resumable.
   public Future<Void> updateStepStatus(String stepId, RuntimeInfo status, boolean cancelOnFailure) {
     final Step step = getStepById(stepId);
     if (step == null)
