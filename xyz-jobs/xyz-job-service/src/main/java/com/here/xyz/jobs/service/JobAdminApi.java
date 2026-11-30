@@ -581,11 +581,20 @@ public class JobAdminApi extends JobApiBase {
           logger.warn("Could not load EMR state details for application {} and job run {}.", emrApplicationId, emrJobRunId, t);
           return Future.succeededFuture((String) null);
         })
-        .map(stateDetails -> {
-          status.setErrorCause(stateDetails);
-          status.setFailedRetryable(EmrJobRunFailure.isTransient(stateDetails));
-          return status;
-        });
+        .map(stateDetails -> applyEmrStateDetails(status, stateDetails));
+  }
+
+  /**
+   * Applies the state details of a failed EMR job run to the status of its step.
+   *
+   * @param status The status of the step
+   * @param stateDetails The state details of the job run, or null if they could not be loaded
+   * @return The status, with the state details as error cause, which is retryable if the job run failed for a transient reason
+   */
+  static RuntimeInfo applyEmrStateDetails(RuntimeInfo status, String stateDetails) {
+    status.setErrorCause(stateDetails);
+    status.setFailedRetryable(EmrJobRunFailure.isTransient(stateDetails));
+    return status;
   }
 
   private Step getStepFromBody(RoutingContext context) throws HttpException {

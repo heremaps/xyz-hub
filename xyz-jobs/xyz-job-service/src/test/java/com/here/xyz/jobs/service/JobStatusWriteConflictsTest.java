@@ -19,6 +19,7 @@
 
 package com.here.xyz.jobs.service;
 
+import static com.here.xyz.jobs.RuntimeInfo.State.CANCELLED;
 import static com.here.xyz.jobs.RuntimeInfo.State.FAILED;
 import static com.here.xyz.jobs.RuntimeInfo.State.PENDING;
 import static com.here.xyz.jobs.RuntimeInfo.State.RUNNING;
@@ -49,27 +50,39 @@ import com.here.xyz.jobs.steps.JobCompiler;
 import com.here.xyz.jobs.steps.Step;
 import com.here.xyz.jobs.steps.StepGraph;
 import com.here.xyz.jobs.steps.compiler.JobCompilationInterceptor;
+import com.here.xyz.jobs.steps.execution.EmrJobRunFailure;
 import com.here.xyz.jobs.steps.execution.JobExecutor;
 import com.here.xyz.jobs.steps.execution.JobExecutor.SchedulerState;
 import com.here.xyz.jobs.steps.execution.JobExecutor.SchedulerStatePatch;
 import com.here.xyz.jobs.steps.execution.db.Database;
 import com.here.xyz.jobs.steps.execution.fusion.SimpleTestStep;
+import com.here.xyz.jobs.util.AwsClientFactory;
 import com.here.xyz.util.service.Core;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonObject;
 import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.services.sfn.SfnAsyncClient;
+import software.amazon.awssdk.services.sfn.model.GetExecutionHistoryRequest;
+import software.amazon.awssdk.services.sfn.model.GetExecutionHistoryResponse;
+import software.amazon.awssdk.services.sfn.model.HistoryEvent;
+import software.amazon.awssdk.services.sfn.model.HistoryEventType;
+import software.amazon.awssdk.services.sfn.model.StateEnteredEventDetails;
+import software.amazon.awssdk.services.sfn.model.TaskFailedEventDetails;
 
 /**
  * Concurrent writes of the job status (DS-1188, DS-2201), checked against the {@link InMemJobConfigClient}, which checks the
@@ -78,6 +91,10 @@ import org.junit.jupiter.api.Test;
 public class JobStatusWriteConflictsTest {
   private static final String PREFIX = JobStatusWriteConflictsTest.class.getSimpleName() + "_" + randomAlpha(5);
   private static final int STEP_COUNT = 8;
+  private static final String EMR_JOB_RUN_ID = "run1";
+  private static final String THROTTLING_STATE_DETAILS = "Unable to push logs, please ensure logging destination is valid and "
+      + "execution role has sufficient permissions. Error: \"An error occurred (ThrottlingException) when calling the "
+      + "DescribeLogGroups operation (reached max retries: 4): Rate exceeded\".";
   private static final AtomicInteger compilations = new AtomicInteger();
   //If set, the compilations wait for each other, so that concurrent submissions compile at the same time
   private static volatile CyclicBarrier compilationBarrier;
@@ -242,6 +259,104 @@ public class JobStatusWriteConflictsTest {
     assertFalse(storedJob.isResumable());
   }
 
+  @Test
+  public void throttledEmrJobRunMakesTheJobResumable() throws Exception {
+    Job job = storeJob(PREFIX + "_emrEventFirst", RUNNING, RUNNING);
+    List<String> stepIds = stepIds(job);
+    String failedStepId = stepIds.get(0);
+    for (String stepId : stepIds.subList(1, STEP_COUNT))
+      await(await(Job.load(job.getId())).updateStepStatus(stepId, new RuntimeInfo().withState(SUCCEEDED), false));
+    //The status as it is created from the EMR job run state change event
+    RuntimeInfo status = JobAdminApi.applyEmrStateDetails(new RuntimeInfo()
+        .withState(FAILED)
+        .withErrorMessage(EmrJobRunFailure.errorMessage(emrJobRunName(job.getId(), failedStepId), EMR_JOB_RUN_ID)),
+        THROTTLING_STATE_DETAILS);
+
+    await(await(Job.load(job.getId())).updateStepStatus(failedStepId, status, false));
+
+    Job storedJob = await(Job.load(job.getId()));
+    assertEquals(FAILED, storedJob.getStatus().getState());
+    assertTrue(storedJob.getStepById(failedStepId).getStatus().isFailedRetryable());
+    assertTrue(storedJob.isResumable());
+  }
+
+  @Test
+  public void throttledEmrJobRunThatIsReportedByTheStateMachineFirstMakesTheJobResumable() throws Exception {
+    Job job = storeJob(PREFIX + "_sfnEventFirst", RUNNING, RUNNING);
+    List<String> stepIds = stepIds(job);
+    String failedStepId = stepIds.get(0);
+    String jobRunName = emrJobRunName(job.getId(), failedStepId);
+    //The cause of a failed startJobRun.sync task is the EMR job run
+    String cause = new JsonObject()
+        .put("ApplicationId", "app-1")
+        .put("Arn", "arn:aws:emr-serverless:us-east-1:000000000000:/applications/app-1/jobruns/" + EMR_JOB_RUN_ID)
+        .put("JobRunId", EMR_JOB_RUN_ID)
+        .put("Name", jobRunName)
+        .put("State", "FAILED")
+        .put("StateDetails", THROTTLING_STATE_DETAILS)
+        .encode();
+    JsonObject event = sfnEvent(job.getId(), "FAILED");
+    event.getJsonObject("detail")
+        .put("executionArn", "arn:aws:states:us-east-1:000000000000:execution:test:" + job.getId())
+        .put("error", "States.TaskFailed")
+        .put("cause", cause);
+    SfnAsyncClient previousSfnClient = getAsyncSfnClient();
+    setAsyncSfnClient(createAsyncSfnClient(request -> GetExecutionHistoryResponse.builder()
+        .events(
+            HistoryEvent.builder()
+                .id(1L)
+                .type(HistoryEventType.TASK_STATE_ENTERED)
+                .stateEnteredEventDetails(StateEnteredEventDetails.builder().name("RunEmrJob." + failedStepId).build())
+                .build(),
+            HistoryEvent.builder()
+                .id(2L)
+                .previousEventId(1L)
+                .type(HistoryEventType.TASK_FAILED)
+                .taskFailedEventDetails(TaskFailedEventDetails.builder().error("States.TaskFailed").cause(cause).build())
+                .build())
+        .build()));
+
+    try {
+      await(JobAdminApi.processSfnStateChangeEvent(event));
+    }
+    finally {
+      setAsyncSfnClient(previousSfnClient);
+    }
+
+    Job storedJob = await(Job.load(job.getId()));
+    RuntimeInfo stepStatus = storedJob.getStepById(failedStepId).getStatus();
+    assertEquals(FAILED, stepStatus.getState());
+    assertEquals(EmrJobRunFailure.errorMessage(jobRunName, EMR_JOB_RUN_ID), stepStatus.getErrorMessage());
+    assertEquals(THROTTLING_STATE_DETAILS, stepStatus.getErrorCause());
+    assertTrue(stepStatus.isFailedRetryable());
+    for (String stepId : stepIds.subList(1, STEP_COUNT))
+      assertEquals(CANCELLED, storedJob.getStepById(stepId).getStatus().getState());
+    assertEquals(FAILED, storedJob.getStatus().getState());
+    assertTrue(storedJob.isResumable());
+  }
+
+  @Test
+  public void resumedStepOfARetryableFailureIsExecutedAgain() throws Exception {
+    Job failedJob = failFirstStepAfterOthersSucceeded(PREFIX + "_resume", true);
+    List<String> stepIds = stepIds(failedJob);
+    String failedStepId = stepIds.get(0);
+    //The scheduler is paused, so the resumed job stays PENDING
+    pauseScheduler();
+
+    assertTrue(await(await(Job.load(failedJob.getId())).resume()));
+
+    Job resumedJob = await(Job.load(failedJob.getId()));
+    assertEquals(PENDING, resumedJob.getStatus().getState());
+    assertEquals(PENDING, resumedJob.getStepById(failedStepId).getStatus().getState());
+    for (String stepId : stepIds.subList(1, STEP_COUNT))
+      assertEquals(SUCCEEDED, resumedJob.getStepById(stepId).getStatus().getState());
+
+    await(await(Job.load(failedJob.getId())).updateStepStatus(failedStepId, new RuntimeInfo().withState(RUNNING), false));
+    assertEquals(RUNNING, await(Job.load(failedJob.getId())).getStepById(failedStepId).getStatus().getState());
+    await(await(Job.load(failedJob.getId())).updateStepStatus(failedStepId, new RuntimeInfo().withState(SUCCEEDED), false));
+    assertEquals(SUCCEEDED, await(Job.load(failedJob.getId())).getStepById(failedStepId).getStatus().getState());
+  }
+
   /**
    * Lets all steps but the first one succeed and then the first one fail, as reported by an incoming event.
    *
@@ -291,6 +406,10 @@ public class JobStatusWriteConflictsTest {
         .put("detail", new JsonObject().put("name", jobId).put("status", status));
   }
 
+  private static String emrJobRunName(String jobId, String stepId) {
+    return "step:" + jobId + "." + stepId;
+  }
+
   private static void pauseScheduler() {
     JobExecutor.applySchedulerState(new SchedulerStatePatch(PAUSED, null, null));
   }
@@ -318,6 +437,31 @@ public class JobStatusWriteConflictsTest {
     Field field = Database.class.getDeclaredField("cache");
     field.setAccessible(true);
     return (Cache<String, List<Database>>) field.get(null);
+  }
+
+  private static SfnAsyncClient createAsyncSfnClient(Function<GetExecutionHistoryRequest, GetExecutionHistoryResponse> historyResponder) {
+    return (SfnAsyncClient) Proxy.newProxyInstance(
+        SfnAsyncClient.class.getClassLoader(),
+        new Class[]{SfnAsyncClient.class},
+        (proxy, method, args) -> {
+          if ("getExecutionHistory".equals(method.getName()))
+            return CompletableFuture.completedFuture(historyResponder.apply((GetExecutionHistoryRequest) args[0]));
+          throw new UnsupportedOperationException("Method not supported in test proxy: " + method.getName());
+        });
+  }
+
+  private static SfnAsyncClient getAsyncSfnClient() throws Exception {
+    return (SfnAsyncClient) asyncSfnClientField().get(null);
+  }
+
+  private static void setAsyncSfnClient(SfnAsyncClient client) throws Exception {
+    asyncSfnClientField().set(null, client);
+  }
+
+  private static Field asyncSfnClientField() throws Exception {
+    Field field = AwsClientFactory.class.getDeclaredField("asyncSfnClient");
+    field.setAccessible(true);
+    return field;
   }
 
   private static <T> T await(Future<T> future) throws Exception {

@@ -21,6 +21,7 @@ package com.here.xyz.jobs.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.here.xyz.jobs.RuntimeInfo;
@@ -106,6 +107,32 @@ class JobAdminApiEmrFailureTest {
 
     assertTrue(status.getErrorCause().endsWith(" ..."));
     assertTrue(status.getErrorCause().length() < stateDetails.length());
+  }
+
+  @Test
+  void appliesTheStateDetailsOfAThrottledJobRunAndMarksItRetryable() {
+    RuntimeInfo status = JobAdminApi.applyEmrStateDetails(new RuntimeInfo(), THROTTLING_STATE_DETAILS);
+
+    assertEquals(THROTTLING_STATE_DETAILS, status.getErrorCause());
+    assertTrue(status.isFailedRetryable());
+  }
+
+  @Test
+  void appliesTheStateDetailsOfAFailedJobRun() {
+    String stateDetails = "ExitCode: 1. Error: Some error in the job";
+
+    RuntimeInfo status = JobAdminApi.applyEmrStateDetails(new RuntimeInfo().withFailedRetryable(true), stateDetails);
+
+    assertEquals(stateDetails, status.getErrorCause());
+    assertFalse(status.isFailedRetryable());
+  }
+
+  @Test
+  void stateDetailsThatCouldNotBeLoadedAreNotRetryable() {
+    RuntimeInfo status = JobAdminApi.applyEmrStateDetails(new RuntimeInfo(), null);
+
+    assertNull(status.getErrorCause());
+    assertFalse(status.isFailedRetryable());
   }
 
   /**
