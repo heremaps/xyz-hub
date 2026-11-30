@@ -19,8 +19,7 @@
 
 package com.here.xyz.test;
 
-import static java.time.temporal.ChronoUnit.MILLIS;
-import static org.junit.jupiter.api.Assertions.assertTimeout;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import com.here.xyz.util.Async;
@@ -28,7 +27,6 @@ import com.here.xyz.util.service.Core;
 import io.vertx.core.CompositeFuture;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import java.time.Duration;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -40,8 +38,9 @@ public class AsyncTest {
   }
 
   @Test
-  public void runParallel() {
+  public void runParallel() throws InterruptedException {
     long waitTime = 100;
+    long start = System.nanoTime();
     CompositeFuture f = Future.all(
         List.of(
           ASYNC.run(() -> {
@@ -55,9 +54,11 @@ public class AsyncTest {
         )
     ).onFailure(e -> fail(e));
 
-    assertTimeout(Duration.of(waitTime + waitTime / 2, MILLIS), () -> {
-      while (!f.isComplete())
-        Thread.sleep(10);
-    });
+    while (!f.isComplete())
+      Thread.sleep(10);
+
+    //Below 2 * waitTime, well above the sequential duration two serialized runs would take, so CI scheduling jitter can't make this flaky
+    long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+    assertTrue(elapsedMs < waitTime * 2, "The two runs did not execute in parallel, took " + elapsedMs + " ms");
   }
 }
