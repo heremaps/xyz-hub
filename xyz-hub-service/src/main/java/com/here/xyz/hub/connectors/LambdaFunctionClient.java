@@ -244,9 +244,9 @@ public class LambdaFunctionClient extends RemoteFunctionClient {
     }
     if (t instanceof HttpRequestTimeoutException || t instanceof SdkClientException && t.getCause() instanceof HttpRequestTimeoutException)
       return new HttpException(GATEWAY_TIMEOUT, "The connector did not respond in time.", t);
-    if (t instanceof AbortedException) {
+    if (t instanceof AbortedException || t instanceof SdkClientException && t.getCause() instanceof AbortedException) {
       String msg = "Lambda function call was aborted.";
-      logger.warn(marker, "Lambda function call was aborted.", t);
+      logger.warn(marker, msg, t);
       return new HttpException(CLIENT_CLOSED_REQUEST, msg, t);
     }
 
