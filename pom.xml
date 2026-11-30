@@ -329,17 +329,17 @@
         <version>${vertx-version}</version>
       </dependency>
 
-      <!-- Netty native transport -->
+      <!-- Netty native transport, the Netty version of vertx-version -->
       <dependency>
         <groupId>io.netty</groupId>
         <artifactId>netty-transport-native-kqueue</artifactId>
-        <version>4.1.30.Final</version>
+        <version>4.1.140.Final</version>
         <classifier>osx-x86_64</classifier>
       </dependency>
       <dependency>
         <groupId>io.netty</groupId>
         <artifactId>netty-transport-native-epoll</artifactId>
-        <version>4.1.30.Final</version>
+        <version>4.1.140.Final</version>
         <classifier>linux-x86_64</classifier>
       </dependency>
 
@@ -764,7 +764,7 @@
       <dependency>
         <groupId>org.apache.commons</groupId>
         <artifactId>commons-lang3</artifactId>
-        <version>3.13.0</version>
+        <version>3.22.0</version>
       </dependency>
 
       <!-- Cache -->
@@ -920,7 +920,7 @@
       <dependency>
         <groupId>org.postgresql</groupId>
         <artifactId>postgresql</artifactId>
-        <version>42.7.12</version>
+        <version>42.7.15</version>
       </dependency>
       <dependency>
         <groupId>commons-dbutils</groupId>
