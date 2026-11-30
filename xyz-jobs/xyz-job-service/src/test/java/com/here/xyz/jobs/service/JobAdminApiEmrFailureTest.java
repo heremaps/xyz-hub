@@ -88,6 +88,16 @@ class JobAdminApiEmrFailureTest {
   }
 
   @Test
+  void clearsTheRetryableFlagOfAnEarlierAttemptIfTheJobRunFailedForAnotherReason() {
+    RuntimeInfo status = new RuntimeInfo().withFailedRetryable(true);
+
+    boolean changed = JobAdminApi.applyFailureInformationIfMissing(status, emrTaskFailure("ExitCode: 1. Error: Some error in the job"));
+
+    assertTrue(changed);
+    assertFalse(status.isFailedRetryable());
+  }
+
+  @Test
   void truncatesLongStateDetails() {
     RuntimeInfo status = new RuntimeInfo();
     String stateDetails = "x".repeat(3_000);
