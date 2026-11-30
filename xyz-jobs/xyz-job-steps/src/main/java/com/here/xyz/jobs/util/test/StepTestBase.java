@@ -121,6 +121,8 @@ public class StepTestBase {
   private static final long INITIAL_QUERY_WAIT_MILLIS = 500;
   private static final long QUERY_POLL_INTERVAL_MILLIS = 100;
   private static final long QUERY_WAIT_TIMEOUT_MILLIS = 5 * 60 * 1_000;
+  private static final long MATERIALIZATION_POLL_INTERVAL_MILLIS = 100;
+  private static final long MATERIALIZATION_WAIT_TIMEOUT_MILLIS = 10_000;
   private static final Logger logger = LogManager.getLogger();
   private static final S3Client s3Client;
   private static final String PG_HOST = System.getProperty("pg.host", "localhost");
@@ -295,7 +297,9 @@ public class StepTestBase {
     }
     catch (XyzWebClient.WebClientException e) {
       System.out.println("Hub Error: " + e.getMessage());
+      return;
     }
+    awaitLazyTableCleared(spaceId);
   }
 
   protected void deleteFeaturesInSpace(String spaceId, List<String> ids) {
@@ -304,7 +308,9 @@ public class StepTestBase {
     }
     catch (XyzWebClient.WebClientException e) {
       System.out.println("Hub Error: " + e.getMessage());
+      return;
     }
+    awaitLazyTableCleared(spaceId);
   }
 
   protected void putRandomFeatureCollectionToSpace(String spaceId, int featureCount) {
@@ -313,7 +319,9 @@ public class StepTestBase {
     }
     catch (XyzWebClient.WebClientException e) {
       System.out.println("Hub Error: " + e.getMessage());
+      return;
     }
+    awaitLazyTableCleared(spaceId);
   }
 
   protected void putRandomFeatureCollectionToSpace(String spaceId, int featureCount, float xmin, float ymin, float xmax, float ymax) {
@@ -323,6 +331,39 @@ public class StepTestBase {
     }
     catch (XyzWebClient.WebClientException e) {
       System.out.println("Hub Error: " + e.getMessage());
+      return;
+    }
+    awaitLazyTableCleared(spaceId);
+  }
+
+  /**
+   * A write that materializes a lazy space's table clears its {@code lazyTable} flag only after the write's response
+   * (see {@code LazyTableClearing}), so a statistics read right after such a write can still see that flag and read the
+   * empty-space template instead of the table the write just went to. Waits for the clear with a cheap space-config
+   * read instead of a connector round-trip, and returns immediately for a space that was not lazy to begin with.
+   */
+  private void awaitLazyTableCleared(String spaceId) {
+    long deadline = System.currentTimeMillis() + MATERIALIZATION_WAIT_TIMEOUT_MILLIS;
+    while (isLazyTable(spaceId)) {
+      if (System.currentTimeMillis() > deadline)
+        return;
+      try {
+        Thread.sleep(MATERIALIZATION_POLL_INTERVAL_MILLIS);
+      }
+      catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
+  }
+
+  private boolean isLazyTable(String spaceId) {
+    try {
+      Space space = hubWebClient().loadSpace(spaceId, true);
+      return space.getStorage() != null && Space.isLazyTable(space.getStorage().getParams());
+    }
+    catch (XyzWebClient.WebClientException e) {
+      return false;
     }
   }
 
