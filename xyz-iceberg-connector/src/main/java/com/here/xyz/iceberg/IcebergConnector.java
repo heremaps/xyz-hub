@@ -86,6 +86,7 @@ import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.GeometryFactory;
 import org.locationtech.jts.geom.Point;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
 
 /**
  * A read-only connector for exported space versions stored in Apache Iceberg tables.
@@ -104,6 +105,14 @@ public class IcebergConnector extends StorageConnector {
   private static final double MIN_UTM_LATITUDE = -80;
   private static final double MAX_UTM_LATITUDE = 84;
   private static final GeometryFactory GEOMETRY_FACTORY = new GeometryFactory();
+  /**
+   * The waits before the retries of an iterate page with a page token, see {@link #runPage}
+   */
+  private static final long[] PAGE_RETRY_WAITS_MS = {200, 400, 800};
+  /**
+   * The time which must be left of the request timeout after the wait for a retry of an iterate page
+   */
+  private static final long PAGE_RETRY_MIN_REMAINING_MS = 1_000;
 
   private IcebergConnectorConfig config;
   private IcebergTables tables;
@@ -141,28 +150,85 @@ public class IcebergConnector extends StorageConnector {
 
     long startTime = System.currentTimeMillis();
     IcebergLocation location = location(event);
-    SnapshotFiles files = tables.resolve(location);
-    if (tokenSnapshotId != null && tokenSnapshotId != files.snapshotId())
-      throw new ErrorResponseException(ILLEGAL_ARGUMENT, "The page token belongs to another version of the data");
-    if (start.fileIndex() > files.tasks().size())
-      throw new ErrorResponseException(ILLEGAL_ARGUMENT, "Invalid page token");
-
-    FeatureScan scan = newScan(event, files, startTime).withFilters(filters).withLimit(event.getLimit()).withPaging(start);
-    //An iteration never switches the backend, so it only starts here if no page can fail because of a row group above the budget
+    Result result;
+    long snapshotId;
     if (tokenSnapshotId == null) {
+      SnapshotFiles files = tables.resolve(location);
+      FeatureScan scan = newScan(event, files, startTime).withFilters(filters).withLimit(event.getLimit()).withPaging(start);
+      //An iteration never switches the backend, so it only starts here if no page can fail because of a row group above the budget
       long maxRowGroupBytes = scan.maxRowGroupBytes(startTime + config.requestTimeoutMs());
       if (maxRowGroupBytes > config.maxBytesPerRequest())
         throw notImplemented("Iterating a version with a row group of " + maxRowGroupBytes + " bytes (more than maxBytesPerRequest "
             + config.maxBytesPerRequest() + ")");
+      result = run(event, location, files, scan, startTime);
+      snapshotId = files.snapshotId();
     }
-    Result result = run(event, location, files, scan, startTime);
+    else {
+      result = runPage(event, location, tokenSnapshotId, filters, start, startTime);
+      snapshotId = tokenSnapshotId;
+    }
     FeatureCollection response = response(result);
     if (result.next() != null) {
-      String nextToken = new PageToken(files.snapshotId(), result.next()).toString();
+      String nextToken = new PageToken(snapshotId, result.next()).toString();
       response.setHandle(nextToken); //Kept for backwards compatibility, like in the PSQL connector
       response.setNextPageToken(nextToken);
     }
     return response;
+  }
+
+  /**
+   * Reads an iterate page with a page token, retrying it after a throttling or server error of the storage while the request
+   * timeout leaves time for it. Each attempt also loads the table and its planned files, which an instance without them in its
+   * caches reads from the storage, too. Only these pages are retried: they are read only from Iceberg, so the Hub has no other
+   * storage to fall back to for them, and a page restarts at the file, row group and row of its token, so a rerun returns the same
+   * features. All other reads fail fast and the Hub reads them from the space's own connector.
+   */
+  private Result runPage(IterateFeaturesEvent<?> event, IcebergLocation location, long tokenSnapshotId,
+      List<List<ColumnFilter>> filters, Position start, long startTime) throws ErrorResponseException, InterruptedException {
+    for (int attempt = 1; ; attempt++) {
+      try {
+        return readPage(event, location, tokenSnapshotId, filters, start, startTime);
+      }
+      catch (RuntimeException e) {
+        if (!isRetryable(e) || attempt > PAGE_RETRY_WAITS_MS.length)
+          throw e;
+        long waitMs = PAGE_RETRY_WAITS_MS[attempt - 1];
+        if (System.currentTimeMillis() + waitMs + PAGE_RETRY_MIN_REMAINING_MS > startTime + config.requestTimeoutMs())
+          throw e;
+        logger.warn("{} Retrying the iterate page after attempt {} in {} ms, location={}: {}", traceItem, attempt, waitMs, location,
+            retryableCause(e).toString());
+        Thread.sleep(waitMs);
+      }
+    }
+  }
+
+  /**
+   * One attempt of {@link #runPage}
+   */
+  private Result readPage(IterateFeaturesEvent<?> event, IcebergLocation location, long tokenSnapshotId,
+      List<List<ColumnFilter>> filters, Position start, long startTime) throws ErrorResponseException {
+    SnapshotFiles files = tables.resolve(location);
+    if (tokenSnapshotId != files.snapshotId())
+      throw new ErrorResponseException(ILLEGAL_ARGUMENT, "The page token belongs to another version of the data");
+    if (start.fileIndex() > files.tasks().size())
+      throw new ErrorResponseException(ILLEGAL_ARGUMENT, "Invalid page token");
+    FeatureScan scan = newScan(event, files, startTime).withFilters(filters).withLimit(event.getLimit()).withPaging(start);
+    return run(event, location, files, scan, startTime);
+  }
+
+  /**
+   * Whether the failure is a throttling or server error of the storage, which a later attempt may not get
+   */
+  static boolean isRetryable(Throwable failure) {
+    return retryableCause(failure) != null;
+  }
+
+  private static AwsServiceException retryableCause(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause())
+      if (cause instanceof AwsServiceException serviceException && (serviceException.isThrottlingException()
+          || serviceException.statusCode() >= 500 && serviceException.statusCode() <= 599))
+        return serviceException;
+    return null;
   }
 
   @Override

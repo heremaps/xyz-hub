@@ -31,19 +31,58 @@ class IcebergConnectorConfigTest {
   void usesTheDefaults() {
     IcebergConnectorConfig config = IcebergConnectorConfig.from(Map.of(), name -> null);
     assertThat(config.catalogName()).isEqualTo("iceberg");
-    assertThat(config.catalogProperties()).isEmpty();
+    assertThat(config.catalogProperties()).isEqualTo(Map.of("s3.retry.num-retries", "3", "s3.retry.min-wait-ms", "50",
+        "s3.retry.max-wait-ms", "400"));
     assertThat(config.maxBytesPerRequest()).isEqualTo(268_435_456L);
     assertThat(config.maxResponseBytes()).isEqualTo(104_857_600L);
     assertThat(config.requestTimeoutMs()).isEqualTo(9_000);
     assertThat(config.scanCacheHeapShare()).isEqualTo(0.05);
     assertThat(config.footerCacheHeapShare()).isEqualTo(0.02);
     assertThat(config.tableCacheTtlSeconds()).isEqualTo(60);
+    assertThat(config.catalogIdleTimeoutSeconds()).isEqualTo(600);
     assertThat(config.planningThreads()).isEqualTo(2);
     assertThat(config.missingCacheTtlSeconds()).isEqualTo(30);
     assertThat(config.filterColumns()).isEqualTo(Map.of("momType", "mom_type"));
     assertThat(config.twoStepReads()).isTrue();
     assertThat(config.rangeReadThreads()).isEqualTo(32);
     assertThat(config.pageIndexCacheHeapShare()).isEqualTo(0.05);
+  }
+
+  @Test
+  void explicitRetrySettingsWin() {
+    IcebergConnectorConfig config = IcebergConnectorConfig.from(Map.of("catalogProperties", Map.of("type", "hadoop",
+        "s3.retry.num-retries", 7)), name -> null);
+    assertThat(config.catalogProperties()).containsEntry("type", "hadoop").containsEntry("s3.retry.num-retries", "7")
+        .containsEntry("s3.retry.min-wait-ms", "50").containsEntry("s3.retry.max-wait-ms", "400");
+  }
+
+  @Test
+  void rejectsInvalidRetrySettings() {
+    assertThatThrownBy(() -> IcebergConnectorConfig.from(Map.of("catalogProperties", Map.of("s3.retry.num-retries", "-1")),
+        name -> null))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("s3.retry.num-retries must be a non-negative integer");
+    assertThatThrownBy(() -> IcebergConnectorConfig.from(Map.of("catalogProperties", Map.of("s3.retry.min-wait-ms", "soon")),
+        name -> null))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("s3.retry.min-wait-ms must be a non-negative integer");
+    assertThatThrownBy(() -> IcebergConnectorConfig.from(Map.of("catalogProperties", Map.of("s3.retry.max-wait-ms", "1.5")),
+        name -> null))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("s3.retry.max-wait-ms must be a non-negative integer");
+    assertThatThrownBy(() -> IcebergConnectorConfig.from(Map.of("catalogProperties", Map.of("s3.retry.min-wait-ms", "500")),
+        name -> null))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("s3.retry.min-wait-ms must not be greater than s3.retry.max-wait-ms");
+  }
+
+  @Test
+  void theRetrySettingsArePartOfTheCatalogKey() {
+    IcebergConnectorConfig a = IcebergConnectorConfig.from(Map.of("catalogProperties", Map.of("type", "hadoop")), n -> null);
+    IcebergConnectorConfig b = IcebergConnectorConfig.from(Map.of("catalogProperties", Map.of("type", "hadoop",
+        "s3.retry.max-wait-ms", "800")), n -> null);
+    assertThat(a.catalogKey()).isNotEqualTo(b.catalogKey());
+    assertThat(a.catalogKey().catalogProperties()).containsEntry("s3.retry.max-wait-ms", "400");
   }
 
   @Test
@@ -81,6 +120,19 @@ class IcebergConnectorConfigTest {
         n -> null);
     IcebergConnectorConfig d = IcebergConnectorConfig.from(Map.of("catalogProperties", catalog, "twoStepReads", false), n -> null);
     assertThat(a.catalogKey()).isNotEqualTo(b.catalogKey()).isNotEqualTo(c.catalogKey()).isEqualTo(d.catalogKey());
+  }
+
+  @Test
+  void readsTheCatalogIdleTimeout() {
+    Map<String, Object> catalog = Map.of("type", "hadoop", "warehouse", "file:/tmp/w");
+    IcebergConnectorConfig a = IcebergConnectorConfig.from(Map.of("catalogProperties", catalog), n -> null);
+    IcebergConnectorConfig b = IcebergConnectorConfig.from(Map.of("catalogProperties", catalog, "catalogIdleTimeoutSeconds", 3600),
+        n -> null);
+    assertThat(b.catalogIdleTimeoutSeconds()).isEqualTo(3600);
+    assertThat(b.toString()).contains("catalogIdleTimeoutSeconds=3600");
+    assertThat(a.catalogKey()).isNotEqualTo(b.catalogKey());
+    assertThatThrownBy(() -> IcebergConnectorConfig.from(Map.of("catalogIdleTimeoutSeconds", 0), name -> null))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
