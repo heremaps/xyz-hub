@@ -67,6 +67,10 @@ jobs:
         working-directory: ./
         #The fat jars were already built and deployed by the steps above, no need to repackage them
         run: mvn verify -DskipTests=false -Dshade.skip=true -pl '${{ matrix.modules }}'
+      #DIAGNOSTIC: investigating flaky job-steps failures; the xyz-hub container's own logs are not otherwise captured here.
+      - name: Dump XYZ Hub container logs on failure
+        if: failure()
+        run: docker compose -f docker-compose-dynamodb.yml logs xyz-hub
 
   #The check required by the branch protection of master. It has to keep reporting under the name
   #"test", which is what the protection rule asks for, while the matrix above reports one result per
