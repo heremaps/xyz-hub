@@ -417,7 +417,9 @@ public class Job implements XyzSerializable {
     return updateStep(step, existingStep.getStatus().getState(), true);
   }
 
-  //NOTE: This method is currently only used to update a step by its ID from incoming events (e.g., from EMR) rather than using an incoming step payload
+  //NOTE: Updates a step from a status only, not from a full step payload: for EMR job run state change events and for the
+  //status-only updates of async steps (e.g., a failure during STATE_CHECK, see JobAdminApi.postStepStatus).
+  //For FAILED, the status's failedRetryable is applied, so a retryable failure makes the job resumable.
   public Future<Void> updateStepStatus(String stepId, RuntimeInfo status, boolean cancelOnFailure) {
     final Step step = getStepById(stepId);
     if (step == null)
@@ -435,6 +437,8 @@ public class Job implements XyzSerializable {
         .withErrorCode(status.getErrorCode())
         .withErrorCause(status.getErrorCause())
         .withErrorMessage(status.getErrorMessage());
+    if (status.getState() == FAILED)
+      step.getStatus().setFailedRetryable(status.isFailedRetryable());
 
     return updateStep(step, existingStepState, cancelOnFailure);
   }
@@ -570,15 +574,20 @@ public class Job implements XyzSerializable {
 
   /**
    * Clears all runtime error fields on the global job status and all step statuses.
+   * That includes the failedRetryable flag, so only a failure of the resumed execution can make the job resumable again.
    */
   private void clearErrors() {
-    if (getStatus() != null)
+    if (getStatus() != null) {
       getStatus().clearErrors();
+      getStatus().setFailedRetryable(false);
+    }
 
     if (getSteps() != null)
       getSteps().stepStream().forEach(step -> {
-        if (step.getStatus() != null)
+        if (step.getStatus() != null) {
           step.getStatus().clearErrors();
+          step.getStatus().setFailedRetryable(false);
+        }
       });
   }
 
