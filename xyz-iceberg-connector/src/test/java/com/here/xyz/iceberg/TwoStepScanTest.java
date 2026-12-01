@@ -613,7 +613,7 @@ class TwoStepScanTest {
     return feature(id, momType, geometry, id + "-" + version);
   }
 
-  private static String pointFeature(String id, String momType, double lon, double lat, String name) {
+  static String pointFeature(String id, String momType, double lon, double lat, String name) {
     return feature(id, momType, point(lon, lat), name);
   }
 
@@ -649,13 +649,13 @@ class TwoStepScanTest {
     return ids;
   }
 
-  private static double[] coordinates(String pointJson) {
+  static double[] coordinates(String pointJson) {
     Matcher matcher = COORDINATES.matcher(pointJson);
     assertThat(matcher.find()).isTrue();
     return new double[] {Double.parseDouble(matcher.group(1)), Double.parseDouble(matcher.group(2))};
   }
 
-  private static Geometry box(double minX, double minY, double maxX, double maxY) {
+  static Geometry box(double minX, double minY, double maxX, double maxY) {
     return GEOMETRY_FACTORY.toGeometry(new Envelope(minX, maxX, minY, maxY));
   }
 
