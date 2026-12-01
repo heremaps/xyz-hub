@@ -121,12 +121,12 @@ class S3RequestsTest {
 
       Measurement cold = measure("small_files tile cold", tables, files, tile, Long.MAX_VALUE, latency);
       assertThat(cold.features).isEqualTo(expected);
-      //Per file: the footer (2 GETs), the page index, the bbox pages and the geometry and feature pages
-      assertGets(cold, 5 * 60, 24, 3);
+      //Per file one GET of the whole file, and one of its deletion vector, in parallel: one round
+      assertGets(cold, 60, 24, 1);
       Measurement warm = measure("small_files tile warm", tables, files, tile, Long.MAX_VALUE, latency);
       assertThat(warm.features).isEqualTo(expected);
-      //The deletion vectors are read again
-      assertGets(warm, 2 * 60, 24, 3);
+      //The deletion vectors are cached
+      assertGets(warm, 60, 0, 1);
 
       IcebergTables limitedTables = newTables(latency);
       SnapshotFiles limitedFiles = resolve(limitedTables, SMALL_FILES);
@@ -134,11 +134,11 @@ class S3RequestsTest {
       Measurement limitedCold = measure("small_files tile limit 50 cold", limitedTables, limitedFiles, tile, 50, latency);
       assertThat(limitedCold.features).isEqualTo(expectedLimited).hasSize(50);
       //Only the files of the first groups: the files depend on the order of the file names, the GETs per file do not
-      assertGets(limitedCold, 5 * limitedCold.filesTouched, limitedCold.dvGets, 3);
+      assertGets(limitedCold, limitedCold.filesTouched, limitedCold.dvGets, 1);
       Measurement limitedWarm = measure("small_files tile limit 50 warm", limitedTables, limitedFiles, tile, 50, latency);
       assertThat(limitedWarm.features).isEqualTo(expectedLimited);
       assertThat(limitedWarm.filesTouched).isEqualTo(limitedCold.filesTouched);
-      assertGets(limitedWarm, 2 * limitedWarm.filesTouched, limitedCold.dvGets, 3);
+      assertGets(limitedWarm, limitedWarm.filesTouched, 0, 1);
     }
   }
 
@@ -156,11 +156,60 @@ class S3RequestsTest {
 
       Measurement cold = measure("large_file small bbox cold", tables, files, small, Long.MAX_VALUE, latency);
       assertThat(cold.features).isEqualTo(expected);
-      //The footer (2 GETs), the page index, the bbox pages and the geometry and feature pages (2 ranges)
-      assertGets(cold, 6, 1, 3);
+      //The end of the file with the footer and the page index, the bbox pages and the geometry and feature pages (2 ranges)
+      assertGets(cold, 4, 1, 3);
       Measurement warm = measure("large_file small bbox warm", tables, files, small, Long.MAX_VALUE, latency);
       assertThat(warm.features).isEqualTo(expected);
-      assertGets(warm, 3, 1, 3);
+      //Footer, page index and deletion vector are cached
+      assertGets(warm, 3, 0, 2);
+    }
+  }
+
+  @Test
+  void pageRangesOfSmallFiles() {
+    Geometry tile = box(4.98, 49.98, 5.02, 50.02);
+    List<String> expected = rowGroupReader(SMALL_FILES, tile, Long.MAX_VALUE);
+    for (long latency : new long[] {0, LATENCY_MS}) {
+      //The files are not read whole: the page index comes from the footer read
+      IcebergTables tables = newTables(latency, Map.of("smallFileBytes", 0));
+      SnapshotFiles files = resolve(tables, SMALL_FILES);
+      Measurement cold = measure("small_files tile page ranges cold", tables, files, tile, Long.MAX_VALUE, latency);
+      assertThat(cold.features).isEqualTo(expected);
+      assertGets(cold, 3 * 60, 24, 3);
+      Measurement warm = measure("small_files tile page ranges warm", tables, files, tile, Long.MAX_VALUE, latency);
+      assertThat(warm.features).isEqualTo(expected);
+      assertGets(warm, 2 * 60, 0, 2);
+    }
+    //A footer read shorter than the footer reads the rest of the footer with a second bounded read, the page index with a third
+    IcebergTables tables = newTables(0, Map.of("smallFileBytes", 0, "footerReadBytes", 8));
+    SnapshotFiles files = resolve(tables, SMALL_FILES);
+    Measurement cold = measure("small_files tile page ranges footerReadBytes 8 cold", tables, files, tile, Long.MAX_VALUE, 0);
+    assertThat(cold.features).isEqualTo(expected);
+    assertGets(cold, 5 * 60, 24, 3);
+  }
+
+  @Test
+  void theRowGroupReaderReadsTheFooterWithOneGetAndCachesDeletionVectors() {
+    Geometry tile = box(4.98, 49.98, 5.02, 50.02);
+    IcebergTables tables = newTables(0);
+    SnapshotFiles files = resolve(tables, SMALL_FILES);
+    RecordingS3Client client = ((S3ModelFileIO) files.table().io()).client();
+    List<String> expected = rowGroupReader(SMALL_FILES, tile, Long.MAX_VALUE);
+    for (int read = 0; read < 2; read++) {
+      client.clear();
+      List<String> features = new FeatureScan(tables, files)
+          .withBudget(new ReadBudget(Long.MAX_VALUE, Long.MAX_VALUE))
+          .withGeometry(tile)
+          .withTwoStepReads(false)
+          .run()
+          .features();
+      assertThat(features).isEqualTo(expected);
+      List<Get> gets = client.gets();
+      assertThat(gets.stream().filter(get -> get.key.endsWith(".puffin"))).as("deletion vector GETs").hasSize(read == 0 ? 24 : 0)
+          .allSatisfy(get -> assertThat(get.bounded()).isTrue());
+      //The footer with one bounded GET at the first read, then the row groups with Parquet's sequential reads
+      assertThat(gets.stream().filter(get -> get.key.endsWith(".parquet") && get.bounded())).as("bounded data file GETs")
+          .hasSize(read == 0 ? 60 : 0);
     }
   }
 
@@ -179,6 +228,8 @@ class S3RequestsTest {
       int dvGets, long bytes, int rounds, long ms) {}
 
   private static void assertGets(Measurement measurement, int dataGets, int dvGets, int rounds) {
+    assertThat(measurement.openEndedGets).as("open-ended GETs of " + measurement.scenario).isZero();
+    assertThat(measurement.aborted).as("aborted GETs of " + measurement.scenario).isZero();
     assertThat(measurement.dataGets).as("data file GETs of " + measurement.scenario).isEqualTo(dataGets);
     assertThat(measurement.dvGets).as("deletion vector GETs of " + measurement.scenario).isEqualTo(dvGets);
     assertThat(measurement.rounds).as("rounds of " + measurement.scenario).isEqualTo(rounds);
@@ -243,7 +294,11 @@ class S3RequestsTest {
    * A new catalog configuration, so the caches start empty.
    */
   private static IcebergTables newTables(long latencyMs) {
-    Map<String, Object> params = new HashMap<>(TwoStepScanTest.connectorParams(warehouse, Map.of()));
+    return newTables(latencyMs, Map.of());
+  }
+
+  private static IcebergTables newTables(long latencyMs, Map<String, Object> overrides) {
+    Map<String, Object> params = new HashMap<>(TwoStepScanTest.connectorParams(warehouse, overrides));
     params.put("catalogName", "s3_requests_" + CATALOGS.incrementAndGet());
     params.put("catalogProperties", Map.of("type", "hadoop", "warehouse", warehouse, "io-impl", S3ModelFileIO.class.getName(),
         S3ModelFileIO.LATENCY_PROPERTY, String.valueOf(latencyMs)));

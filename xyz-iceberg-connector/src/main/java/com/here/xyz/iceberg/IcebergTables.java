@@ -34,6 +34,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
@@ -45,10 +46,12 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.function.ToLongFunction;
 import java.util.stream.Stream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogUtil;
+import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
@@ -57,11 +60,16 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.data.BaseDeleteLoader;
+import org.apache.iceberg.data.DeleteLoader;
+import org.apache.iceberg.deletes.PositionDeleteIndex;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.util.ContentFileUtil;
+import org.apache.iceberg.util.StructLikeSet;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
@@ -86,6 +94,10 @@ final class IcebergTables {
   private static final int TASK_WEIGHT_BYTES = 2048;
   private static final int MAX_MISSING_ENTRIES = 10_000;
   private static final int MAX_ROW_GROUP_SIZE_ENTRIES = 10_000;
+  /**
+   * The weight of a cached deletion vector in addition to its serialized size
+   */
+  private static final int DELETION_VECTOR_OVERHEAD_BYTES = 64;
   private static final Cache<CatalogKey, IcebergTables> INSTANCES = Caffeine.newBuilder()
       .expireAfter(new IdleTimeout())
       .scheduler(Scheduler.systemScheduler())
@@ -104,6 +116,10 @@ final class IcebergTables {
   private final Cache<ScanKey, List<FileScanTask>> scans;
   private final Cache<String, byte[]> footers;
   private final Cache<String, PageIndex> pageIndexes;
+  /**
+   * The deletion vectors by the location, offset and length of their blob
+   */
+  private final Cache<String, CachedDeletes> deletionVectors;
   /**
    * Tables (by identifier) and refs (by identifier and ref name) which do not exist
    */
@@ -135,6 +151,11 @@ final class IcebergTables {
     pageIndexes = Caffeine.newBuilder()
         .maximumWeight((long) (maxMemory * key.pageIndexCacheHeapShare()))
         .<String, PageIndex>weigher((location, index) -> index.bytes().length)
+        .build();
+    deletionVectors = Caffeine.newBuilder()
+        .maximumWeight((long) (maxMemory * key.deletionVectorCacheHeapShare()))
+        .<String, CachedDeletes>weigher((blob, deletes) -> (int) Math.min(Integer.MAX_VALUE,
+            deletes.bytes() + DELETION_VECTOR_OVERHEAD_BYTES))
         .build();
     missing = Caffeine.newBuilder()
         .expireAfterWrite(Duration.ofSeconds(key.missingCacheTtlSeconds()))
@@ -177,6 +198,7 @@ final class IcebergTables {
     scans.invalidateAll();
     footers.invalidateAll();
     pageIndexes.invalidateAll();
+    deletionVectors.invalidateAll();
     missing.invalidateAll();
     maxRowGroupBytes.invalidateAll();
     if (catalog instanceof Closeable closeable) {
@@ -245,8 +267,68 @@ final class IcebergTables {
   /**
    * Opens a data file so that the bytes read count against the budget and the Parquet footer comes from the footer cache.
    */
-  InputFile dataFile(InputFile file, ReadBudget budget) {
-    return new TailCachingInputFile(new CountingInputFile(file, budget), footers);
+  TailCachingInputFile dataFile(InputFile file, ReadBudget budget) {
+    return new TailCachingInputFile(new CountingInputFile(file, budget), footers, key.footerReadBytes());
+  }
+
+  /**
+   * The size up to which the two-step reader reads a data file whole, see {@link IcebergConnectorConfig#smallFileBytes()}
+   */
+  long smallFileBytes() {
+    return key.smallFileBytes();
+  }
+
+  /**
+   * Caches the footer of a data file which was read whole.
+   *
+   * @param bytes All bytes of the file
+   */
+  void cacheFooter(String location, byte[] bytes) {
+    byte[] tail = TailCachingInputFile.footerTail(bytes);
+    if (tail != null)
+      footers.put(location, tail);
+  }
+
+  /**
+   * Loads the position deletes of a data file. A single deletion vector (format version 3) is cached by the location, offset and
+   * length of its blob, as it is immutable, so it is read from storage only once.
+   *
+   * @param open Opens a delete file, so that its reads count against the budget; it is called only for reads from storage
+   */
+  PositionDeleteIndex positionDeletes(Iterable<DeleteFile> deletes, CharSequence dataFile, Function<DeleteFile, InputFile> open) {
+    return positionDeletes(deletes, dataFile, new BaseDeleteLoader(open));
+  }
+
+  /**
+   * A delete loader for Iceberg's delete filter, which takes deletion vectors from the cache, see
+   * {@link #positionDeletes(Iterable, CharSequence, Function)}.
+   */
+  DeleteLoader deleteLoader(Function<DeleteFile, InputFile> open) {
+    BaseDeleteLoader loader = new BaseDeleteLoader(open);
+    return new DeleteLoader() {
+      @Override
+      public StructLikeSet loadEqualityDeletes(Iterable<DeleteFile> deleteFiles, Schema projection) {
+        return loader.loadEqualityDeletes(deleteFiles, projection);
+      }
+
+      @Override
+      public PositionDeleteIndex loadPositionDeletes(Iterable<DeleteFile> deleteFiles, CharSequence filePath) {
+        return positionDeletes(deleteFiles, filePath, loader);
+      }
+    };
+  }
+
+  private PositionDeleteIndex positionDeletes(Iterable<DeleteFile> deletes, CharSequence dataFile, BaseDeleteLoader loader) {
+    if (!ContentFileUtil.containsSingleDV(deletes))
+      return loader.loadPositionDeletes(deletes, dataFile);
+    DeleteFile dv = deletes.iterator().next();
+    String blob = dv.location() + "#" + dv.contentOffset() + "#" + dv.contentSizeInBytes();
+    CachedDeletes cached = deletionVectors.getIfPresent(blob);
+    if (cached != null)
+      return cached.index();
+    PositionDeleteIndex index = loader.loadPositionDeletes(deletes, dataFile);
+    deletionVectors.put(blob, new CachedDeletes(index, dv.contentSizeInBytes()));
+    return index;
   }
 
   /**
@@ -279,9 +361,43 @@ final class IcebergTables {
    * @return The page index, or null if the file has none
    */
   PageIndex pageIndex(InputFile file, ParquetMetadata footer, ReadBudget budget) {
+    return pageIndex(file, footer, budget, null);
+  }
+
+  /**
+   * Like {@link #pageIndex(InputFile, ParquetMetadata, ReadBudget)}, but takes the page index from bytes at the end of the file
+   * which were read already, if they contain it.
+   *
+   * @param tail Bytes which end at the end of the file, already counted against the budget, or null
+   */
+  PageIndex pageIndex(InputFile file, ParquetMetadata footer, ReadBudget budget, byte[] tail) {
     PageIndex cached = pageIndexes.getIfPresent(file.location());
     if (cached != null)
       return cached;
+    long[] region = pageIndexRegion(footer);
+    if (region == null)
+      return null;
+    long start = region[0];
+    int length = (int) region[1];
+    long tailStart = tail == null ? Long.MAX_VALUE : file.getLength() - tail.length;
+    byte[] bytes;
+    if (start >= tailStart)
+      bytes = Arrays.copyOfRange(tail, (int) (start - tailStart), (int) (start - tailStart) + length);
+    else {
+      budget.reserve(length);
+      bytes = rangeReader.read(file, start, length);
+    }
+    PageIndex index = new PageIndex(start, bytes);
+    pageIndexes.put(file.location(), index);
+    return index;
+  }
+
+  /**
+   * The region of the page index of a file: all its column indexes and offset indexes.
+   *
+   * @return {offset, length}, or null if the file has no page index
+   */
+  static long[] pageIndexRegion(ParquetMetadata footer) {
     long start = Long.MAX_VALUE, end = 0;
     for (BlockMetaData block : footer.getBlocks())
       for (ColumnChunkMetaData chunk : block.getColumns())
@@ -292,11 +408,7 @@ final class IcebergTables {
           }
     if (end <= start || end - start > Integer.MAX_VALUE)
       return null;
-    int length = (int) (end - start);
-    budget.reserve(length);
-    PageIndex index = new PageIndex(start, rangeReader.read(file, start, length));
-    pageIndexes.put(file.location(), index);
-    return index;
+    return new long[] {start, end - start};
   }
 
   /**
@@ -386,6 +498,11 @@ final class IcebergTables {
    * @param offset The position of the first byte in the file
    */
   record PageIndex(long offset, byte[] bytes) {}
+
+  /**
+   * @param bytes The serialized size of the deletion vector
+   */
+  private record CachedDeletes(PositionDeleteIndex index, long bytes) {}
 
   private record ScanKey(TableIdentifier table, long snapshotId) {}
 

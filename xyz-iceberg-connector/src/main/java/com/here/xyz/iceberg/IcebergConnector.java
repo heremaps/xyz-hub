@@ -324,11 +324,11 @@ public class IcebergConnector extends StorageConnector {
       FeatureScan.Stats stats = scan.stats();
       logger.info("{} iceberg-read event={} location={} snapshot={} reader={} filesPlanned={} filesPruned={} filesRead={} "
               + "rowGroupsRead={} bytesRead={} rowsScanned={} rowsMatched={} rounds={} rangeReads={} unplannedReads={} pagesRead={} "
-              + "round1Rows={} round1CpuMs={} round2CpuMs={} pageIndexBytes={} ms={} outcome={}", traceItem,
+              + "round1Rows={} round1CpuMs={} round2CpuMs={} pageIndexBytes={} wholeFiles={} deleteReads={} ms={} outcome={}", traceItem,
           event.getClass().getSimpleName(), location, files.snapshotId(), stats.reader, stats.filesPlanned, stats.filesPruned,
           stats.filesRead, stats.rowGroupsRead, scan.bytesRead(), stats.rowsScanned, stats.rowsMatched, stats.rounds,
           stats.rangeReads, stats.unplannedReads, stats.pagesRead, stats.round1Rows, stats.round1Nanos / 1_000_000,
-          stats.round2Nanos / 1_000_000, stats.pageIndexBytes, System.currentTimeMillis() - startTime,
+          stats.round2Nanos / 1_000_000, stats.pageIndexBytes, stats.wholeFiles, stats.deleteReads, System.currentTimeMillis() - startTime,
           result != null ? "ok" : "error");
     }
   }

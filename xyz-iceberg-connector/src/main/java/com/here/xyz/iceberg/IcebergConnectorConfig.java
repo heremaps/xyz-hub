@@ -58,11 +58,19 @@ import java.util.regex.Pattern;
  *     false, spatial reads read whole row groups like iterations and searches.
  * @param rangeReadThreads The number of threads for the parallel range reads of the two-step reader
  * @param pageIndexCacheHeapShare The share of the max heap for the cache of the Parquet page indexes (column and offset indexes)
+ * @param smallFileBytes The two-step reader reads a data file of at most this size whole, with one range read, and serves all
+ *     its reads from memory: footer, page index and pages. 0 turns it off. At most {@link #MAX_SMALL_FILE_BYTES}.
+ * @param footerReadBytes The bytes at the end of a data file which one range read fetches for the Parquet footer of a file that is
+ *     not in the footer cache: the footer and, if it fits, the page index before it. A longer footer costs one more range read.
+ *     Between {@link #MIN_FOOTER_READ_BYTES} and {@link #MAX_FOOTER_READ_BYTES}.
+ * @param deletionVectorCacheHeapShare The share of the max heap for the cache of the deletion vectors, by the location, offset and
+ *     length of their blob (they are immutable)
  */
 public record IcebergConnectorConfig(String catalogName, Map<String, String> catalogProperties, long maxBytesPerRequest,
     long maxResponseBytes, long requestTimeoutMs, double scanCacheHeapShare, double footerCacheHeapShare, long tableCacheTtlSeconds,
     long catalogIdleTimeoutSeconds, long missingCacheTtlSeconds, int planningThreads, Map<String, String> filterColumns,
-    boolean twoStepReads, int rangeReadThreads, double pageIndexCacheHeapShare) {
+    boolean twoStepReads, int rangeReadThreads, double pageIndexCacheHeapShare, long smallFileBytes, int footerReadBytes,
+    double deletionVectorCacheHeapShare) {
 
   static final String DEFAULT_CATALOG_NAME = "iceberg";
   static final long DEFAULT_MAX_BYTES_PER_REQUEST = 256L * 1024 * 1024;
@@ -77,6 +85,12 @@ public record IcebergConnectorConfig(String catalogName, Map<String, String> cat
   static final boolean DEFAULT_TWO_STEP_READS = true;
   static final int DEFAULT_RANGE_READ_THREADS = 32;
   static final double DEFAULT_PAGE_INDEX_CACHE_HEAP_SHARE = 0.05;
+  static final long DEFAULT_SMALL_FILE_BYTES = 512 * 1024;
+  static final long MAX_SMALL_FILE_BYTES = RangeReader.MAX_MERGED_LENGTH;
+  static final int DEFAULT_FOOTER_READ_BYTES = 64 * 1024;
+  static final int MIN_FOOTER_READ_BYTES = 8;
+  static final int MAX_FOOTER_READ_BYTES = 8 * 1024 * 1024;
+  static final double DEFAULT_DELETION_VECTOR_CACHE_HEAP_SHARE = 0.02;
   public static final Map<String, String> DEFAULT_FILTER_COLUMNS = Map.of("momType", "mom_type");
   static final String FILTER_COLUMNS_PARAM = "filterColumns";
   /**
@@ -120,6 +134,11 @@ public record IcebergConnectorConfig(String catalogName, Map<String, String> cat
     requirePositive(planningThreads, "planningThreads");
     requirePositive(rangeReadThreads, "rangeReadThreads");
     requireShare(pageIndexCacheHeapShare, "pageIndexCacheHeapShare");
+    if (smallFileBytes < 0 || smallFileBytes > MAX_SMALL_FILE_BYTES)
+      throw new IllegalArgumentException("smallFileBytes must be between 0 and " + MAX_SMALL_FILE_BYTES);
+    if (footerReadBytes < MIN_FOOTER_READ_BYTES || footerReadBytes > MAX_FOOTER_READ_BYTES)
+      throw new IllegalArgumentException("footerReadBytes must be between " + MIN_FOOTER_READ_BYTES + " and " + MAX_FOOTER_READ_BYTES);
+    requireShare(deletionVectorCacheHeapShare, "deletionVectorCacheHeapShare");
     if ("true".equalsIgnoreCase(catalogProperties.get(LEGACY_MD5_PLUGIN_PROPERTY)))
       throw new IllegalArgumentException(LEGACY_MD5_PLUGIN_PROPERTY + "=true is not supported by the AWS SDK version of the Hub");
   }
@@ -148,7 +167,10 @@ public record IcebergConnectorConfig(String catalogName, Map<String, String> cat
         filterColumns(params),
         boolParam(params, "twoStepReads", DEFAULT_TWO_STEP_READS),
         intParam(params, "rangeReadThreads", DEFAULT_RANGE_READ_THREADS),
-        doubleParam(params, "pageIndexCacheHeapShare", DEFAULT_PAGE_INDEX_CACHE_HEAP_SHARE));
+        doubleParam(params, "pageIndexCacheHeapShare", DEFAULT_PAGE_INDEX_CACHE_HEAP_SHARE),
+        longParam(params, "smallFileBytes", DEFAULT_SMALL_FILE_BYTES),
+        intParam(params, "footerReadBytes", DEFAULT_FOOTER_READ_BYTES),
+        doubleParam(params, "deletionVectorCacheHeapShare", DEFAULT_DELETION_VECTOR_CACHE_HEAP_SHARE));
   }
 
   /**
@@ -177,7 +199,7 @@ public record IcebergConnectorConfig(String catalogName, Map<String, String> cat
   CatalogKey catalogKey() {
     return new CatalogKey(catalogName, catalogProperties, scanCacheHeapShare, footerCacheHeapShare, tableCacheTtlSeconds,
         catalogIdleTimeoutSeconds, missingCacheTtlSeconds, planningThreads, filterColumns.values().stream().distinct().sorted().toList(),
-        rangeReadThreads, pageIndexCacheHeapShare);
+        rangeReadThreads, pageIndexCacheHeapShare, smallFileBytes, footerReadBytes, deletionVectorCacheHeapShare);
   }
 
   @Override
@@ -189,12 +211,15 @@ public record IcebergConnectorConfig(String catalogName, Map<String, String> cat
         + ", tableCacheTtlSeconds=" + tableCacheTtlSeconds + ", catalogIdleTimeoutSeconds=" + catalogIdleTimeoutSeconds
         + ", missingCacheTtlSeconds=" + missingCacheTtlSeconds
         + ", planningThreads=" + planningThreads + ", filterColumns=" + filterColumns + ", twoStepReads=" + twoStepReads
-        + ", rangeReadThreads=" + rangeReadThreads + ", pageIndexCacheHeapShare=" + pageIndexCacheHeapShare + "]";
+        + ", rangeReadThreads=" + rangeReadThreads + ", pageIndexCacheHeapShare=" + pageIndexCacheHeapShare + ", smallFileBytes="
+        + smallFileBytes + ", footerReadBytes=" + footerReadBytes + ", deletionVectorCacheHeapShare=" + deletionVectorCacheHeapShare
+        + "]";
   }
 
   record CatalogKey(String catalogName, Map<String, String> catalogProperties, double scanCacheHeapShare,
       double footerCacheHeapShare, long tableCacheTtlSeconds, long catalogIdleTimeoutSeconds, long missingCacheTtlSeconds,
-      int planningThreads, List<String> statsColumns, int rangeReadThreads, double pageIndexCacheHeapShare) {
+      int planningThreads, List<String> statsColumns, int rangeReadThreads, double pageIndexCacheHeapShare, long smallFileBytes,
+      int footerReadBytes, double deletionVectorCacheHeapShare) {
 
     @Override
     public String toString() {
