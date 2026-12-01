@@ -89,6 +89,15 @@
       <groupId>net.jodah</groupId>
       <artifactId>expiringmap</artifactId>
     </dependency>
+    <!--
+      SnapStart priming of the Lambda jars (snapstart.SnapStartPriming). Optional, so that it does not reach the Hub's classpath: the
+      Hub never loads SnapStartPriming. A Lambda module that primes its connector declares it, too.
+    -->
+    <dependency>
+      <groupId>org.crac</groupId>
+      <artifactId>crac</artifactId>
+      <optional>true</optional>
+    </dependency>
 
     <!-- Test -->
     <dependency>

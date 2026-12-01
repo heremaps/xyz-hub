@@ -55,7 +55,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.utils.http.SdkHttpUtils;
 
 /**
- * AWS clients for {@link SnapStartPriming} which never open a connection: their HTTP client answers Glue {@code GetTable} from
+ * AWS clients for {@link IcebergPriming} which never open a connection: their HTTP client answers Glue {@code GetTable} from
  * {@link #TABLES} and S3 {@code GetObject} and {@code HeadObject} from {@link #objects}, in this JVM. They run the SDK's request
  * pipeline (marshalling, signing with dummy credentials, unmarshalling) and Iceberg's Glue catalog and S3FileIO, so that their
  * classes are loaded and their code is compiled before the snapshot, without calling AWS.

@@ -26,6 +26,8 @@ import static org.apache.iceberg.types.Types.NestedField.required;
 
 import com.here.xyz.Payload;
 import com.here.xyz.XyzSerializable;
+import com.here.xyz.connectors.snapstart.ConnectorPriming;
+import com.here.xyz.connectors.snapstart.SnapStartPriming;
 import com.here.xyz.events.Event;
 import com.here.xyz.events.GetFeaturesByBBoxEvent;
 import com.here.xyz.events.GetFeaturesByGeometryEvent;
@@ -54,7 +56,6 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -89,9 +90,6 @@ import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.crac.Context;
-import org.crac.Core;
-import org.crac.Resource;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.GeometryFactory;
 import org.locationtech.jts.io.WKBWriter;
@@ -99,10 +97,9 @@ import software.amazon.awssdk.services.glue.GlueClient;
 import software.amazon.awssdk.services.s3.S3Client;
 
 /**
- * Primes the Lambda function before Lambda SnapStart takes the snapshot of the initialized execution environment: a CRaC
- * {@code beforeCheckpoint} hook, which Lambda runs once per published version, before the snapshot. Without it the snapshot holds a
- * JVM that has run nothing, so the first request after each restore loads and initializes the classes of event parsing, Iceberg,
- * Parquet, the AWS SDK and GeoTools (with its EPSG database) and runs their code in the interpreter.
+ * The SnapStart priming of the Iceberg connector ({@link ConnectorPriming}, run by {@link SnapStartPriming} before Lambda takes the
+ * snapshot). Without it the first request after each restore loads and initializes the classes of event parsing, Iceberg, Parquet,
+ * the AWS SDK and GeoTools (with its EPSG database) and runs their code in the interpreter.
  * <p>
  * The priming:
  * <ul>
@@ -120,12 +117,11 @@ import software.amazon.awssdk.services.s3.S3Client;
  * resolved, no connection opened and no DNS name resolved. The priming catalogs, their thread pools and caches are closed and the
  * in-memory table is dropped; the catalog of the connector params of the Hub is built by the first request after a restore.
  * <p>
- * {@link IcebergConnector} registers it only if the function is initialized for SnapStart. A failing step is logged and does not
- * fail the snapshot. Embedded in the Hub, this class is never loaded.
+ * Listed in {@code META-INF/services/com.here.xyz.connectors.snapstart.ConnectorPriming}, so only the "lambda" jar runs it, and only
+ * if the function is initialized for SnapStart.
  */
-final class SnapStartPriming implements Resource {
-
-  private static final Logger logger = LogManager.getLogger(SnapStartPriming.class);
+public final class IcebergPriming extends ConnectorPriming {
+  private static final Logger logger = LogManager.getLogger(IcebergPriming.class);
   static final String NAMESPACE = "snapstart_priming";
   static final String TABLE = "features";
   private static final String WAREHOUSE = "s3://snapstart-priming/warehouse";
@@ -133,72 +129,39 @@ final class SnapStartPriming implements Resource {
   private static final int ROUNDS = 3;
   private static final double MIN_LON = 8.5, MIN_LAT = 47.3;
   private static final GeometryFactory GEOMETRY_FACTORY = new GeometryFactory();
-  /**
-   * The registered instance: the CRaC context only keeps a weak reference to it
-   */
-  private static SnapStartPriming registered;
 
-  /**
-   * Registers the priming with the global CRaC context, once.
-   */
-  static synchronized void register() {
-    if (registered != null)
-      return;
-    registered = new SnapStartPriming();
-    Core.getGlobalContext().register(registered);
-    logger.info("Registered the SnapStart priming");
+  @Override
+  public String name() {
+    return "iceberg";
   }
 
   @Override
-  public void beforeCheckpoint(Context<? extends Resource> context) {
-    prime();
-  }
-
-  @Override
-  public void afterRestore(Context<? extends Resource> context) {}
-
-  /**
-   * The outcome of a priming.
-   *
-   * @param stepMillis The time of each step
-   * @param failures The steps which failed, with their error
-   * @param features The features which the reads returned
-   */
-  record Result(long millis, Map<String, Long> stepMillis, List<String> failures, int features) {}
-
-  /**
-   * Runs the priming. It never throws.
-   */
-  static Result prime() {
-    long start = System.currentTimeMillis();
-    Map<String, Long> stepMillis = new LinkedHashMap<>();
-    List<String> failures = new ArrayList<>();
-    int[] features = {0};
+  protected void prime(Steps steps) {
     InMemoryCatalog writer = new InMemoryCatalog();
     TableIdentifier identifier = TableIdentifier.of(Namespace.of(NAMESPACE), TABLE);
     Map<String, Object> wholeFiles = connectorParams(CATALOG_NAME, Map.of());
     Map<String, Object> pageRanges = connectorParams(CATALOG_NAME + "-ranges", Map.of("smallFileBytes", 0));
     try {
-      step("table", stepMillis, failures, () -> {
+      steps.run("table", () -> {
         writer.initialize(CATALOG_NAME, Map.of(CatalogProperties.WAREHOUSE_LOCATION, WAREHOUSE));
         Table table = writeTable(writer, identifier, 300);
         PrimingAws.TABLES.put(NAMESPACE + "." + TABLE, ((HasTableOperations) table).operations().current().metadataFileLocation());
       });
       IcebergLocation location = new IcebergLocation(NAMESPACE, TABLE, "v1");
-      step("events", stepMillis, failures, () -> {
+      steps.run("events", () -> {
         for (int round = 0; round < ROUNDS; round++) {
           expect(invoke(new HealthCheckEvent(), wholeFiles, null), null);
-          features[0] += readEvents(location, wholeFiles, true);
-          features[0] += readEvents(location, pageRanges, false);
+          steps.addFeatures(readEvents(location, wholeFiles, true));
+          steps.addFeatures(readEvents(location, pageRanges, false));
         }
         //The error response of an unsupported event
         expect(invoke(new GetStatisticsEvent(), wholeFiles, location), XyzError.NOT_IMPLEMENTED);
       });
-      step("aws clients", stepMillis, failures, SnapStartPriming::buildDefaultClients);
-      step("gzip", stepMillis, failures, () -> Payload.compress(new byte[64 * 1024]));
+      steps.run("aws clients", IcebergPriming::buildDefaultClients);
+      steps.run("gzip", () -> Payload.compress(new byte[64 * 1024]));
     }
     finally {
-      step("cleanup", stepMillis, failures, () -> {
+      steps.run("cleanup", () -> {
         IcebergTables.close(IcebergConnectorConfig.from(wholeFiles));
         IcebergTables.close(IcebergConnectorConfig.from(pageRanges));
         PrimingAws.TABLES.remove(NAMESPACE + "." + TABLE);
@@ -207,13 +170,6 @@ final class SnapStartPriming implements Resource {
         writer.close();
       });
     }
-    Result result = new Result(System.currentTimeMillis() - start, stepMillis, failures, features[0]);
-    if (failures.isEmpty())
-      logger.info("SnapStart priming took {} ms: {}, {} features read", result.millis(), stepMillis, result.features());
-    else
-      logger.warn("SnapStart priming took {} ms: {}, {} features read, failed steps: {}", result.millis(), stepMillis, result.features(),
-          failures);
-    return result;
   }
 
   /**
@@ -393,24 +349,5 @@ final class SnapStartPriming implements Resource {
     if (error != null)
       throw new IllegalStateException("Expected the error " + error + " instead of " + response.getClass().getSimpleName());
     return response instanceof FeatureCollection collection ? collection.getFeatures().size() : 0;
-  }
-
-  @FunctionalInterface
-  private interface Step {
-    void run() throws Exception;
-  }
-
-  private static void step(String name, Map<String, Long> stepMillis, List<String> failures, Step step) {
-    long start = System.currentTimeMillis();
-    try {
-      step.run();
-    }
-    catch (Exception | LinkageError e) {
-      failures.add(name + ": " + e);
-      logger.warn("The SnapStart priming step {} failed", name, e);
-    }
-    finally {
-      stepMillis.put(name, System.currentTimeMillis() - start);
-    }
   }
 }
