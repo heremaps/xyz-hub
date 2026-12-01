@@ -359,8 +359,8 @@
       <scope>runtime</scope>
     </dependency>
     <!--
-      SnapStart priming of the "lambda" jar (SnapStartPriming). Optional, so that it does not reach the Hub's classpath: the Hub never
-      loads SnapStartPriming.
+      SnapStart priming of the "lambda" jar (IcebergPriming, run by the hook of xyz-connectors). Optional, so that it does not reach the
+      Hub's classpath: the Hub never loads the hook.
     -->
     <dependency>
       <groupId>org.crac</groupId>

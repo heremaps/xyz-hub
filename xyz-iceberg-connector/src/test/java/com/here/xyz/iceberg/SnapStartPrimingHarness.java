@@ -22,6 +22,8 @@ package com.here.xyz.iceberg;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.here.xyz.XyzSerializable;
+import com.here.xyz.connectors.snapstart.ConnectorPriming.Result;
+import com.here.xyz.connectors.snapstart.SnapStartPriming;
 import com.here.xyz.events.Event;
 import com.here.xyz.events.GetFeaturesByBBoxEvent;
 import com.here.xyz.events.GetFeaturesByGeometryEvent;
@@ -49,11 +51,11 @@ import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.inmemory.InMemoryFileIO;
 
 /**
- * Measures the first requests of a fresh JVM with and without {@link SnapStartPriming}, like the first requests after a SnapStart
- * restore of a snapshot without and with the priming (without the restore itself). Run it with the "lambda" jar and the JIT and GC
- * settings of the Lambda java17 runtime:
+ * Measures the first requests of a fresh JVM with and without the SnapStart priming ({@link IcebergPriming}, through the shared
+ * hook {@link SnapStartPriming#primeAll()}), like the first requests after a SnapStart restore of a snapshot without and with the
+ * priming (without the restore itself). Run it with the "lambda" jar and the JIT and GC settings of the Lambda java17 runtime:
  * <pre>
- * CP=target/xyz-iceberg-connector-*-lambda.jar:target/test-classes
+ * CP=target/test-classes:target/xyz-iceberg-connector-*-lambda.jar
  * java -cp $CP com.here.xyz.iceberg.SnapStartPrimingHarness setup /tmp/priming-harness
  * java -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -cp $CP com.here.xyz.iceberg.SnapStartPrimingHarness cold /tmp/priming-harness
  * java -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -cp $CP com.here.xyz.iceberg.SnapStartPrimingHarness primed /tmp/priming-harness
@@ -86,7 +88,7 @@ public final class SnapStartPrimingHarness {
   private static void setup(Path dir) throws Exception {
     InMemoryCatalog catalog = new InMemoryCatalog();
     catalog.initialize(NAMESPACE, Map.of(CatalogProperties.WAREHOUSE_LOCATION, BUCKET + "warehouse"));
-    Table table = SnapStartPriming.writeTable(catalog, TableIdentifier.of(Namespace.of(NAMESPACE), TABLE), 5_000);
+    Table table = IcebergPriming.writeTable(catalog, TableIdentifier.of(Namespace.of(NAMESPACE), TABLE), 5_000);
     Files.createDirectories(dir.resolve("objects"));
     Field files = InMemoryFileIO.class.getDeclaredField("IN_MEMORY_FILES");
     files.setAccessible(true);
@@ -95,7 +97,7 @@ public final class SnapStartPrimingHarness {
         Files.write(dir.resolve("objects").resolve(URLEncoder.encode(file.getKey().toString(), UTF_8)), (byte[]) file.getValue());
     Files.writeString(dir.resolve("metadata-location"), ((HasTableOperations) table).operations().current().metadataFileLocation());
     IcebergLocation location = new IcebergLocation(NAMESPACE, TABLE, "v1");
-    Map<String, Object> params = SnapStartPriming.connectorParams(NAMESPACE, Map.of());
+    Map<String, Object> params = IcebergPriming.connectorParams(NAMESPACE, Map.of());
     Files.write(dir.resolve("bbox.json"), event(new GetFeaturesByBBoxEvent<>().withBbox(new BBox(8.5, 47.3, 8.51, 47.31)), params,
         location));
     Files.write(dir.resolve("radius.json"), event(new GetFeaturesByGeometryEvent().withGeometry(new Point()
@@ -121,7 +123,7 @@ public final class SnapStartPrimingHarness {
     //also starts Log4j
     new IcebergConnector();
 
-    long primingMs = primed ? SnapStartPriming.prime().millis() : 0;
+    long primingMs = primed ? SnapStartPriming.primeAll().stream().mapToLong(Result::millis).sum() : 0;
     long start = System.nanoTime();
     byte[] first = handle(bbox);
     long firstBBox = System.nanoTime();
