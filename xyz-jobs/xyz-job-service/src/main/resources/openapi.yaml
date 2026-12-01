@@ -1118,12 +1118,6 @@ components:
                 The resource the job waits for, if the reason concerns one resource. For `VIRTUAL_UNITS` it is always
                 `EXECUTION_RESOURCE`, which does not name the execution resource.
               type: "string"
-            ownMode:
-              description: The way the job uses the resource, if it is known.
-              type: "string"
-            otherMode:
-              description: The way the blocking job uses the resource, if it is known. If several jobs block the job, it is the oldest one.
-              type: "string"
             otherBlockers:
               description: The number of further jobs that block the job, besides the oldest one.
               type: "integer"

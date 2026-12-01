@@ -42,9 +42,10 @@ import java.util.Objects;
  * undeserializable.
  * </p>
  * <p>
- * The {@link #getExecutionResource() execution resource} and the {@link #getBlockingJobId() blocking job} are stored and shown by
- * the admin API, but not by the public API: an execution resource names internals such as a database, and the blocking job can
- * belong to another owner.
+ * The {@link #getExecutionResource() execution resource}, the {@link #getBlockingJobId() blocking job} and the
+ * {@link #getOwnMode() modes} are stored and shown by the admin API, but not by the public API: an execution resource names
+ * internals such as a database, the blocking job can belong to another owner, and the modes follow from the claim declarations of
+ * the step implementations, which the user does not see.
  * </p>
  */
 @JsonInclude(Include.NON_NULL)
@@ -63,8 +64,10 @@ public final class PendingReason implements XyzSerializable {
   @JsonView({Internal.class, Static.class})
   private String executionResource;
   @JsonProperty
+  @JsonView({Internal.class, Static.class})
   private String ownMode;
   @JsonProperty
+  @JsonView({Internal.class, Static.class})
   private String otherMode;
   @JsonProperty
   @JsonView({Internal.class, Static.class})
@@ -166,10 +169,21 @@ public final class PendingReason implements XyzSerializable {
     return executionResource;
   }
 
+  /**
+   * Only stored and shown by the admin API, see {@link PendingReason}.
+   *
+   * @return The mode of the claim of the job on the {@link #getResource() resource}, if the claims of both jobs were compared
+   */
   public String getOwnMode() {
     return ownMode;
   }
 
+  /**
+   * Only stored and shown by the admin API, see {@link PendingReason}.
+   *
+   * @return The mode of the claim of the blocking job on the {@link #getResource() resource}, if the claims of both jobs were
+   *  compared
+   */
   public String getOtherMode() {
     return otherMode;
   }

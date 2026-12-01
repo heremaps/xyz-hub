@@ -62,13 +62,15 @@ public class PendingReasonViewsTest {
   }
 
   @Test
-  public void thePublicRunningConflictReasonNamesNoBlockingJob() {
+  public void thePublicRunningConflictReasonNamesNoBlockingJobAndNoModes() {
     Job job = pendingJob(RUNNING_CONFLICT);
     for (String response : publicResponses(job)) {
       assertFalse(response.contains(BLOCKING_JOB), response);
       assertFalse(response.contains("blockingJobId"), response);
+      assertFalse(response.contains("ownMode"), response);
+      assertFalse(response.contains("otherMode"), response);
     }
-    assertEquals(Map.of("kind", "RUNNING_CONFLICT", "resource", "layer-1", "ownMode", "EXCLUSIVE", "otherMode", "LIVE", "otherBlockers", 2),
+    assertEquals(Map.of("kind", "RUNNING_CONFLICT", "resource", "layer-1", "otherBlockers", 2),
         job.getStatus().toMap(Public.class).get("pendingReason"));
   }
 
