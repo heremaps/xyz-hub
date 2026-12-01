@@ -27,12 +27,17 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.RangeReadable;
 import org.apache.iceberg.io.SeekableInputStream;
 
 /**
  * Serves the Parquet footer of a file from memory.
  * The tail of a Parquet file is {@code <footer><footer length (4 bytes, little endian)>PAR1}. On the first read in the last 8 bytes,
  * the stream reads the footer length, then the footer, and caches both by file location (data files are immutable).
+ * If the stream of the wrapped file is {@link RangeReadable}, it reads the last {@code footerReadBytes} with one bounded read
+ * (on S3 one GET instead of two open-ended GETs and an aborted connection), and a second bounded read only for a longer footer.
+ * The bytes of that read stay available through {@link #tailRead()}, so that the page index before the footer can be taken from
+ * them. Otherwise it reads the footer length, then the footer.
  * Later streams of the same file serve every read inside that tail from the cache. All other reads go to the wrapped file, which
  * is opened lazily.
  */
@@ -43,10 +48,46 @@ final class TailCachingInputFile implements InputFile {
 
   private final InputFile delegate;
   private final Cache<String, byte[]> tailCache;
+  private final int footerReadBytes;
+  private volatile byte[] tailRead;
 
-  TailCachingInputFile(InputFile delegate, Cache<String, byte[]> tailCache) {
+  /**
+   * @param footerReadBytes The bytes at the end of the file which the bounded footer read fetches, at least 8
+   */
+  TailCachingInputFile(InputFile delegate, Cache<String, byte[]> tailCache, int footerReadBytes) {
     this.delegate = delegate;
     this.tailCache = tailCache;
+    this.footerReadBytes = footerReadBytes;
+  }
+
+  /**
+   * The bytes at the end of the file which the bounded footer read of a stream of this instance fetched, or null if no stream
+   * read the footer that way (e.g. because it was cached).
+   */
+  byte[] tailRead() {
+    return tailRead;
+  }
+
+  /**
+   * The footer and the trailer (footer length and magic) at the end of the bytes, or null if the bytes do not end with a complete
+   * Parquet tail.
+   *
+   * @param end Bytes which end at the end of a Parquet file
+   */
+  static byte[] footerTail(byte[] end) {
+    int footerLength = footerLength(end);
+    if (footerLength < 0 || (long) footerLength + TRAILER_LENGTH > end.length)
+      return null;
+    return Arrays.copyOfRange(end, end.length - footerLength - TRAILER_LENGTH, end.length);
+  }
+
+  /**
+   * The footer length of the trailer at the end of the bytes, or -1 if they do not end with a Parquet trailer.
+   */
+  private static int footerLength(byte[] end) {
+    if (end.length < TRAILER_LENGTH || !Arrays.equals(MAGIC, 0, MAGIC.length, end, end.length - MAGIC.length, end.length))
+      return -1;
+    return ByteBuffer.wrap(end, end.length - TRAILER_LENGTH, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
   }
 
   @Override
@@ -142,6 +183,10 @@ final class TailCachingInputFile implements InputFile {
       tailChecked = true;
       if (length < TRAILER_LENGTH + MAGIC.length)
         return;
+      if (stream() instanceof RangeReadable rangeReadable) {
+        loadTail(rangeReadable);
+        return;
+      }
       byte[] trailer = readFully(length - TRAILER_LENGTH, TRAILER_LENGTH);
       if (!Arrays.equals(MAGIC, 0, MAGIC.length, trailer, 4, TRAILER_LENGTH))
         return;
@@ -152,6 +197,28 @@ final class TailCachingInputFile implements InputFile {
       byte[] footer = readFully(length - loaded.length, footerLength);
       System.arraycopy(footer, 0, loaded, 0, footerLength);
       System.arraycopy(trailer, 0, loaded, footerLength, TRAILER_LENGTH);
+      tailCache.put(location(), loaded);
+      useTail(loaded);
+    }
+
+    /**
+     * Reads the end of the file with one bounded read, and the start of a footer which is longer with a second one.
+     */
+    private void loadTail(RangeReadable rangeReadable) throws IOException {
+      int n = (int) Math.min(length, footerReadBytes);
+      byte[] end = new byte[n];
+      rangeReadable.readFully(length - n, end, 0, n);
+      tailRead = end;
+      int footerLength = footerLength(end);
+      if (footerLength < 0 || (long) footerLength + TRAILER_LENGTH > length)
+        return;
+      byte[] loaded = footerTail(end);
+      if (loaded == null) {
+        loaded = new byte[footerLength + TRAILER_LENGTH];
+        int missing = loaded.length - n;
+        rangeReadable.readFully(length - loaded.length, loaded, 0, missing);
+        System.arraycopy(end, 0, loaded, missing, n);
+      }
       tailCache.put(location(), loaded);
       useTail(loaded);
     }

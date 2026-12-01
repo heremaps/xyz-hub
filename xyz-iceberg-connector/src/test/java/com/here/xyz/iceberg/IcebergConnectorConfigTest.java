@@ -22,6 +22,7 @@ package com.here.xyz.iceberg;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -46,6 +47,9 @@ class IcebergConnectorConfigTest {
     assertThat(config.twoStepReads()).isTrue();
     assertThat(config.rangeReadThreads()).isEqualTo(32);
     assertThat(config.pageIndexCacheHeapShare()).isEqualTo(0.05);
+    assertThat(config.smallFileBytes()).isEqualTo(524_288);
+    assertThat(config.footerReadBytes()).isEqualTo(65_536);
+    assertThat(config.deletionVectorCacheHeapShare()).isEqualTo(0.02);
   }
 
   @Test
@@ -109,6 +113,28 @@ class IcebergConnectorConfigTest {
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> IcebergConnectorConfig.from(Map.of("pageIndexCacheHeapShare", 1), name -> null))
         .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void readsTheFileReadParams() {
+    Map<String, Object> catalog = Map.of("type", "hadoop", "warehouse", "file:/tmp/w");
+    IcebergConnectorConfig a = IcebergConnectorConfig.from(Map.of("catalogProperties", catalog), n -> null);
+    IcebergConnectorConfig b = IcebergConnectorConfig.from(Map.of("catalogProperties", catalog, "smallFileBytes", 0), n -> null);
+    IcebergConnectorConfig c = IcebergConnectorConfig.from(Map.of("catalogProperties", catalog, "footerReadBytes", "262144"), n -> null);
+    IcebergConnectorConfig d = IcebergConnectorConfig.from(Map.of("catalogProperties", catalog, "deletionVectorCacheHeapShare", 0.1),
+        n -> null);
+    assertThat(b.smallFileBytes()).isZero();
+    assertThat(c.footerReadBytes()).isEqualTo(262_144);
+    assertThat(d.deletionVectorCacheHeapShare()).isEqualTo(0.1);
+    assertThat(d.toString()).contains("smallFileBytes=524288", "footerReadBytes=65536", "deletionVectorCacheHeapShare=0.1");
+    assertThat(a.catalogKey()).isNotEqualTo(b.catalogKey()).isNotEqualTo(c.catalogKey()).isNotEqualTo(d.catalogKey());
+    assertThat(IcebergConnectorConfig.from(Map.of("smallFileBytes", 8 * 1024 * 1024), n -> null).smallFileBytes())
+        .isEqualTo(8 * 1024 * 1024);
+    for (Map<String, Object> invalid : List.<Map<String, Object>>of(Map.of("smallFileBytes", -1),
+        Map.of("smallFileBytes", 8 * 1024 * 1024 + 1), Map.of("footerReadBytes", 7), Map.of("footerReadBytes", 8 * 1024 * 1024 + 1),
+        Map.of("deletionVectorCacheHeapShare", 0), Map.of("deletionVectorCacheHeapShare", 1)))
+      assertThatThrownBy(() -> IcebergConnectorConfig.from(invalid, n -> null)).as(invalid.toString())
+          .isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test

@@ -98,12 +98,18 @@ class TwoStepScanTest {
   static Path warehouseDir;
   private static Catalog catalog;
   private static IcebergTables tables;
+  /**
+   * Without whole-file reads, so that small files are read with page ranges, too
+   */
+  private static IcebergTables rangeTables;
 
   @BeforeAll
   static void createCatalog() {
     String warehouse = warehouseDir.toUri().toString();
     catalog = CatalogUtil.buildIcebergCatalog("writer", Map.of("type", "hadoop", "warehouse", warehouse), new Configuration());
     tables = IcebergTables.forConfig(IcebergConnectorConfig.from(connectorParams(warehouse, Map.of())));
+    rangeTables = IcebergTables.forConfig(IcebergConnectorConfig.from(connectorParams(warehouse, Map.of("catalogName",
+        "two_step_ranges", "smallFileBytes", 0))));
   }
 
   @ParameterizedTest
@@ -126,6 +132,7 @@ class TwoStepScanTest {
     IcebergTestTables.upsertAndDelete(table, null, updates, deletes);
     IcebergTestTables.tag(table, "v1");
     SnapshotFiles files = resolve(name);
+    SnapshotFiles rangeFiles = resolve(rangeTables, name);
     assertThat(files.tasks()).hasSizeGreaterThanOrEqualTo(2);
     assertThat(files.tasks()).anySatisfy(task -> assertThat(task.deletes()).isNotEmpty());
     assertThat(files.tasks()).anySatisfy(task -> assertThat(task.file().splitOffsets()).hasSizeGreaterThan(10));
@@ -164,12 +171,17 @@ class TwoStepScanTest {
     for (Read read : reads) {
       FeatureScan rowGroups = scan(files, read, false);
       FeatureScan twoStep = scan(files, read, true);
+      FeatureScan ranges = scan(rangeTables, rangeFiles, read, true, new ReadBudget(Long.MAX_VALUE, Long.MAX_VALUE));
       List<String> expected = rowGroups.run().features();
       List<String> actual = twoStep.run().features();
       assertThat(actual).as(read.toString()).isEqualTo(expected);
+      assertThat(ranges.run().features()).as("page ranges of " + read).isEqualTo(expected);
       assertThat(twoStep.stats().reader).isEqualTo("TS");
+      assertThat(ranges.stats().reader).isEqualTo("TS");
       assertThat(rowGroups.stats().reader).isEqualTo("RG");
       assertThat(twoStep.stats().unplannedReads).as("unplanned reads of " + read).isZero();
+      assertThat(ranges.stats().unplannedReads).as("unplanned page range reads of " + read).isZero();
+      assertThat(ranges.stats().wholeFiles).isZero();
       if (!expected.isEmpty())
         nonEmpty++;
     }
@@ -442,17 +454,54 @@ class TwoStepScanTest {
       features.add(pointFeature(String.format("c%03d", i), "Road", 5.6 + i * 0.0003, 50.4, "c" + i));
     IcebergTestTables.append(table, null, features);
     IcebergTestTables.tag(table, "v1");
-    SnapshotFiles files = resolve(name);
+    SnapshotFiles files = resolve(rangeTables, name);
 
     Read read = new Read(box(5.6, 50.39, 5.601, 50.41), null, Long.MAX_VALUE);
-    FeatureScan first = scan(files, read, true);
+    FeatureScan first = scan(rangeTables, files, read, true, new ReadBudget(Long.MAX_VALUE, Long.MAX_VALUE));
     List<String> expected = first.run().features();
     assertThat(expected).isNotEmpty();
     assertThat(first.stats().pageIndexBytes).isPositive();
-    FeatureScan second = scan(files, read, true);
+    FeatureScan second = scan(rangeTables, files, read, true, new ReadBudget(Long.MAX_VALUE, Long.MAX_VALUE));
     assertThat(second.run().features()).isEqualTo(expected);
     assertThat(second.stats().pageIndexBytes).isZero();
     assertThat(second.stats().rounds).isEqualTo(2);
+  }
+
+  @Test
+  void aSmallFileIsReadWhole() {
+    String name = "whole_file";
+    Table table = IcebergTestTables.createTable(catalog, id(name), Layout.CELL, MANY_PAGES);
+    List<String> features = new ArrayList<>();
+    for (int i = 0; i < 100; i++)
+      features.add(pointFeature(String.format("w%03d", i), "Road", 5.6 + i * 0.0003, 50.4, "w" + i));
+    IcebergTestTables.append(table, null, features);
+    IcebergTestTables.upsertAndDelete(table, null, List.of(), List.of("w003"));
+    IcebergTestTables.tag(table, "v1");
+    SnapshotFiles files = resolve(name);
+
+    Read read = new Read(box(5.6, 50.39, 5.62, 50.41), null, Long.MAX_VALUE);
+    //With caches of their own
+    List<String> expected = scan(rangeTables, resolve(rangeTables, name), read, false, new ReadBudget(Long.MAX_VALUE, Long.MAX_VALUE))
+        .run().features();
+    assertThat(ids(expected)).hasSize(66).doesNotContain("w003");
+    FeatureScan cold = scan(files, read, true);
+    assertThat(cold.run().features()).isEqualTo(expected);
+    assertThat(cold.stats().wholeFiles).isEqualTo(1);
+    assertThat(cold.stats().deleteReads).isEqualTo(1);
+    assertThat(cold.stats().rounds).isEqualTo(1);
+    assertThat(cold.stats().rangeReads).isZero();
+    assertThat(cold.bytesRead()).isGreaterThanOrEqualTo(files.tasks().get(0).file().fileSizeInBytes());
+    FeatureScan warm = scan(files, read, true);
+    assertThat(warm.run().features()).isEqualTo(expected);
+    assertThat(warm.stats().wholeFiles).isEqualTo(1);
+    assertThat(warm.stats().deleteReads).as("the deletion vector is cached").isZero();
+    assertThat(warm.stats().rounds).isEqualTo(1);
+    //A budget below the file size reads the footer and page index from their caches and the pages with range reads
+    FeatureScan ranges = scan(files, read, true, new ReadBudget(files.tasks().get(0).file().fileSizeInBytes() - 1, Long.MAX_VALUE));
+    assertThat(ranges.run().features()).isEqualTo(expected);
+    assertThat(ranges.stats().wholeFiles).isZero();
+    assertThat(ranges.stats().pageIndexBytes).isZero();
+    assertThat(ranges.stats().rounds).isEqualTo(2);
   }
 
   @Test
@@ -464,10 +513,11 @@ class TwoStepScanTest {
       features.add(pointFeature(String.format("b%03d", i), "Road", 5.6 + (i % 20) * 0.001, 50.4 + (i / 20) * 0.001, "b" + i));
     IcebergTestTables.append(table, null, features);
     IcebergTestTables.tag(table, "v1");
-    SnapshotFiles files = resolve(name);
+    SnapshotFiles files = resolve(rangeTables, name);
     Read read = new Read(box(5.6, 50.4, 5.605, 50.405), null, Long.MAX_VALUE);
-    scan(files, read, true).run();
-    FeatureScan warm = scan(files, read, true);
+    ReadBudget unlimited = new ReadBudget(Long.MAX_VALUE, Long.MAX_VALUE);
+    scan(rangeTables, files, read, true, unlimited).run();
+    FeatureScan warm = scan(rangeTables, files, read, true, new ReadBudget(Long.MAX_VALUE, Long.MAX_VALUE));
     List<String> expected = warm.run().features();
     assertThat(expected).isNotEmpty();
     long bytes = warm.bytesRead();
@@ -475,14 +525,14 @@ class TwoStepScanTest {
 
     //Round 2 does not fit: it fails before it reads anything
     ReadBudget budget = new ReadBudget(bytes - 1, Long.MAX_VALUE);
-    FeatureScan tooSmall = new FeatureScan(tables, files).withBudget(budget).withGeometry(read.geometry()).withTwoStepReads(true);
+    FeatureScan tooSmall = new FeatureScan(rangeTables, files).withBudget(budget).withGeometry(read.geometry()).withTwoStepReads(true);
     assertThatThrownBy(tooSmall::run).isInstanceOfSatisfying(ScanException.class,
         e -> assertThat(e.error()).isEqualTo(XyzError.PAYLOAD_TO_LARGE));
     assertThat(budget.bytesRead()).isLessThan(bytes);
     assertThat(tooSmall.stats().rangeReads).isLessThan(rangeReads);
     //Round 1 does not fit
     ReadBudget tiny = new ReadBudget(1, Long.MAX_VALUE);
-    FeatureScan nothing = new FeatureScan(tables, files).withBudget(tiny).withGeometry(read.geometry()).withTwoStepReads(true);
+    FeatureScan nothing = new FeatureScan(rangeTables, files).withBudget(tiny).withGeometry(read.geometry()).withTwoStepReads(true);
     assertThatThrownBy(nothing::run).isInstanceOfSatisfying(ScanException.class,
         e -> assertThat(e.error()).isEqualTo(XyzError.PAYLOAD_TO_LARGE));
     assertThat(tiny.bytesRead()).isZero();
@@ -529,6 +579,10 @@ class TwoStepScanTest {
   }
 
   private static FeatureScan scan(SnapshotFiles files, Read read, boolean twoStep, ReadBudget budget) {
+    return scan(tables, files, read, twoStep, budget);
+  }
+
+  private static FeatureScan scan(IcebergTables tables, SnapshotFiles files, Read read, boolean twoStep, ReadBudget budget) {
     FeatureScan scan = new FeatureScan(tables, files)
         .withBudget(budget)
         .withGeometry(read.geometry())
@@ -538,6 +592,10 @@ class TwoStepScanTest {
   }
 
   private static SnapshotFiles resolve(String table) {
+    return resolve(tables, table);
+  }
+
+  private static SnapshotFiles resolve(IcebergTables tables, String table) {
     return tables.resolve(new IcebergLocation(NAMESPACE, table, "v1"));
   }
 

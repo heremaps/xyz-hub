@@ -59,8 +59,8 @@ import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Schema;
-import org.apache.iceberg.data.BaseDeleteLoader;
 import org.apache.iceberg.deletes.PositionDeleteIndex;
+import org.apache.iceberg.inmemory.InMemoryInputFile;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.types.Conversions;
@@ -101,8 +101,11 @@ import org.locationtech.jts.io.WKBReader;
  * {@link FeatureScan}, in the same order (files in task order, rows in file order, the limit applied in that order), but reads
  * far fewer bytes for a small area:
  * <ol>
- *   <li>Round 0, only for files whose footer or page index is not cached yet: the footers, the page indexes (all column indexes
- *   and offset indexes of a file, one range read, see {@link IcebergTables#pageIndex}) and the position deletes, in parallel.</li>
+ *   <li>Round 0, in parallel: a data file of at most {@code smallFileBytes} whole, with one range read, so that all its other reads
+ *   are served from memory. For a larger file whose footer or page index is not cached yet: the footer (one range read of the end of
+ *   the file, see {@link TailCachingInputFile}) and the page index (all column indexes and offset indexes of a file, see
+ *   {@link IcebergTables#pageIndex}), which comes from the same read if it is in it. And the position deletes, in a job of their own,
+ *   deletion vectors through their cache.</li>
  *   <li>Planning: the row groups of a task (Parquet's midpoint rule), pruned by their bbox statistics, and their row ranges from
  *   the column indexes of {@code bbox.*} and of the filter columns.</li>
  *   <li>Round 1, one parallel fetch for all files: the pages of {@code bbox.*} and of the filter columns which overlap the row
@@ -117,10 +120,10 @@ import org.locationtech.jts.io.WKBReader;
  * read over a large area does not read the page indexes and bbox pages of all its files. If the round 1 of a group does not fit
  * into the rest of the budget, the row-group reader reads the remaining tasks in order, as it may reach the limit earlier.
  * <p>
- * All pages are read with bounded, parallel range reads, which count against the byte budget before they start. Each column is
- * decoded on its own with <em>page-aligned</em> row ranges, i.e. whole pages: parquet-java returns values of the wrong rows when
- * the row ranges of a filtered read skip rows inside a page of a column whose pages are not aligned with the other columns. The
- * column reader decompresses one page at a time.
+ * All pages of files which were not read whole are read with bounded, parallel range reads, which count against the byte budget
+ * before they start. Each column is decoded on its own with <em>page-aligned</em> row ranges, i.e. whole pages: parquet-java returns
+ * values of the wrong rows when the row ranges of a filtered read skip rows inside a page of a column whose pages are not aligned
+ * with the other columns. The column reader decompresses one page at a time.
  * <p>
  * A file task is read by the row-group reader instead if it has equality deletes, if one of the columns is missing in the file or
  * has an unexpected type, or if a column chunk has no offset index.
@@ -299,16 +302,27 @@ final class TwoStepScan {
   }
 
   /**
-   * Loads the footers, the page indexes and the position deletes of the tasks which can be read in two steps, in parallel.
+   * Loads the footers, the page indexes (or the whole small files) and the position deletes of the tasks which can be read in two
+   * steps, in parallel.
    */
   private void round0(List<FileTask> fileTasks) {
     budget.checkDeadline();
     long bytesBefore = budget.bytesRead();
     List<Callable<Long>> jobs = new ArrayList<>();
     for (FileTask fileTask : fileTasks)
-      if (fileTask.twoStep)
+      if (fileTask.twoStep) {
         jobs.add(fileTask::load);
+        if (!fileTask.task.deletes().isEmpty())
+          jobs.add(fileTask::loadDeletes);
+      }
     stats.pageIndexBytes += tables.rangeReader().invokeAll(jobs, budget.deadlineMillis()).stream().mapToLong(Long::longValue).sum();
+    for (FileTask fileTask : fileTasks)
+      if (fileTask.twoStep) {
+        if (fileTask.whole)
+          stats.wholeFiles++;
+        if (fileTask.deletesRead)
+          stats.deleteReads++;
+      }
     if (budget.bytesRead() > bytesBefore)
       stats.rounds++;
   }
@@ -317,7 +331,7 @@ final class TwoStepScan {
    * Plans the row groups of a task and their row ranges, or switches the task to the row-group reader.
    */
   private void plan(FileTask fileTask) throws IOException {
-    if (fileTask.pageIndex == null || !fileTask.resolveColumns()) {
+    if (!fileTask.hasPageIndex || !fileTask.resolveColumns()) {
       fileTask.twoStep = false;
       return;
     }
@@ -401,11 +415,15 @@ final class TwoStepScan {
           Chunk chunk = rowGroup.chunks.get(column);
           int[] pages = chunk.pages(selection, rowGroup.rowCount);
           rowGroup.round1Pages.put(column, pages);
+          if (fileTask.whole) {
+            pagesPlanned += pages.length;
+            continue;
+          }
           pagesPlanned += addRanges(pageRanges.computeIfAbsent(fileTask.location, k -> new ArrayList<>()), chunk, pages);
           byLocation.putIfAbsent(fileTask.location, fileTask);
         }
       }
-    if (pageRanges.isEmpty())
+    if (pagesPlanned == 0)
       return;
     if (limited() && mergedBytes(pageRanges) > budget.remaining()) {
       //The row-group reader may reach the limit within the budget: it reads the remaining tasks in order
@@ -486,7 +504,8 @@ final class TwoStepScan {
     while (taskIndex < fileTasks.size()) {
       FileTask fileTask = fileTasks.get(taskIndex);
       if (!fileTask.twoStep) {
-        if (scan.scanTask(fileTask.task))
+        //A file which was read whole is read from memory
+        if (scan.scanTask(fileTask.task, fileTask.whole ? new InMemoryInputFile(fileTask.location, fileTask.bytes) : null))
           return true;
         taskIndex++;
         rowGroupIndex = rowIndex = 0;
@@ -543,6 +562,10 @@ final class TwoStepScan {
         Chunk chunk = slice.rowGroup.chunks.get(column);
         int[] pages = chunk.pages(selection, slice.rowGroup.rowCount);
         slice.pages.put(column, pages);
+        if (slice.fileTask.whole) {
+          stats.pagesRead += pages.length;
+          continue;
+        }
         stats.pagesRead += addRanges(pageRanges.computeIfAbsent(slice.fileTask.location, k -> new ArrayList<>()), chunk, pages);
         byLocation.putIfAbsent(slice.fileTask.location, slice.fileTask);
       }
@@ -604,11 +627,14 @@ final class TwoStepScan {
   }
 
   /**
-   * Fetches the page ranges of all files in parallel and adds them to the buffered files.
+   * Fetches the page ranges of all files in parallel and adds them to the buffered files. Without ranges (all files were read
+   * whole) it reads nothing and is no round.
    *
    * @return The offsets of the fetched ranges by file location
    */
   private Map<String, List<Long>> fetch(Map<String, List<long[]>> pageRanges, Map<String, FileTask> byLocation) {
+    if (pageRanges.isEmpty())
+      return Map.of();
     List<String> locations = new ArrayList<>(pageRanges.keySet());
     List<FileRanges> requests = new ArrayList<>();
     for (String location : locations)
@@ -874,8 +900,20 @@ final class TwoStepScan {
     private final InputFile raw;
     private boolean twoStep;
     private ParquetMetadata footer;
-    private PageIndex pageIndex;
+    private boolean hasPageIndex;
+    /**
+     * Whether the file was read whole, so that the buffered file serves all its reads
+     */
+    private boolean whole;
+    /**
+     * The bytes of a file which was read whole
+     */
+    private byte[] bytes;
     private PositionDeleteIndex deletes;
+    /**
+     * Whether the position deletes were read from storage (not cached)
+     */
+    private boolean deletesRead;
     private BufferedParquetFile file;
     /**
      * The Parquet columns by the names of the read columns
@@ -892,26 +930,49 @@ final class TwoStepScan {
     }
 
     /**
-     * Loads the footer (through the footer cache), the page index (through its cache) and the position deletes.
+     * Reads a file of at most {@code smallFileBytes} whole, if it fits into the budget. Otherwise loads the footer (through the
+     * footer cache) and the page index (through its cache, or from the footer read).
      *
-     * @return The bytes of the page index which were read
+     * @return The bytes of the page index which were read, 0 for a file which was read whole
      */
     private long load() {
-      footer = FeatureScan.footer(tables.dataFile(raw, budget));
-      PageIndex cached = tables.cachedPageIndex(location);
-      pageIndex = cached != null ? cached : tables.pageIndex(raw, footer, budget);
-      if (!task.deletes().isEmpty()) {
-        FileIO io = files.table().io();
-        deletes = new BaseDeleteLoader((DeleteFile delete) -> new CountingInputFile(io.newInputFile(delete), budget))
-            .loadPositionDeletes(task.deletes(), location);
-      }
       file = new BufferedParquetFile(raw, tables.rangeReader(), budget, stats);
+      long length = file.getLength();
+      if (length <= tables.smallFileBytes() && budget.tryReserve(length)) {
+        bytes = tables.rangeReader().read(raw, 0, (int) length);
+        file.add(0, bytes);
+        whole = true;
+        footer = FeatureScan.footer(file);
+        //Cached for the reads which do not read the file whole, e.g. when it does not fit into the budget
+        tables.cacheFooter(location, bytes);
+        hasPageIndex = tables.pageIndex(raw, footer, budget, bytes) != null;
+        return 0;
+      }
+      TailCachingInputFile dataFile = tables.dataFile(raw, budget);
+      footer = FeatureScan.footer(dataFile);
+      PageIndex cached = tables.cachedPageIndex(location);
+      PageIndex pageIndex = cached != null ? cached : tables.pageIndex(raw, footer, budget, dataFile.tailRead());
       byte[] tail = tables.cachedTail(location);
       if (tail != null)
-        file.add(file.getLength() - tail.length, tail);
+        file.add(length - tail.length, tail);
       if (pageIndex != null)
         file.add(pageIndex.offset(), pageIndex.bytes());
+      hasPageIndex = pageIndex != null;
       return cached == null && pageIndex != null ? pageIndex.bytes().length : 0;
+    }
+
+    /**
+     * Loads the position deletes, deletion vectors through their cache.
+     *
+     * @return 0
+     */
+    private long loadDeletes() {
+      FileIO io = files.table().io();
+      deletes = tables.positionDeletes(task.deletes(), location, (DeleteFile delete) -> {
+        deletesRead = true;
+        return new CountingInputFile(io.newInputFile(delete), budget);
+      });
+      return 0;
     }
 
     /**

@@ -38,6 +38,7 @@ import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.data.DeleteFilter;
+import org.apache.iceberg.data.DeleteLoader;
 import org.apache.iceberg.data.GenericDeleteFilter;
 import org.apache.iceberg.data.IdentityPartitionConverters;
 import org.apache.iceberg.data.Record;
@@ -221,7 +222,7 @@ final class FeatureScan {
           if (next != null)
             return result(next);
         }
-        else if (scanFile(task, projection, filter, wkbReader))
+        else if (scanFile(task, dataFile(task, budget), projection, filter, wkbReader))
           return result(null);
       }
       if (twoStep)
@@ -272,10 +273,12 @@ final class FeatureScan {
   /**
    * Reads a whole file task with the row-group reader, for the tasks which {@link TwoStepScan} cannot read.
    *
+   * @param file The data file if it is in memory already (its reads do not count against the budget), or null to read it from
+   *     storage
    * @return true if the limit was reached
    */
-  boolean scanTask(FileScanTask task) throws IOException {
-    return scanFile(task, projection, filter, wkbReader);
+  boolean scanTask(FileScanTask task, InputFile file) throws IOException {
+    return scanFile(task, file != null ? file : dataFile(task, budget), projection, filter, wkbReader);
   }
 
   /**
@@ -297,9 +300,10 @@ final class FeatureScan {
    *
    * @return true if the limit was reached
    */
-  private boolean scanFile(FileScanTask task, Schema projection, Expression filter, WKBReader wkbReader) throws IOException {
-    DeleteFilter<Record> deletes = new CountingDeleteFilter(files.table().io(), task, files.schema(), projection, budget);
-    try (CloseableIterable<Record> records = open(task, dataFile(task, budget), deletes, filter, task.start(), task.length())) {
+  private boolean scanFile(FileScanTask task, InputFile dataFile, Schema projection, Expression filter, WKBReader wkbReader)
+      throws IOException {
+    DeleteFilter<Record> deletes = new CountingDeleteFilter(tables, files.table().io(), task, files.schema(), projection, budget);
+    try (CloseableIterable<Record> records = open(task, dataFile, deletes, filter, task.start(), task.length())) {
       for (Record record : records) {
         countRow();
         if (matches(record, wkbReader) && add(record))
@@ -341,7 +345,7 @@ final class FeatureScan {
         budget.allow(bytes);
       }
       if (deletes == null)
-        deletes = new CountingDeleteFilter(files.table().io(), task, files.schema(), projection, budget);
+        deletes = new CountingDeleteFilter(tables, files.table().io(), task, files.schema(), projection, budget);
       stats.rowGroupsRead++;
       try (CloseableIterable<Record> records = open(task, dataFile, deletes, filter, rowGroup.start(), rowGroup.length())) {
         for (Record record : records) {
@@ -460,7 +464,11 @@ final class FeatureScan {
   }
 
   static ParquetMetadata footer(InputFile file) {
-    try (ParquetFileReader reader = ParquetFileReader.open(new ParquetInputFile(file))) {
+    return footer(new ParquetInputFile(file));
+  }
+
+  static ParquetMetadata footer(org.apache.parquet.io.InputFile file) {
+    try (ParquetFileReader reader = ParquetFileReader.open(file)) {
       return reader.getFooter();
     }
     catch (IOException e) {
@@ -617,6 +625,14 @@ final class FeatureScan {
      * The bytes of page indexes which were read (not cached)
      */
     long pageIndexBytes;
+    /**
+     * The data files which the two-step reader read whole, with one range read
+     */
+    int wholeFiles;
+    /**
+     * The file tasks of the two-step reader whose position deletes were read from storage (not cached)
+     */
+    int deleteReads;
   }
 
   /**
@@ -647,17 +663,26 @@ final class FeatureScan {
   }
 
   /**
-   * Iceberg's delete filter for generic records, reading the delete files through the byte counter.
+   * Iceberg's delete filter for generic records, reading the delete files through the byte counter and the deletion vectors through
+   * the cache of {@link IcebergTables}.
    */
   private static final class CountingDeleteFilter extends GenericDeleteFilter {
 
+    private final IcebergTables tables;
     private final FileIO io;
     private final ReadBudget budget;
 
-    private CountingDeleteFilter(FileIO io, FileScanTask task, Schema tableSchema, Schema requestedSchema, ReadBudget budget) {
+    private CountingDeleteFilter(IcebergTables tables, FileIO io, FileScanTask task, Schema tableSchema, Schema requestedSchema,
+        ReadBudget budget) {
       super(io, task, tableSchema, requestedSchema);
+      this.tables = tables;
       this.io = io;
       this.budget = budget;
+    }
+
+    @Override
+    protected DeleteLoader newDeleteLoader() {
+      return tables.deleteLoader(this::loadInputFile);
     }
 
     @Override
