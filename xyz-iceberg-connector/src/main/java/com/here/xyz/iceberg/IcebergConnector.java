@@ -100,6 +100,23 @@ import software.amazon.awssdk.awscore.exception.AwsServiceException;
 public class IcebergConnector extends StorageConnector {
 
   private static final Logger logger = LogManager.getLogger(IcebergConnector.class);
+  /**
+   * The environment variable in which Lambda tells how it initializes the function, {@link #SNAP_START} for a SnapStart snapshot
+   */
+  static final String INITIALIZATION_TYPE = "AWS_LAMBDA_INITIALIZATION_TYPE";
+  static final String SNAP_START = "snap-start";
+
+  static {
+    //Lambda loads the handler class while it initializes the function. Embedded in the Hub, SnapStartPriming is never loaded.
+    if (snapStart(System.getenv(INITIALIZATION_TYPE))) {
+      try {
+        SnapStartPriming.register();
+      }
+      catch (RuntimeException | LinkageError e) {
+        logger.warn("Unable to register the SnapStart priming", e);
+      }
+    }
+  }
   private static final String RAW_OPTIMIZATION_MODE = "raw";
   private static final int BUFFER_QUADRANT_SEGMENTS = 8;
   private static final double MIN_UTM_LATITUDE = -80;
@@ -116,6 +133,13 @@ public class IcebergConnector extends StorageConnector {
 
   private IcebergConnectorConfig config;
   private IcebergTables tables;
+
+  /**
+   * Whether Lambda initializes the function for a SnapStart snapshot, from {@value #INITIALIZATION_TYPE}
+   */
+  static boolean snapStart(String initializationType) {
+    return SNAP_START.equals(initializationType);
+  }
 
   @Override
   protected void initialize(Event event) throws Exception {

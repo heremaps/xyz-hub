@@ -45,6 +45,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.ToLongFunction;
@@ -108,6 +109,7 @@ final class IcebergTables {
       .build();
 
   private final CatalogKey key;
+  private final AtomicBoolean closed = new AtomicBoolean();
   private final Catalog catalog;
   private final ExecutorService planningPool;
   private final ExecutorService rangeReadPool;
@@ -190,7 +192,19 @@ final class IcebergTables {
     return INSTANCES.get(config.catalogKey(), IcebergTables::new);
   }
 
+  /**
+   * Removes the instance of the configuration, if there is one, and closes it before it returns (the removal listener closes
+   * asynchronously).
+   */
+  static void close(IcebergConnectorConfig config) {
+    IcebergTables instance = INSTANCES.asMap().remove(config.catalogKey());
+    if (instance != null)
+      instance.close();
+  }
+
   private void close() {
+    if (!closed.compareAndSet(false, true))
+      return;
     logger.info("Closing the idle Iceberg catalog {}", key);
     planningPool.shutdown();
     rangeReadPool.shutdown();
