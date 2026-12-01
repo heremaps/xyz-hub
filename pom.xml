@@ -748,6 +748,12 @@
         <artifactId>aws-lambda-java-log4j2</artifactId>
         <version>${aws-log4j-version}</version>
       </dependency>
+      <dependency>
+        <!--Lambda SnapStart runtime hooks (CRaC API, BSD-2-Clause)-->
+        <groupId>org.crac</groupId>
+        <artifactId>crac</artifactId>
+        <version>1.5.0</version>
+      </dependency>
 
       <!-- Util -->
       <dependency>

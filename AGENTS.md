@@ -44,7 +44,10 @@ xyz-connectors ┘     │                                                      
 
 The Iceberg connector's Lambda artifact is the shaded jar `xyz-iceberg-connector/target/xyz-iceberg-connector-<version>-lambda.jar`
 (classifier `lambda`, handler `com.here.xyz.iceberg.IcebergConnector::handleRequest`), built with
-`mvn -DskipTests -pl xyz-iceberg-connector -am package`. The Hub keeps using the thin jar.
+`mvn -DskipTests -pl xyz-iceberg-connector -am package`. The Hub keeps using the thin jar. With SnapStart
+(`AWS_LAMBDA_INITIALIZATION_TYPE=snap-start`) the handler class registers `SnapStartPriming`, a CRaC `beforeCheckpoint` hook
+that runs canned events against an in-memory table without calling AWS; `SnapStartPrimingHarness` (test sources) measures it in
+fresh JVMs.
 
 Iceberg reads (`xyz-hub-service` `task/IcebergReadRouting`, `task/IcebergReadMode`): the hub setting `ICEBERG_READS`
 (`OFF` by default, or `ON`) applies to spaces without the internal space property `icebergReads` (`OFF`, `ON` or
