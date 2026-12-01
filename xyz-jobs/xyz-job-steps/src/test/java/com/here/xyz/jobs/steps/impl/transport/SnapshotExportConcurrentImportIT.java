@@ -20,8 +20,8 @@
 package com.here.xyz.jobs.steps.impl.transport;
 
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.DEFAULT;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.LIVE;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.SNAPSHOT;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.READ_HEAD;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.READ_SNAPSHOT;
 import static com.here.xyz.models.hub.Ref.HEAD;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -58,10 +58,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 /**
- * An export of a layer at version V that runs next to an import into the same layer: the export claims SNAPSHOT@V and the import
- * EXCLUSIVE(H = V), which are compatible. The export's tasks run before and after a write of a version W in the next history
- * partition that updates every exported feature, so every row of V moves into that partition and the new rows get new i values.
- * The export must still return exactly the content of V.
+ * An export of a layer at version V that runs next to an import into the same layer: the export claims READ_SNAPSHOT@V and the
+ * import WRITE_ABOVE@H with H = V, which are compatible. The export's tasks run before and after a write of a version W in the next
+ * history partition that updates every exported feature, so every row of V moves into that partition and the new rows get new i
+ * values. The export must still return exactly the content of V.
  * <p>
  * The write of W is done through each of the two write paths of an import, see {@link WritePath}:
  * <ul>
@@ -74,8 +74,8 @@ import org.junit.jupiter.params.provider.EnumSource;
  * </ul>
  * A whole run of the import step is not covered, because its task items are finalized by the step lambda.
  * <p>
- * The negative control shows why the base of an unpinned composite is claimed LIVE: its export reads the base at HEAD, so the same
- * write in between the tasks changes the result. It writes W through the Hub only.
+ * The negative control shows why the base of an unpinned composite is claimed READ_HEAD: its export reads the base at HEAD, so the
+ * same write in between the tasks changes the result. It writes W through the Hub only.
  * <p>
  * Runs against the local Hub and postgres. No step lambda is involved: the content queries of the tasks are run directly.
  */
@@ -132,9 +132,9 @@ public class SnapshotExportConcurrentImportIT extends StepTestBase {
     assertEquals(v, export.getVersionRef().getVersion());
     List<Claim> claims = export.declareClaims();
     //Claim#equals ignores the resource key
-    assertEquals(List.of(Claim.snapshot(layerId, v, VERSIONS_TO_KEEP)), claims);
+    assertEquals(List.of(Claim.readSnapshot(layerId, v, VERSIONS_TO_KEEP)), claims);
     assertEquals(List.of(layerId), claims.stream().map(Claim::getResourceKey).toList());
-    assertEquals(SNAPSHOT, claims.get(0).getClaimMode());
+    assertEquals(READ_SNAPSHOT, claims.get(0).getClaimMode());
 
     String table = getRootTableName(layerId);
     List<ExportInput> tasks = splitIRange(table);
@@ -173,9 +173,9 @@ public class SnapshotExportConcurrentImportIT extends StepTestBase {
 
     ExportSpaceToFiles export = preparedExport(compositeId, DEFAULT);
     List<Claim> claims = export.declareClaims();
-    assertEquals(List.of(Claim.snapshot(compositeId, maxVersion(compositeId), VERSIONS_TO_KEEP), Claim.live(baseId)), claims);
+    assertEquals(List.of(Claim.readSnapshot(compositeId, maxVersion(compositeId), VERSIONS_TO_KEEP), Claim.readHead(baseId)), claims);
     assertEquals(List.of(compositeId, baseId), claims.stream().map(Claim::getResourceKey).toList());
-    assertEquals(LIVE, claims.get(1).getClaimMode());
+    assertEquals(READ_HEAD, claims.get(1).getClaimMode());
 
     String baseTable = getRootTableName(baseId);
     //The i values of both tables start at 1, the base ones go further

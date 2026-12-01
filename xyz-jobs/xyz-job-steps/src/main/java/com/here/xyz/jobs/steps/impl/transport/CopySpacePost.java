@@ -124,8 +124,8 @@ public class CopySpacePost extends SpaceBasedStep<CopySpacePost> {
   }
 
   /**
-   * Reads the version the copy wrote above H and updates the space: EXCLUSIVE(H), or STRUCTURAL for a lazy space or a space without
-   * history.
+   * Reads the version the copy wrote above H, the HEAD at submit, and updates the space: WRITE_ABOVE@H, or STRUCTURAL for a lazy
+   * space or a space without history.
    */
   @Override
   public List<Claim> declareClaims() {

@@ -19,10 +19,11 @@
 
 package com.here.xyz.jobs.steps.claims;
 
-import static com.here.xyz.jobs.steps.claims.ClaimMode.EXCLUSIVE;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.LIVE;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.SNAPSHOT;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.READ_HEAD;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.READ_SNAPSHOT;
 import static com.here.xyz.jobs.steps.claims.ClaimMode.STRUCTURAL;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.WRITE;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.WRITE_ABOVE;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
@@ -40,8 +41,8 @@ import java.util.Objects;
  * Such a claim is not valid, see {@link #isValid()}.
  * </p>
  * <p>
- * {@code version} is the version V a SNAPSHOT reads (for a range, its end version) or the max version H an EXCLUSIVE writes above.
- * An EXCLUSIVE without a version is an EXCLUSIVE without H. {@code versionsToKeep} is the history setting of the resource at submit.
+ * {@code version} is the version V a READ_SNAPSHOT reads (for a range, its end version) or H, the HEAD at submit, which a WRITE_ABOVE
+ * writes above. A WRITE has no version. {@code versionsToKeep} is the history setting of the resource at submit.
  * </p>
  */
 @JsonInclude(Include.NON_NULL)
@@ -70,29 +71,29 @@ public final class Claim implements XyzSerializable {
   /**
    * Reads version V of the resource.
    */
-  public static Claim snapshot(String resourceKey, long version, long versionsToKeep) {
-    return new Claim(resourceKey, SNAPSHOT, version, versionsToKeep);
+  public static Claim readSnapshot(String resourceKey, long version, long versionsToKeep) {
+    return new Claim(resourceKey, READ_SNAPSHOT, version, versionsToKeep);
   }
 
   /**
    * Reads the current state of the resource.
    */
-  public static Claim live(String resourceKey) {
-    return new Claim(resourceKey, LIVE, null, null);
+  public static Claim readHead(String resourceKey) {
+    return new Claim(resourceKey, READ_HEAD, null, null);
   }
 
   /**
-   * Writes versions above H into the resource.
+   * Writes versions above H, the HEAD at submit, into the resource.
    */
-  public static Claim exclusive(String resourceKey, long h, long versionsToKeep) {
-    return new Claim(resourceKey, EXCLUSIVE, h, versionsToKeep);
+  public static Claim writeAbove(String resourceKey, long h, long versionsToKeep) {
+    return new Claim(resourceKey, WRITE_ABOVE, h, versionsToKeep);
   }
 
   /**
-   * Writes into the resource without a known H.
+   * Writes into the resource without a known HEAD at submit.
    */
-  public static Claim exclusive(String resourceKey) {
-    return new Claim(resourceKey, EXCLUSIVE, null, null);
+  public static Claim write(String resourceKey) {
+    return new Claim(resourceKey, WRITE, null, null);
   }
 
   /**
@@ -149,12 +150,12 @@ public final class Claim implements XyzSerializable {
   }
 
   /**
-   * @return Whether this claim can be evaluated: its mode is known, and a SNAPSHOT carries a version
+   * @return Whether this claim can be evaluated: its mode is known, and a READ_SNAPSHOT or a WRITE_ABOVE carries a version
    */
   @JsonIgnore
   public boolean isValid() {
     ClaimMode claimMode = getClaimMode();
-    return claimMode != null && (claimMode != SNAPSHOT || version != null);
+    return claimMode != null && (claimMode != READ_SNAPSHOT && claimMode != WRITE_ABOVE || version != null);
   }
 
   @Override

@@ -20,9 +20,10 @@
 package com.here.xyz.jobs.steps.execution;
 
 import static com.here.xyz.jobs.RuntimeInfo.State.PENDING;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.EXCLUSIVE;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.LIVE;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.SNAPSHOT;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.READ_HEAD;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.READ_SNAPSHOT;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.WRITE;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.WRITE_ABOVE;
 import static com.here.xyz.jobs.steps.execution.JobExecutor.findResourceConflict;
 import static com.here.xyz.jobs.steps.execution.JobExecutor.olderPendingConflicts;
 import static com.here.xyz.jobs.steps.execution.JobExecutor.resourcesConflict;
@@ -159,17 +160,17 @@ public class VersionAwareConflictTest {
 
   @Test
   public void withoutAPlanCompositeJobsSharingOnlyAStableBaseDoNotConflict() {
-    //With both plans, LIVE vs EXCLUSIVE(H) on the base would conflict
+    //With both plans, READ_HEAD vs WRITE_ABOVE@H on the base would conflict
     Job export = exportJob("export", space("comp-a"), Set.of("comp-a", STABLE_BASE),
-        plan(Claim.snapshot("comp-a", 9, HISTORY), Claim.live(STABLE_BASE)));
+        plan(Claim.readSnapshot("comp-a", 9, HISTORY), Claim.readHead(STABLE_BASE)));
     Job importWithoutPlan = importJob("import", space("comp-b"), Set.of("comp-b", STABLE_BASE), null);
     assertConflict(export, importWithoutPlan, false);
   }
 
   @Test
   public void withoutAPlanJobsDirectlyOnAStableLayerConflict() {
-    //With both plans, two SNAPSHOT readers would not conflict
-    Job reader = exportJob("reader", space(STABLE_BASE), Set.of(STABLE_BASE), plan(Claim.snapshot(STABLE_BASE, 5, HISTORY)));
+    //With both plans, two READ_SNAPSHOT readers would not conflict
+    Job reader = exportJob("reader", space(STABLE_BASE), Set.of(STABLE_BASE), plan(Claim.readSnapshot(STABLE_BASE, 5, HISTORY)));
     Job readerWithoutPlan = exportJob("reader-without-plan", space(STABLE_BASE), Set.of(STABLE_BASE), null);
     assertConflict(reader, readerWithoutPlan, true);
   }
@@ -178,7 +179,7 @@ public class VersionAwareConflictTest {
   @Test
   public void aPlanWithAnotherSchemaVersionIsCheckedByTheResourceKeys() {
     Map<String, Object> futurePlan = Map.of("schemaVersion", 2,
-        "claims", Map.of(LAYER, Map.of("mode", "SNAPSHOT", "version", 5, "versionsToKeep", HISTORY)));
+        "claims", Map.of(LAYER, Map.of("mode", "READ_SNAPSHOT", "version", 5, "versionsToKeep", HISTORY)));
     Job futureReader = stored(exportJob("future-reader", space(LAYER), Set.of(LAYER), null), futurePlan);
     assertFalse(futureReader.getAccessPlan().isSupported());
     assertConflict(layerReader("reader", 5), futureReader, true);
@@ -197,7 +198,7 @@ public class VersionAwareConflictTest {
     Map<String, Object> futurePlan = Map.of("schemaVersion", 2, "claims", Map.of(STABLE_BASE, Map.of("mode", "STRUCTURAL")));
     Job futureImport = stored(importJob("future-import", space("comp-b"), Set.of("comp-b", STABLE_BASE), null), futurePlan);
     Job export = exportJob("export", space("comp-a"), Set.of("comp-a", STABLE_BASE),
-        plan(Claim.snapshot("comp-a", 9, HISTORY), Claim.live(STABLE_BASE)));
+        plan(Claim.readSnapshot("comp-a", 9, HISTORY), Claim.readHead(STABLE_BASE)));
     assertConflict(export, futureImport, false);
   }
 
@@ -206,7 +207,7 @@ public class VersionAwareConflictTest {
   public void twoReadersOfTheSameLayerDoNotConflict() {
     assertConflict(layerReader("reader-1", 5), layerReader("reader-2", 7), false);
     assertConflict(layerReader("reader-1", 5),
-        exportJob("live-reader", space(LAYER), Set.of(LAYER), plan(Claim.live(LAYER))), false);
+        exportJob("live-reader", space(LAYER), Set.of(LAYER), plan(Claim.readHead(LAYER))), false);
   }
 
   @Test
@@ -235,7 +236,7 @@ public class VersionAwareConflictTest {
     Job reader = mapReader("map-reader", 958);
     Job writer = mapWriter("map-writer", 957);
     assertConflict(reader, writer, true);
-    assertEquals(new ResourceConflict(LAYER, SNAPSHOT, EXCLUSIVE), findResourceConflict(reader, writer));
+    assertEquals(new ResourceConflict(LAYER, READ_SNAPSHOT, WRITE_ABOVE), findResourceConflict(reader, writer));
   }
 
   //(g) Catalog key
@@ -244,7 +245,7 @@ public class VersionAwareConflictTest {
     Job writer = mapWriter("map-writer-1", 957);
     Job otherWriter = mapWriter("map-writer-2", 960);
     assertConflict(writer, otherWriter, true);
-    assertEquals(new ResourceConflict(CATALOG, EXCLUSIVE, EXCLUSIVE), findResourceConflict(writer, otherWriter));
+    assertEquals(new ResourceConflict(CATALOG, WRITE, WRITE), findResourceConflict(writer, otherWriter));
   }
 
   @Test
@@ -259,17 +260,17 @@ public class VersionAwareConflictTest {
   @Test
   public void aReaderOfALayerWithTooFewVersionsToKeepConflicts() {
     long vtk = 999_999;
-    Job reader = exportJob("reader", space(LAYER), Set.of(LAYER), plan(Claim.snapshot(LAYER, 5, vtk)));
-    Job writer = importJob("writer", space(LAYER), Set.of(LAYER), plan(Claim.exclusive(LAYER, 10, vtk)));
+    Job reader = exportJob("reader", space(LAYER), Set.of(LAYER), plan(Claim.readSnapshot(LAYER, 5, vtk)));
+    Job writer = importJob("writer", space(LAYER), Set.of(LAYER), plan(Claim.writeAbove(LAYER, 10, vtk)));
     assertConflict(reader, writer, true);
   }
 
   @Test
   public void aReaderTooCloseToTheRetentionBoundConflicts() {
     long vtk = AccessPlan.MIN_VERSIONS_TO_KEEP, h = 2_000_000, bound = h - vtk + AccessPlan.RETENTION_MARGIN;
-    Job writer = importJob("writer", space(LAYER), Set.of(LAYER), plan(Claim.exclusive(LAYER, h, vtk)));
-    Job readerAtTheBound = exportJob("reader", space(LAYER), Set.of(LAYER), plan(Claim.snapshot(LAYER, bound, vtk)));
-    Job readerAboveTheBound = exportJob("reader", space(LAYER), Set.of(LAYER), plan(Claim.snapshot(LAYER, bound + 1, vtk)));
+    Job writer = importJob("writer", space(LAYER), Set.of(LAYER), plan(Claim.writeAbove(LAYER, h, vtk)));
+    Job readerAtTheBound = exportJob("reader", space(LAYER), Set.of(LAYER), plan(Claim.readSnapshot(LAYER, bound, vtk)));
+    Job readerAboveTheBound = exportJob("reader", space(LAYER), Set.of(LAYER), plan(Claim.readSnapshot(LAYER, bound + 1, vtk)));
     assertConflict(readerAtTheBound, writer, true);
     assertConflict(readerAboveTheBound, writer, false);
   }
@@ -285,7 +286,7 @@ public class VersionAwareConflictTest {
   public void anImportIntoAnUnpinnedCompositeConflictsWithAWriterIntoItsStableBase() {
     Set<String> resourceKeys = Set.of("comp-a", STABLE_BASE);
     Job importWithPlan = importJob("import", space("comp-a"), resourceKeys,
-        plan(Claim.exclusive("comp-a", 50, HISTORY), Claim.live(STABLE_BASE)));
+        plan(Claim.writeAbove("comp-a", 50, HISTORY), Claim.readHead(STABLE_BASE)));
     Job importWithoutPlan = importJob("import", space("comp-a"), resourceKeys, null);
     assertConflict(importWithPlan, baseMapWriter("base-writer", true), true);
     assertConflict(importWithoutPlan, baseMapWriter("base-writer", false), false);
@@ -295,7 +296,7 @@ public class VersionAwareConflictTest {
   public void aCopyIntoAStableLayerConflictsWithAnUnpinnedCompositeExportOfIt() {
     Set<String> resourceKeys = Set.of("copy-source", STABLE_BASE);
     Job copyWithPlan = job("copy", space("copy-source"), space(STABLE_BASE), resourceKeys,
-        plan(Claim.snapshot("copy-source", 8, HISTORY), Claim.exclusive(STABLE_BASE, 50, HISTORY)), 1);
+        plan(Claim.readSnapshot("copy-source", 8, HISTORY), Claim.writeAbove(STABLE_BASE, 50, HISTORY)), 1);
     Job copyWithoutPlan = job("copy", space("copy-source"), space(STABLE_BASE), resourceKeys, null, 1);
     assertEquals("copy-source", copyWithPlan.getResourceKey());
     assertConflict(copyWithPlan, unpinnedCompositeExport("export", true), true);
@@ -305,18 +306,18 @@ public class VersionAwareConflictTest {
   //(j) FIFO
   @Test
   public void anOlderPendingReaderDoesNotBlockANewerReader() {
-    Job olderReader = job("older-reader", space(LAYER), new Files<>(), Set.of(LAYER), plan(Claim.snapshot(LAYER, 5, HISTORY)), 1);
-    Job reader = job("reader", space(LAYER), new Files<>(), Set.of(LAYER), plan(Claim.snapshot(LAYER, 7, HISTORY)), 10);
+    Job olderReader = job("older-reader", space(LAYER), new Files<>(), Set.of(LAYER), plan(Claim.readSnapshot(LAYER, 5, HISTORY)), 1);
+    Job reader = job("reader", space(LAYER), new Files<>(), Set.of(LAYER), plan(Claim.readSnapshot(LAYER, 7, HISTORY)), 10);
     assertEquals(List.of(), ids(olderPendingConflicts(reader, List.of(olderReader, reader))));
   }
 
   @Test
   public void anOlderPendingWriterBelowTheReadersVersionBlocks() {
     Job olderWriterBelow = job("older-writer-below", new Files<>(), space(LAYER), Set.of(LAYER),
-        plan(Claim.exclusive(LAYER, 6, HISTORY)), 1);
+        plan(Claim.writeAbove(LAYER, 6, HISTORY)), 1);
     Job olderWriterAbove = job("older-writer-above", new Files<>(), space(LAYER), Set.of(LAYER),
-        plan(Claim.exclusive(LAYER, 7, HISTORY)), 2);
-    Job reader = job("reader", space(LAYER), new Files<>(), Set.of(LAYER), plan(Claim.snapshot(LAYER, 7, HISTORY)), 10);
+        plan(Claim.writeAbove(LAYER, 7, HISTORY)), 2);
+    Job reader = job("reader", space(LAYER), new Files<>(), Set.of(LAYER), plan(Claim.readSnapshot(LAYER, 7, HISTORY)), 10);
     assertEquals(List.of("older-writer-below"), ids(olderPendingConflicts(reader, List.of(olderWriterAbove, reader, olderWriterBelow))));
   }
 
@@ -324,12 +325,12 @@ public class VersionAwareConflictTest {
   @Test
   public void theConflictIsReportedForTheFirstSharedKeyWithTheModesOfBothJobs() {
     Job writer = importJob("writer", space("b"), Set.of("a", "b", "c"),
-        plan(Claim.exclusive("a", 5, HISTORY), Claim.exclusive("b", 5, HISTORY), Claim.live("c")));
+        plan(Claim.writeAbove("a", 5, HISTORY), Claim.writeAbove("b", 5, HISTORY), Claim.readHead("c")));
     Job reader = exportJob("reader", space("b"), Set.of("a", "b", "c"),
-        plan(Claim.snapshot("a", 5, HISTORY), Claim.live("b"), Claim.live("c")));
+        plan(Claim.readSnapshot("a", 5, HISTORY), Claim.readHead("b"), Claim.readHead("c")));
     for (int i = 0; i < 3; i++) {
-      assertEquals(new ResourceConflict("b", EXCLUSIVE, LIVE), findResourceConflict(writer, reader));
-      assertEquals(new ResourceConflict("b", LIVE, EXCLUSIVE), findResourceConflict(reader, writer));
+      assertEquals(new ResourceConflict("b", WRITE_ABOVE, READ_HEAD), findResourceConflict(writer, reader));
+      assertEquals(new ResourceConflict("b", READ_HEAD, WRITE_ABOVE), findResourceConflict(reader, writer));
     }
   }
 
@@ -351,21 +352,21 @@ public class VersionAwareConflictTest {
   }
 
   private static Job layerReader(String jobId, long version) {
-    return exportJob(jobId, space(LAYER), Set.of(LAYER), plan(Claim.snapshot(LAYER, version, HISTORY)));
+    return exportJob(jobId, space(LAYER), Set.of(LAYER), plan(Claim.readSnapshot(LAYER, version, HISTORY)));
   }
 
   /**
    * A job reading a map at version V of its layer. The catalog key is its primary resource key but carries no claim.
    */
   private static Job mapReader(String jobId, long version) {
-    return exportJob(jobId, map(CATALOG), Set.of(CATALOG, LAYER), plan(Claim.snapshot(LAYER, version, HISTORY)));
+    return exportJob(jobId, map(CATALOG), Set.of(CATALOG, LAYER), plan(Claim.readSnapshot(LAYER, version, HISTORY)));
   }
 
   /**
-   * A job writing into a map: EXCLUSIVE on the catalog key and EXCLUSIVE(H) on its layer.
+   * A job writing into a map: WRITE on the catalog key and WRITE_ABOVE@H on its layer.
    */
   private static Job mapWriter(String jobId, long h) {
-    return importJob(jobId, map(CATALOG), Set.of(CATALOG, LAYER), plan(Claim.exclusive(CATALOG), Claim.exclusive(LAYER, h, HISTORY)));
+    return importJob(jobId, map(CATALOG), Set.of(CATALOG, LAYER), plan(Claim.write(CATALOG), Claim.writeAbove(LAYER, h, HISTORY)));
   }
 
   /**
@@ -373,7 +374,7 @@ public class VersionAwareConflictTest {
    */
   private static Job baseMapWriter(String jobId, boolean withPlan) {
     return importJob(jobId, map(CATALOG), Set.of(CATALOG, STABLE_BASE),
-        withPlan ? plan(Claim.exclusive(CATALOG), Claim.exclusive(STABLE_BASE, 50, HISTORY)) : null);
+        withPlan ? plan(Claim.write(CATALOG), Claim.writeAbove(STABLE_BASE, 50, HISTORY)) : null);
   }
 
   /**
@@ -381,7 +382,7 @@ public class VersionAwareConflictTest {
    */
   private static Job unpinnedCompositeExport(String jobId, boolean withPlan) {
     return exportJob(jobId, space("comp-a"), Set.of("comp-a", STABLE_BASE),
-        withPlan ? plan(Claim.snapshot("comp-a", 9, HISTORY), Claim.live(STABLE_BASE)) : null);
+        withPlan ? plan(Claim.readSnapshot("comp-a", 9, HISTORY), Claim.readHead(STABLE_BASE)) : null);
   }
 
   private static Job importJob(String jobId, DatasetDescription target, Set<String> resourceKeys, AccessPlan plan) {

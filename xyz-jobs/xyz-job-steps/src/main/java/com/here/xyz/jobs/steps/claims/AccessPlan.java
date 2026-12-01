@@ -19,9 +19,9 @@
 
 package com.here.xyz.jobs.steps.claims;
 
-import static com.here.xyz.jobs.steps.claims.ClaimMode.EXCLUSIVE;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.LIVE;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.SNAPSHOT;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.READ_HEAD;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.READ_SNAPSHOT;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.WRITE_ABOVE;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
@@ -50,14 +50,14 @@ public final class AccessPlan implements XyzSerializable {
    */
   public static final int SCHEMA_VERSION = 1;
   /**
-   * The minimum versionsToKeep that both claims must have for a SNAPSHOT and an EXCLUSIVE(H) on the same resource to be compatible.
+   * The minimum versionsToKeep that both claims must have for a READ_SNAPSHOT and a WRITE_ABOVE on the same resource to be compatible.
    * The value comes from the design and may still be tuned.
    */
   public static final long MIN_VERSIONS_TO_KEEP = 1_000_000;
   /**
-   * The number of versions by which a snapshot version V must stay above the retention bound H - versionsToKeep, so that the
-   * versions written above H can not make V fall out of the history while it is read. The value comes from the design and may still
-   * be tuned.
+   * The number of versions by which the version V of a READ_SNAPSHOT must stay above the retention bound H - versionsToKeep, so that
+   * the versions written above H, the HEAD at submit, can not make V fall out of the history while it is read. The value comes from
+   * the design and may still be tuned.
    */
   public static final long RETENTION_MARGIN = 100_000;
 
@@ -75,8 +75,8 @@ public final class AccessPlan implements XyzSerializable {
 
   /**
    * Merges the provided claims into one claim per resource key, keeping the strictest one:
-   * STRUCTURAL > EXCLUSIVE without H > EXCLUSIVE(H) > LIVE > SNAPSHOT. Within SNAPSHOT, the highest version is kept, within
-   * EXCLUSIVE(H), the lowest H. A merged SNAPSHOT or EXCLUSIVE(H) gets the minimum of all versionsToKeep values present for the key.
+   * STRUCTURAL > WRITE > WRITE_ABOVE > READ_HEAD > READ_SNAPSHOT. Within READ_SNAPSHOT, the highest version is kept, within
+   * WRITE_ABOVE, the lowest H. A merged READ_SNAPSHOT or WRITE_ABOVE gets the minimum of all versionsToKeep values present for the key.
    */
   public static AccessPlan of(Collection<Claim> claims) {
     Map<String, Claim> merged = new TreeMap<>();
@@ -90,7 +90,7 @@ public final class AccessPlan implements XyzSerializable {
 
     for (Entry<String, Claim> entry : merged.entrySet()) {
       Claim claim = entry.getValue();
-      boolean usesVersionsToKeep = claim.getClaimMode() == SNAPSHOT || claim.getClaimMode() == EXCLUSIVE && claim.getVersion() != null;
+      boolean usesVersionsToKeep = claim.getClaimMode() == READ_SNAPSHOT || claim.getClaimMode() == WRITE_ABOVE;
       entry.setValue(claim.withVersionsToKeep(usesVersionsToKeep ? minVersionsToKeep.get(entry.getKey()) : null));
     }
     return new AccessPlan(merged);
@@ -100,9 +100,9 @@ public final class AccessPlan implements XyzSerializable {
     int rankA = rank(a), rankB = rank(b);
     if (rankA != rankB)
       return rankA > rankB ? a : b;
-    if (a.getClaimMode() == SNAPSHOT)
+    if (a.getClaimMode() == READ_SNAPSHOT)
       return a.getVersion() >= b.getVersion() ? a : b;
-    if (a.getClaimMode() == EXCLUSIVE && a.getVersion() != null)
+    if (a.getClaimMode() == WRITE_ABOVE)
       return a.getVersion() <= b.getVersion() ? a : b;
     return a;
   }
@@ -113,9 +113,10 @@ public final class AccessPlan implements XyzSerializable {
       //An unknown mode is kept, so that the plan is not supported
       return Integer.MAX_VALUE;
     return switch (mode) {
-      case SNAPSHOT -> 0;
-      case LIVE -> 1;
-      case EXCLUSIVE -> claim.getVersion() != null ? 2 : 3;
+      case READ_SNAPSHOT -> 0;
+      case READ_HEAD -> 1;
+      case WRITE_ABOVE -> 2;
+      case WRITE -> 3;
       case STRUCTURAL -> 4;
     };
   }
@@ -169,27 +170,27 @@ public final class AccessPlan implements XyzSerializable {
   /**
    * Whether two claims on the same resource may be held concurrently.
    * <ul>
-   *   <li>SNAPSHOT and LIVE are compatible with each other and with themselves.</li>
-   *   <li>A SNAPSHOT@V and an EXCLUSIVE(H) are compatible only if V <= H, both claims carry versionsToKeep and for
+   *   <li>READ_SNAPSHOT and READ_HEAD are compatible with each other and with themselves.</li>
+   *   <li>A READ_SNAPSHOT@V and a WRITE_ABOVE@H are compatible only if V <= H, both claims carry versionsToKeep and for
    *   vtk = min(versionsToKeep of both): vtk > 1, vtk >= {@link #MIN_VERSIONS_TO_KEEP} and V > H - vtk + {@link #RETENTION_MARGIN}.
    *   </li>
-   *   <li>Every other pair conflicts, i.e., every pair with an EXCLUSIVE without H or with a STRUCTURAL, LIVE with EXCLUSIVE and
-   *   EXCLUSIVE with EXCLUSIVE. So does a claim with an unknown mode.</li>
+   *   <li>Every other pair conflicts, i.e., every pair with a WRITE or with a STRUCTURAL, READ_HEAD with WRITE_ABOVE and
+   *   WRITE_ABOVE with WRITE_ABOVE. So does a claim with an unknown mode.</li>
    * </ul>
    */
   public static boolean compatible(Claim a, Claim b) {
     ClaimMode modeA = a.getClaimMode(), modeB = b.getClaimMode();
     if (isRead(modeA) && isRead(modeB))
       return true;
-    if (modeA == SNAPSHOT && modeB == EXCLUSIVE)
+    if (modeA == READ_SNAPSHOT && modeB == WRITE_ABOVE)
       return snapshotCompatibleWithWrite(a, b);
-    if (modeA == EXCLUSIVE && modeB == SNAPSHOT)
+    if (modeA == WRITE_ABOVE && modeB == READ_SNAPSHOT)
       return snapshotCompatibleWithWrite(b, a);
     return false;
   }
 
   private static boolean isRead(ClaimMode mode) {
-    return mode == SNAPSHOT || mode == LIVE;
+    return mode == READ_SNAPSHOT || mode == READ_HEAD;
   }
 
   private static boolean snapshotCompatibleWithWrite(Claim snapshot, Claim write) {

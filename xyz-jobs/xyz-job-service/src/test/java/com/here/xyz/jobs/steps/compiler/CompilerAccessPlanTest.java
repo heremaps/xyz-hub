@@ -20,9 +20,10 @@
 package com.here.xyz.jobs.steps.compiler;
 
 import static com.here.xyz.jobs.datasets.files.FileFormat.EntityPerLine.Feature;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.EXCLUSIVE;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.SNAPSHOT;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.READ_SNAPSHOT;
 import static com.here.xyz.jobs.steps.claims.ClaimMode.STRUCTURAL;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.WRITE;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.WRITE_ABOVE;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -81,7 +82,7 @@ public class CompilerAccessPlanTest extends JobTest {
   }
 
   @Test
-  public void exportToFilesClaimsASnapshotAtHead() throws Exception {
+  public void exportToFilesClaimsAReadSnapshotAtHead() throws Exception {
     String sourceId = createSpaceWithFeatures("source", 2);
     Job job = new Job()
         .withId(JOB_ID)
@@ -90,17 +91,17 @@ public class CompilerAccessPlanTest extends JobTest {
 
     Map<String, Claim> claims = accessPlan(job, new ExportToFiles().compile(job)).getClaims();
     assertEquals(Set.of(sourceId), claims.keySet());
-    assertClaim(claims.get(sourceId), SNAPSHOT, maxVersion(sourceId));
+    assertClaim(claims.get(sourceId), READ_SNAPSHOT, maxVersion(sourceId));
   }
 
   @Test
-  public void importFromFilesIntoANonEmptyLayerClaimsItExclusively() throws Exception {
+  public void importFromFilesIntoANonEmptyLayerClaimsWriteAbove() throws Exception {
     String targetId = createSpaceWithFeatures("target", 2);
     Job job = importJob(targetId);
 
     Map<String, Claim> claims = accessPlan(job, new ImportFromFiles().compile(job)).getClaims();
     assertEquals(Set.of(targetId), claims.keySet());
-    assertClaim(claims.get(targetId), EXCLUSIVE, maxVersion(targetId));
+    assertClaim(claims.get(targetId), WRITE_ABOVE, maxVersion(targetId));
   }
 
   @Test
@@ -128,8 +129,8 @@ public class CompilerAccessPlanTest extends JobTest {
 
     Map<String, Claim> claims = accessPlan(job, steps).getClaims();
     assertEquals(Set.of(sourceId, targetId), claims.keySet());
-    assertClaim(claims.get(sourceId), SNAPSHOT, maxVersion(sourceId));
-    assertClaim(claims.get(targetId), EXCLUSIVE, h);
+    assertClaim(claims.get(sourceId), READ_SNAPSHOT, maxVersion(sourceId));
+    assertClaim(claims.get(targetId), WRITE_ABOVE, h);
 
     List<Step> chain = steps.stepStream().toList();
     assertEquals(1, chain.stream().filter(step -> step.getClass() == GetNextSpaceVersion.class).count());
@@ -146,7 +147,7 @@ public class CompilerAccessPlanTest extends JobTest {
   }
 
   @Test
-  public void exportToFilesAndImportClaimsTheSourceSnapshotAndTheTarget() throws Exception {
+  public void exportToFilesAndImportClaimsAReadSnapshotOfTheSourceAndTheTarget() throws Exception {
     String sourceId = createSpaceWithFeatures("source", 2);
     for (int targetWrites : List.of(0, 2)) {
       String targetId = createSpaceWithFeatures("target" + targetWrites, targetWrites);
@@ -158,11 +159,11 @@ public class CompilerAccessPlanTest extends JobTest {
 
       Map<String, Claim> claims = accessPlan(job, new ExportToFilesAndImport().compile(job)).getClaims();
       assertEquals(Set.of(sourceId, targetId), claims.keySet());
-      assertClaim(claims.get(sourceId), SNAPSHOT, maxVersion(sourceId));
+      assertClaim(claims.get(sourceId), READ_SNAPSHOT, maxVersion(sourceId));
       if (targetWrites == 0)
         assertClaim(claims.get(targetId), STRUCTURAL, null);
       else
-        assertClaim(claims.get(targetId), EXCLUSIVE, maxVersion(targetId));
+        assertClaim(claims.get(targetId), WRITE_ABOVE, maxVersion(targetId));
     }
   }
 
@@ -206,8 +207,7 @@ public class CompilerAccessPlanTest extends JobTest {
     assertNotNull(plan, "The job has no access plan");
     assertTrue(plan.isSupported(), "The plan is not supported: " + plan.getClaims());
     for (Claim claim : plan.getClaims().values())
-      assertFalse(claim.getClaimMode() == EXCLUSIVE && claim.getVersion() == null,
-          "An EXCLUSIVE claim without a version on " + claim.getResourceKey());
+      assertFalse(claim.getClaimMode() == WRITE, "A WRITE claim on " + claim.getResourceKey());
     return plan;
   }
 

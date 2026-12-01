@@ -40,7 +40,7 @@ public class DatasetsClaimsTest {
   @Test
   public void mergesTheClaimsOfItsDatasetsForTheSameDirection() {
     Datasets datasets = datasets("a", new ClaimingDataset("a"), "files", new Files<>(), "b", new ClaimingDataset("b"));
-    assertEquals(List.of(Claim.exclusive("a"), Claim.exclusive("b")), datasets.declareClaims(true));
+    assertEquals(List.of(Claim.write("a"), Claim.write("b")), datasets.declareClaims(true));
     assertEquals(List.of(), datasets.declareClaims(false));
   }
 
@@ -63,7 +63,7 @@ public class DatasetsClaimsTest {
   @Test
   public void nestedDatasetsMerge() {
     Datasets inner = datasets("b", new ClaimingDataset("b"), "space", new Space<>().withId("s"));
-    assertEquals(List.of(Claim.exclusive("a"), Claim.exclusive("b")), datasets("a", new ClaimingDataset("a"), "inner", inner)
+    assertEquals(List.of(Claim.write("a"), Claim.write("b")), datasets("a", new ClaimingDataset("a"), "inner", inner)
         .declareClaims(true));
     assertNull(datasets("a", new ClaimingDataset("a"), "inner", datasets("map", new DatasetDescription.Map()))
         .declareClaims(true));
@@ -103,7 +103,7 @@ public class DatasetsClaimsTest {
 
     @Override
     public List<Claim> declareClaims(boolean asTarget) {
-      return asTarget ? List.of(Claim.exclusive(key)) : List.of();
+      return asTarget ? List.of(Claim.write(key)) : List.of();
     }
   }
 

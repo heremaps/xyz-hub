@@ -434,23 +434,23 @@ public abstract class SpaceBasedStep<T extends SpaceBasedStep> extends DatabaseB
    */
 
   /**
-   * The claim of a step that writes new versions above H into the provided space: EXCLUSIVE(H) if the space keeps a history and
-   * is not lazy, otherwise STRUCTURAL.
+   * The claim of a step that writes new versions above H, the HEAD at submit, into the provided space: WRITE_ABOVE@H if the space
+   * keeps a history and is not lazy, otherwise STRUCTURAL.
    */
   protected final Claim writeClaim(Space space, long h) {
     return space.getVersionsToKeep() > 1 && !isLazy(space)
-        ? Claim.exclusive(space.getId(), h, space.getVersionsToKeep())
+        ? Claim.writeAbove(space.getId(), h, space.getVersionsToKeep())
         : Claim.structural(space.getId());
   }
 
   /**
-   * The claim of a step that reads the provided space at the provided ref: SNAPSHOT at the (end) version for a numeric ref,
-   * otherwise LIVE, because a symbolic ref reads HEAD.
+   * The claim of a step that reads the provided space at the provided ref: READ_SNAPSHOT at the (end) version for a numeric ref,
+   * otherwise READ_HEAD, because a symbolic ref reads HEAD.
    */
   protected final Claim readClaim(Space space, Ref ref) {
     return ref != null && ref.isOnlyNumeric()
-        ? Claim.snapshot(space.getId(), endVersion(ref), space.getVersionsToKeep())
-        : Claim.live(space.getId());
+        ? Claim.readSnapshot(space.getId(), endVersion(ref), space.getVersionsToKeep())
+        : Claim.readHead(space.getId());
   }
 
   /**

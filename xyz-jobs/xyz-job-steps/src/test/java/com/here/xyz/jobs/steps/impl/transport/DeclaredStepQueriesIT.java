@@ -25,9 +25,9 @@ import static com.here.xyz.FeatureChange.Operation.UPDATE;
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.DEFAULT;
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.EXTENSION;
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.SUPER;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.EXCLUSIVE;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.LIVE;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.SNAPSHOT;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.READ_HEAD;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.READ_SNAPSHOT;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.WRITE_ABOVE;
 import static com.here.xyz.jobs.steps.impl.transport.ExportSpaceToFiles.PatchOutputType.CONSISTENT;
 import static com.here.xyz.jobs.steps.impl.transport.ExportSpaceToFiles.PatchOutputType.LEGACY;
 import static com.here.xyz.models.hub.Ref.HEAD;
@@ -73,7 +73,7 @@ import org.junit.jupiter.api.TestInstance;
  * Compares the claims that the declared step classes reading versioned data declare with the SQL they build, against the local Hub
  * and postgres. No step lambda is involved: the steps are prepared and their query builders are called directly.
  * <p>
- * A SNAPSHOT claim at version V is only sound if every read of that dataset's table is limited to the rows that were active at V,
+ * A READ_SNAPSHOT claim at version V is only sound if every read of that dataset's table is limited to the rows that were active at V,
  * and a read of a table without a claim on its dataset would not be seen by the scheduler at all.
  */
 @TestInstance(PER_CLASS)
@@ -146,7 +146,7 @@ public class DeclaredStepQueriesIT extends StepTestBase {
     assertEquals(v, export.getVersionRef().getVersion());
     Map<String, Claim> claims = claimsByKey(export.declareClaims());
     assertEquals(Set.of(layerId), claims.keySet());
-    assertClaim(claims.get(layerId), SNAPSHOT, v);
+    assertClaim(claims.get(layerId), READ_SNAPSHOT, v);
 
     for (String sql : exportQueries(export, outputType))
       assertExportQueryMatchesClaims(sql, claims);
@@ -159,8 +159,8 @@ public class DeclaredStepQueriesIT extends StepTestBase {
       assertEquals(Long.valueOf(pinnedBaseVersion), export.getBoundBaseVersion());
       Map<String, Claim> claims = claimsByKey(export.declareClaims());
       assertEquals(Set.of(pinnedId, baseId), claims.keySet());
-      assertClaim(claims.get(pinnedId), SNAPSHOT, getStatistics(pinnedId).getMaxVersion().getValue());
-      assertClaim(claims.get(baseId), SNAPSHOT, pinnedBaseVersion);
+      assertClaim(claims.get(pinnedId), READ_SNAPSHOT, getStatistics(pinnedId).getMaxVersion().getValue());
+      assertClaim(claims.get(baseId), READ_SNAPSHOT, pinnedBaseVersion);
 
       for (String sql : exportQueries(export, outputType))
         assertExportQueryMatchesClaims(sql, claims);
@@ -168,14 +168,14 @@ public class DeclaredStepQueriesIT extends StepTestBase {
   }
 
   @Test
-  public void exportOfAnUnpinnedCompositeClaimsTheBaseLive() throws Exception {
+  public void exportOfAnUnpinnedCompositeClaimsReadHeadOnTheBase() throws Exception {
     for (PatchOutputType outputType : List.of(LEGACY, CONSISTENT)) {
       ExportSpaceToFiles export = preparedExport(unpinnedId, DEFAULT, outputType);
       assertNull(export.getBoundBaseVersion());
       Map<String, Claim> claims = claimsByKey(export.declareClaims());
       assertEquals(Set.of(unpinnedId, baseId), claims.keySet());
-      assertClaim(claims.get(unpinnedId), SNAPSHOT, getStatistics(unpinnedId).getMaxVersion().getValue());
-      assertClaim(claims.get(baseId), LIVE, null);
+      assertClaim(claims.get(unpinnedId), READ_SNAPSHOT, getStatistics(unpinnedId).getMaxVersion().getValue());
+      assertClaim(claims.get(baseId), READ_HEAD, null);
 
       for (String sql : exportQueries(export, outputType))
         assertExportQueryMatchesClaims(sql, claims);
@@ -183,13 +183,13 @@ public class DeclaredStepQueriesIT extends StepTestBase {
   }
 
   @Test
-  public void exportWithContextExtensionClaimsThePinnedBaseLive() throws Exception {
+  public void exportWithContextExtensionClaimsReadHeadOnThePinnedBase() throws Exception {
     for (PatchOutputType outputType : List.of(LEGACY, CONSISTENT)) {
       ExportSpaceToFiles export = preparedExport(pinnedId, EXTENSION, outputType);
       Map<String, Claim> claims = claimsByKey(export.declareClaims());
       assertEquals(Set.of(pinnedId, baseId), claims.keySet());
-      assertClaim(claims.get(pinnedId), SNAPSHOT, getStatistics(pinnedId).getMaxVersion().getValue());
-      assertClaim(claims.get(baseId), LIVE, null);
+      assertClaim(claims.get(pinnedId), READ_SNAPSHOT, getStatistics(pinnedId).getMaxVersion().getValue());
+      assertClaim(claims.get(baseId), READ_HEAD, null);
 
       for (String sql : exportQueries(export, outputType))
         assertExportQueryMatchesClaims(sql, claims);
@@ -197,12 +197,12 @@ public class DeclaredStepQueriesIT extends StepTestBase {
   }
 
   @Test
-  public void exportWithContextSuperClaimsOnlyTheBaseLive() throws Exception {
+  public void exportWithContextSuperClaimsOnlyReadHeadOnTheBase() throws Exception {
     for (PatchOutputType outputType : List.of(LEGACY, CONSISTENT)) {
       ExportSpaceToFiles export = preparedExport(unpinnedId, SUPER, outputType);
       Map<String, Claim> claims = claimsByKey(export.declareClaims());
       assertEquals(Set.of(baseId), claims.keySet());
-      assertClaim(claims.get(baseId), LIVE, null);
+      assertClaim(claims.get(baseId), READ_HEAD, null);
 
       for (String sql : exportQueries(export, outputType)) {
         assertExportQueryMatchesClaims(sql, claims);
@@ -220,8 +220,8 @@ public class DeclaredStepQueriesIT extends StepTestBase {
     assertEquals(v, copy.getSourceVersionRef().getVersion());
     Map<String, Claim> claims = claimsByKey(copy.declareClaims());
     assertEquals(Set.of(layerId, targetId), claims.keySet());
-    assertClaim(claims.get(layerId), SNAPSHOT, v);
-    assertClaim(claims.get(targetId), EXCLUSIVE, getStatistics(targetId).getMaxVersion().getValue());
+    assertClaim(claims.get(layerId), READ_SNAPSHOT, v);
+    assertClaim(claims.get(targetId), WRITE_ABOVE, getStatistics(targetId).getMaxVersion().getValue());
 
     String sql = copy.buildCopyContentQuery(1, 0).toExecutableQueryString();
     assertSnapshotReads(sql, rootTable(layerId), v);
@@ -235,7 +235,7 @@ public class DeclaredStepQueriesIT extends StepTestBase {
     assertEquals(v, copy.getSourceVersionRef().getVersion());
     Map<String, Claim> claims = claimsByKey(copy.declareClaims());
     assertEquals(Set.of(pinnedId, targetId), claims.keySet());
-    assertClaim(claims.get(pinnedId), SNAPSHOT, v);
+    assertClaim(claims.get(pinnedId), READ_SNAPSHOT, v);
 
     String sql = copy.buildCopyContentQuery(1, 0).toExecutableQueryString();
     assertSnapshotReads(sql, rootTable(pinnedId), v);
@@ -249,8 +249,8 @@ public class DeclaredStepQueriesIT extends StepTestBase {
     TaskedImportFilesToSpace importStep = preparedImport(pinnedId, null);
     Map<String, Claim> claims = claimsByKey(importStep.declareClaims());
     assertEquals(Set.of(pinnedId, baseId), claims.keySet());
-    assertClaim(claims.get(pinnedId), EXCLUSIVE, getStatistics(pinnedId).getMaxVersion().getValue());
-    assertClaim(claims.get(baseId), SNAPSHOT, pinnedBaseVersion);
+    assertClaim(claims.get(pinnedId), WRITE_ABOVE, getStatistics(pinnedId).getMaxVersion().getValue());
+    assertClaim(claims.get(baseId), READ_SNAPSHOT, pinnedBaseVersion);
 
     SQLQuery expressQuery = expressImportQuery(importStep);
     //The FeatureWriter reads the base at the version that is bound in the tables of its query context
@@ -265,7 +265,7 @@ public class DeclaredStepQueriesIT extends StepTestBase {
     TaskedImportFilesToSpace importStep = preparedImport(pinnedId, EXTENSION);
     Map<String, Claim> claims = claimsByKey(importStep.declareClaims());
     assertEquals(Set.of(pinnedId), claims.keySet());
-    assertClaim(claims.get(pinnedId), EXCLUSIVE, getStatistics(pinnedId).getMaxVersion().getValue());
+    assertClaim(claims.get(pinnedId), WRITE_ABOVE, getStatistics(pinnedId).getMaxVersion().getValue());
 
     SQLQuery expressQuery = expressImportQuery(importStep);
     assertNull(expressQuery.getNamedParameters().get("superTable"));
@@ -350,7 +350,7 @@ public class DeclaredStepQueriesIT extends StepTestBase {
 
   private void assertExportQueryMatchesClaims(String sql, Map<String, Claim> claims) {
     for (Claim claim : claims.values())
-      if (claim.getClaimMode() == SNAPSHOT)
+      if (claim.getClaimMode() == READ_SNAPSHOT)
         assertSnapshotReads(sql, rootTable(claim.getResourceKey()), claim.getVersion());
     assertReadTablesAreClaimed(sql, claims);
   }

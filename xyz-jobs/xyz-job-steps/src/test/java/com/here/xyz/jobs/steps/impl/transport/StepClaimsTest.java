@@ -54,47 +54,47 @@ class StepClaimsTest {
   @Test
   void exportOfASingleVersion() {
     Step<?> step = step("ExportSpaceToFiles", Map.of("spaceId", "s", "versionRef", "5"), space("s", HISTORY));
-    assertClaims(step, Claim.snapshot("s", 5, HISTORY));
+    assertClaims(step, Claim.readSnapshot("s", 5, HISTORY));
   }
 
   @Test
   void exportOfARangeClaimsItsEnd() {
     Step<?> step = step("ExportSpaceToFiles", Map.of("spaceId", "s", "versionRef", "3..7"), space("s", HISTORY));
-    assertClaims(step, Claim.snapshot("s", 7, HISTORY));
+    assertClaims(step, Claim.readSnapshot("s", 7, HISTORY));
   }
 
   @Test
-  void exportOfASymbolicRefIsLive() {
+  void exportOfASymbolicRefIsReadHead() {
     Step<?> step = step("ExportSpaceToFiles", Map.of("spaceId", "s", "versionRef", "HEAD"), space("s", HISTORY));
-    assertClaims(step, Claim.live("s"));
+    assertClaims(step, Claim.readHead("s"));
   }
 
   @Test
   void exportOfAPinnedCompositeReadsTheBoundBaseVersion() {
     Map<String, Object> fields = Map.of("spaceId", "comp", "versionRef", "9", "context", "DEFAULT", "boundBaseVersion", 4);
     Step<?> step = step("ExportSpaceToFiles", fields, composite("comp", "base", 4L), space("base", BASE_HISTORY));
-    assertClaims(step, Claim.snapshot("comp", 9, HISTORY), Claim.snapshot("base", 4, BASE_HISTORY));
+    assertClaims(step, Claim.readSnapshot("comp", 9, HISTORY), Claim.readSnapshot("base", 4, BASE_HISTORY));
   }
 
   @Test
-  void exportOfAnUnpinnedCompositeReadsTheBaseLive() {
+  void exportOfAnUnpinnedCompositeReadsTheBaseAtHead() {
     Step<?> step = step("ExportSpaceToFiles", Map.of("spaceId", "comp", "versionRef", "9"), composite("comp", "base", null),
         space("base", BASE_HISTORY));
-    assertClaims(step, Claim.snapshot("comp", 9, HISTORY), Claim.live("base"));
+    assertClaims(step, Claim.readSnapshot("comp", 9, HISTORY), Claim.readHead("base"));
   }
 
   @Test
-  void exportWithContextExtensionReadsAPinnedBaseLive() {
+  void exportWithContextExtensionReadsAPinnedBaseAtHead() {
     Map<String, Object> fields = Map.of("spaceId", "comp", "versionRef", "9", "context", "EXTENSION", "boundBaseVersion", 4);
     Step<?> step = step("ExportSpaceToFiles", fields, composite("comp", "base", 4L), space("base", BASE_HISTORY));
-    assertClaims(step, Claim.snapshot("comp", 9, HISTORY), Claim.live("base"));
+    assertClaims(step, Claim.readSnapshot("comp", 9, HISTORY), Claim.readHead("base"));
   }
 
   @Test
   void exportWithContextSuperClaimsOnlyTheBase() {
     Map<String, Object> fields = Map.of("spaceId", "comp", "versionRef", "9", "context", "SUPER");
     Step<?> step = step("ExportSpaceToFiles", fields, composite("comp", "base", null), space("base", BASE_HISTORY));
-    assertClaims(step, Claim.live("base"));
+    assertClaims(step, Claim.readHead("base"));
   }
 
   @Test
@@ -109,7 +109,7 @@ class StepClaimsTest {
   @Test
   void importIntoANonEmptyTargetWithHistory() {
     Step<?> step = importStep("t", 10, 50, null, null, space("t", HISTORY));
-    assertClaims(step, Claim.exclusive("t", 50, HISTORY));
+    assertClaims(step, Claim.writeAbove("t", 50, HISTORY));
   }
 
   @Test
@@ -128,21 +128,21 @@ class StepClaimsTest {
   }
 
   @Test
-  void importIntoAnUnpinnedCompositeReadsTheBaseLive() {
+  void importIntoAnUnpinnedCompositeReadsTheBaseAtHead() {
     Step<?> step = importStep("comp", 0, 50, "DEFAULT", null, composite("comp", "base", null), space("base", BASE_HISTORY));
-    assertClaims(step, Claim.exclusive("comp", 50, HISTORY), Claim.live("base"));
+    assertClaims(step, Claim.writeAbove("comp", 50, HISTORY), Claim.readHead("base"));
   }
 
   @Test
   void importIntoAPinnedCompositeReadsTheBoundBaseVersion() {
     Step<?> step = importStep("comp", 10, 50, null, 4L, composite("comp", "base", 4L), space("base", BASE_HISTORY));
-    assertClaims(step, Claim.exclusive("comp", 50, HISTORY), Claim.snapshot("base", 4, BASE_HISTORY));
+    assertClaims(step, Claim.writeAbove("comp", 50, HISTORY), Claim.readSnapshot("base", 4, BASE_HISTORY));
   }
 
   @Test
   void importWithContextExtensionReadsNoBase() {
     Step<?> step = importStep("comp", 10, 50, "EXTENSION", 4L, composite("comp", "base", 4L), space("base", BASE_HISTORY));
-    assertClaims(step, Claim.exclusive("comp", 50, HISTORY));
+    assertClaims(step, Claim.writeAbove("comp", 50, HISTORY));
   }
 
   @Test
@@ -163,7 +163,7 @@ class StepClaimsTest {
   @Test
   void nextVersion() {
     assertClaims(step("GetNextSpaceVersion", Map.of("spaceId", "t", "maxSpaceVersion", 50), space("t", HISTORY)),
-        Claim.exclusive("t", 50, HISTORY));
+        Claim.writeAbove("t", 50, HISTORY));
     assertClaims(step("GetNextSpaceVersion", Map.of("spaceId", "t", "maxSpaceVersion", 50), lazy(space("t", HISTORY))),
         Claim.structural("t"));
     assertClaims(step("GetNextSpaceVersion", Map.of("spaceId", "t", "maxSpaceVersion", 50), space("t", 1)), Claim.structural("t"));
@@ -176,18 +176,18 @@ class StepClaimsTest {
   @Test
   void copy() {
     assertClaims(copyStep("8", space("s", HISTORY), space("t", HISTORY)),
-        Claim.snapshot("s", 8, HISTORY), Claim.exclusive("t", 50, HISTORY));
+        Claim.readSnapshot("s", 8, HISTORY), Claim.writeAbove("t", 50, HISTORY));
   }
 
   @Test
-  void copyOfASymbolicRefReadsTheSourceLive() {
-    assertClaims(copyStep("HEAD", space("s", HISTORY), space("t", HISTORY)), Claim.live("s"), Claim.exclusive("t", 50, HISTORY));
-    assertClaims(copyStep(null, space("s", 1), space("t", HISTORY)), Claim.live("s"), Claim.exclusive("t", 50, HISTORY));
+  void copyOfASymbolicRefReadsTheSourceAtHead() {
+    assertClaims(copyStep("HEAD", space("s", HISTORY), space("t", HISTORY)), Claim.readHead("s"), Claim.writeAbove("t", 50, HISTORY));
+    assertClaims(copyStep(null, space("s", 1), space("t", HISTORY)), Claim.readHead("s"), Claim.writeAbove("t", 50, HISTORY));
   }
 
   @Test
   void copyIntoALazyTargetIsStructural() {
-    assertClaims(copyStep("8", space("s", HISTORY), lazy(space("t", HISTORY))), Claim.snapshot("s", 8, HISTORY), Claim.structural("t"));
+    assertClaims(copyStep("8", space("s", HISTORY), lazy(space("t", HISTORY))), Claim.readSnapshot("s", 8, HISTORY), Claim.structural("t"));
   }
 
   @Test
@@ -210,7 +210,7 @@ class StepClaimsTest {
   @Test
   void copyPost() {
     assertClaims(step("CopySpacePost", Map.of("spaceId", "t", "maxSpaceVersion", 50), space("t", HISTORY)),
-        Claim.exclusive("t", 50, HISTORY));
+        Claim.writeAbove("t", 50, HISTORY));
     assertClaims(step("CopySpacePost", Map.of("spaceId", "t", "maxSpaceVersion", 50), space("t", 1)), Claim.structural("t"));
     Step<?> withoutH = step("CopySpacePost", Map.of("spaceId", "t"), space("t", HISTORY));
     assertThrows(IllegalStateException.class, withoutH::declareClaims);

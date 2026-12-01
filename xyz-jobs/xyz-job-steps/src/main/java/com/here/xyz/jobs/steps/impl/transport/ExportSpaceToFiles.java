@@ -344,9 +344,9 @@ public class ExportSpaceToFiles extends TaskedSpaceBasedStep<ExportSpaceToFiles,
   }
 
   /**
-   * Reads the space at the resolved version ref (SNAPSHOT for a numeric ref, LIVE otherwise). A composite space also claims its base:
-   * with context DEFAULT a SNAPSHOT at the bound base version, or LIVE if the base is not bound; with context EXTENSION LIVE, also for
-   * a bound base. With context SUPER, only the base is read (LIVE). Nested composites get no claims.
+   * Reads the space at the resolved version ref (READ_SNAPSHOT for a numeric ref, READ_HEAD otherwise). A composite space also claims
+   * its base: with context DEFAULT a READ_SNAPSHOT at the bound base version, or READ_HEAD if the base is not bound; with context
+   * EXTENSION READ_HEAD, also for a bound base. With context SUPER, only the base is read (READ_HEAD). Nested composites get no claims.
    * Subclasses (e.g., {@link ExportChangedTiles}) stay undeclared unless they override this method themselves.
    */
   @Override
@@ -358,7 +358,7 @@ public class ExportSpaceToFiles extends TaskedSpaceBasedStep<ExportSpaceToFiles,
       if (context == SUPER) {
         //A SUPER export of a space without extension fails at execution anyway
         Space base = superSpace();
-        return base == null ? null : List.of(Claim.live(base.getId()));
+        return base == null ? null : List.of(Claim.readHead(base.getId()));
       }
 
       List<Claim> claims = new ArrayList<>();
@@ -366,9 +366,9 @@ public class ExportSpaceToFiles extends TaskedSpaceBasedStep<ExportSpaceToFiles,
       if (space().getExtension() != null) {
         Space base = superSpace();
         if (context != EXTENSION && boundBaseVersion != null)
-          claims.add(Claim.snapshot(base.getId(), boundBaseVersion, base.getVersionsToKeep()));
+          claims.add(Claim.readSnapshot(base.getId(), boundBaseVersion, base.getVersionsToKeep()));
         else
-          claims.add(Claim.live(base.getId()));
+          claims.add(Claim.readHead(base.getId()));
       }
       return claims;
     }

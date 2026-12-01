@@ -26,16 +26,19 @@ public enum ClaimMode {
   /**
    * Reads a fixed version V (for a version range, its end version) of the resource.
    */
-  SNAPSHOT,
+  READ_SNAPSHOT,
   /**
    * Reads the current state (HEAD) of the resource, whichever version that is at execution time.
    */
-  LIVE,
+  READ_HEAD,
   /**
-   * Writes new versions above a known version H, the max version of the resource at submit. Without H, nothing is known about the
-   * versions that get written.
+   * Writes new versions above H, the HEAD at submit, i.e., the max version of the resource at submit.
    */
-  EXCLUSIVE,
+  WRITE_ABOVE,
+  /**
+   * Writes into the resource without a known HEAD at submit, so nothing is known about the versions that get written.
+   */
+  WRITE,
   /**
    * Changes the resource in a way that is not bound to versions, e.g., it replaces or restructures its table.
    */

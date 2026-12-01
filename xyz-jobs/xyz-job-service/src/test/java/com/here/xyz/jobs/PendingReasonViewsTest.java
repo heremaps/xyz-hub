@@ -21,8 +21,8 @@ package com.here.xyz.jobs;
 
 import static com.here.xyz.jobs.PendingReason.EXECUTION_RESOURCE;
 import static com.here.xyz.jobs.RuntimeInfo.State.PENDING;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.EXCLUSIVE;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.LIVE;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.READ_HEAD;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.WRITE_ABOVE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
@@ -46,8 +46,8 @@ public class PendingReasonViewsTest {
   private static final String DATABASE = "Database{name='" + DATABASE_NAME + "', role=WRITER}";
   private static final String BLOCKING_JOB = "some-blocking-job";
   private static final PendingReason VIRTUAL_UNITS = PendingReason.virtualUnits(DATABASE);
-  private static final PendingReason RUNNING_CONFLICT = PendingReason.runningConflict(new ResourceConflict("layer-1", EXCLUSIVE, LIVE),
-      BLOCKING_JOB, 2);
+  private static final PendingReason RUNNING_CONFLICT = PendingReason.runningConflict(
+      new ResourceConflict("layer-1", WRITE_ABOVE, READ_HEAD), BLOCKING_JOB, 2);
 
   @Test
   public void thePublicVirtualUnitsReasonNamesNoDatabaseAndNoBlockingJob() {
@@ -79,7 +79,7 @@ public class PendingReasonViewsTest {
     Map<PendingReason, Map<String, Object>> fullReasons = Map.of(
         VIRTUAL_UNITS, Map.of("kind", "VIRTUAL_UNITS", "resource", EXECUTION_RESOURCE, "executionResource", DATABASE,
             "otherBlockers", 0),
-        RUNNING_CONFLICT, Map.of("kind", "RUNNING_CONFLICT", "resource", "layer-1", "ownMode", "EXCLUSIVE", "otherMode", "LIVE",
+        RUNNING_CONFLICT, Map.of("kind", "RUNNING_CONFLICT", "resource", "layer-1", "ownMode", "WRITE_ABOVE", "otherMode", "READ_HEAD",
             "blockingJobId", BLOCKING_JOB, "otherBlockers", 2));
 
     for (Map.Entry<PendingReason, Map<String, Object>> fullReason : fullReasons.entrySet()) {
@@ -105,7 +105,7 @@ public class PendingReasonViewsTest {
   @Test
   public void theLogNamesTheDatabaseAndTheBlockingJob() {
     assertEquals("VIRTUAL_UNITS on " + DATABASE, VIRTUAL_UNITS.toString());
-    assertEquals("RUNNING_CONFLICT on layer-1 (own mode EXCLUSIVE, other mode LIVE), blocked by job " + BLOCKING_JOB
+    assertEquals("RUNNING_CONFLICT on layer-1 (own mode WRITE_ABOVE, other mode READ_HEAD), blocked by job " + BLOCKING_JOB
         + " and 2 other job(s)", RUNNING_CONFLICT.toString());
   }
 

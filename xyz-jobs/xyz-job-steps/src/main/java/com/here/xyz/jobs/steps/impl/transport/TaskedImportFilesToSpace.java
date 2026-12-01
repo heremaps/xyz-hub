@@ -436,9 +436,10 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
   }
 
   /**
-   * An import with the feature writer (also in express mode) writes versions above the max version H of the target
-   * (EXCLUSIVE(H), or STRUCTURAL for a lazy target or a target without history). An import into an empty layer is STRUCTURAL.
-   * A composite target with context DEFAULT also reads its base: SNAPSHOT at the bound base version, or LIVE if the base is not bound.
+   * An import with the feature writer (also in express mode) writes versions above H, the HEAD of the target at submit
+   * (WRITE_ABOVE@H, or STRUCTURAL for a lazy target or a target without history). An import into an empty layer is STRUCTURAL.
+   * A composite target with context DEFAULT also reads its base: READ_SNAPSHOT at the bound base version, or READ_HEAD if the base is
+   * not bound.
    * With context EXTENSION, no base is read. Nested composites get no claims.
    */
   @Override
@@ -454,8 +455,8 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
       if (space().getExtension() != null && getContext() != EXTENSION) {
         Space base = superSpace();
         claims.add(boundBaseVersion != null
-            ? Claim.snapshot(base.getId(), boundBaseVersion, base.getVersionsToKeep())
-            : Claim.live(base.getId()));
+            ? Claim.readSnapshot(base.getId(), boundBaseVersion, base.getVersionsToKeep())
+            : Claim.readHead(base.getId()));
       }
       return claims;
     }

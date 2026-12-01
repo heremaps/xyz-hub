@@ -21,8 +21,8 @@ package com.here.xyz.jobs;
 
 import static com.here.xyz.jobs.RuntimeInfo.State.PENDING;
 import static com.here.xyz.jobs.RuntimeInfo.State.RUNNING;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.EXCLUSIVE;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.LIVE;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.READ_HEAD;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.WRITE_ABOVE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -37,7 +37,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 public class RuntimeStatusPendingReasonTest {
-  private static final PendingReason REASON = PendingReason.runningConflict(new ResourceConflict("layer-1", EXCLUSIVE, LIVE),
+  private static final PendingReason REASON = PendingReason.runningConflict(new ResourceConflict("layer-1", WRITE_ABOVE, READ_HEAD),
       "blocking-job", 2);
 
   @Test
@@ -71,7 +71,7 @@ public class RuntimeStatusPendingReasonTest {
       RuntimeStatus deserialized = XyzSerializable.deserialize(status.serialize(Static.class), RuntimeStatus.class);
       assertEquals(reason, deserialized.getPendingReason());
     }
-    assertEquals(Map.of("kind", "RUNNING_CONFLICT", "resource", "layer-1", "ownMode", "EXCLUSIVE", "otherMode", "LIVE",
+    assertEquals(Map.of("kind", "RUNNING_CONFLICT", "resource", "layer-1", "ownMode", "WRITE_ABOVE", "otherMode", "READ_HEAD",
         "blockingJobId", "blocking-job", "otherBlockers", 2), REASON.toMap());
   }
 

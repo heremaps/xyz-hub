@@ -26,8 +26,8 @@ import static com.here.xyz.jobs.RuntimeInfo.State.PENDING;
 import static com.here.xyz.jobs.RuntimeInfo.State.RUNNING;
 import static com.here.xyz.jobs.RuntimeInfo.State.SUBMITTED;
 import static com.here.xyz.jobs.RuntimeInfo.State.SUCCEEDED;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.EXCLUSIVE;
-import static com.here.xyz.jobs.steps.claims.ClaimMode.LIVE;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.READ_HEAD;
+import static com.here.xyz.jobs.steps.claims.ClaimMode.WRITE_ABOVE;
 import static com.here.xyz.util.Random.randomAlpha;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -294,7 +294,7 @@ public class DynamoJobConfigClientIT {
   public void updatePendingReasonOnlyWritesTheReason() throws Exception {
     Job job = storeJobForConditions("_pendingReason", PENDING, PENDING);
     Map<String, Object> statusBefore = rawStatus(job.getId());
-    PendingReason reason = PendingReason.runningConflict(new ResourceConflict(PREFIX + "-conditions", EXCLUSIVE, LIVE),
+    PendingReason reason = PendingReason.runningConflict(new ResourceConflict(PREFIX + "-conditions", WRITE_ABOVE, READ_HEAD),
         PREFIX + "_blocker", 1);
 
     await(client.updatePendingReason(job, reason));

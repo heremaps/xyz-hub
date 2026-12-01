@@ -304,8 +304,9 @@ public class CopySpace extends SpaceBasedStep<CopySpace> {
   }
 
   /**
-   * Reads the source at the source ref (SNAPSHOT for a numeric ref, LIVE otherwise) with context EXTENSION, so no base is claimed,
-   * and writes versions above H into the target (EXCLUSIVE(H), or STRUCTURAL for a lazy target or a target without history).
+   * Reads the source at the source ref (READ_SNAPSHOT for a numeric ref, READ_HEAD otherwise) with context EXTENSION, so no base is
+   * claimed, and writes versions above H, the HEAD at submit, into the target (WRITE_ABOVE@H, or STRUCTURAL for a lazy target or a
+   * target without history).
    * Nested composites, as source or as target, get no claims.
    */
   @Override

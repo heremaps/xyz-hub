@@ -106,8 +106,8 @@ public class PendingReasonTest {
   @Test
   public void aRunningConflictIsRecordedOnce() throws Exception {
     String layer = layer("running");
-    Job blocker = storeJob("_running_blocker", RUNNING, 100, layer, Claim.live(layer));
-    Job job = storeJob("_running_job", PENDING, 200, layer, Claim.exclusive(layer, 50, HISTORY));
+    Job blocker = storeJob("_running_blocker", RUNNING, 100, layer, Claim.readHead(layer));
+    Job job = storeJob("_running_job", PENDING, 200, layer, Claim.writeAbove(layer, 50, HISTORY));
     long updatedAt = storedUpdatedAt(job);
     int writes = client.writes.get();
 
@@ -115,7 +115,7 @@ public class PendingReasonTest {
 
     Job storedJob = load(job);
     assertEquals(PENDING, storedJob.getStatus().getState());
-    assertReason(Kind.RUNNING_CONFLICT, layer, "EXCLUSIVE", "LIVE", blocker.getId(), 0, storedJob.getStatus().getPendingReason());
+    assertReason(Kind.RUNNING_CONFLICT, layer, "WRITE_ABOVE", "READ_HEAD", blocker.getId(), 0, storedJob.getStatus().getPendingReason());
     assertEquals(storedJob.getStatus().getPendingReason(), job.getStatus().getPendingReason());
     assertEquals(updatedAt, storedUpdatedAt(job), "The update time of the status must not change");
     assertEquals(writes + 1, client.writes.get());
@@ -130,32 +130,33 @@ public class PendingReasonTest {
   public void theOldestRunningBlockerIsReported() throws Exception {
     String layer = layer("oldest");
     //The older blocker has the greater ID, so the creation time decides
-    Job olderBlocker = storeJob("_oldest_z_blocker", RUNNING, 100, layer, Claim.live(layer));
-    Job newerBlocker = storeJob("_oldest_a_blocker", RUNNING, 200, layer, Claim.live(layer));
-    Job job = storeJob("_oldest_job", PENDING, 300, layer, Claim.exclusive(layer, 50, HISTORY));
+    Job olderBlocker = storeJob("_oldest_z_blocker", RUNNING, 100, layer, Claim.readHead(layer));
+    Job newerBlocker = storeJob("_oldest_a_blocker", RUNNING, 200, layer, Claim.readHead(layer));
+    Job job = storeJob("_oldest_job", PENDING, 300, layer, Claim.writeAbove(layer, 50, HISTORY));
 
     await(JobExecutor.getInstance().startExecution(job, null));
 
-    assertReason(Kind.RUNNING_CONFLICT, layer, "EXCLUSIVE", "LIVE", olderBlocker.getId(), 1, load(job).getStatus().getPendingReason());
+    assertReason(Kind.RUNNING_CONFLICT, layer, "WRITE_ABOVE", "READ_HEAD", olderBlocker.getId(), 1,
+        load(job).getStatus().getPendingReason());
     //With the same creation time, the ID decides
-    Job sameAgeBlocker = storeJob("_oldest_0_blocker", RUNNING, 200, layer, Claim.live(layer));
+    Job sameAgeBlocker = storeJob("_oldest_0_blocker", RUNNING, 200, layer, Claim.readHead(layer));
     assertEquals(sameAgeBlocker.getId(), JobExecutor.selectBlocker(List.of(newerBlocker, sameAgeBlocker)).getId());
   }
 
   @Test
   public void anOlderPendingConflictIsRecorded() throws Exception {
     String layer = layer("older");
-    Job olderJob = storeJob("_older_pending", PENDING, 100, layer, Claim.exclusive(layer, 50, HISTORY));
-    Job job = storeJob("_older_job", PENDING, 200, layer, Claim.exclusive(layer, 50, HISTORY));
+    Job olderJob = storeJob("_older_pending", PENDING, 100, layer, Claim.writeAbove(layer, 50, HISTORY));
+    Job job = storeJob("_older_job", PENDING, 200, layer, Claim.writeAbove(layer, 50, HISTORY));
 
     await(JobExecutor.getInstance().startExecution(job, null));
 
-    assertReason(Kind.OLDER_PENDING, layer, "EXCLUSIVE", "EXCLUSIVE", olderJob.getId(), 0, load(job).getStatus().getPendingReason());
+    assertReason(Kind.OLDER_PENDING, layer, "WRITE_ABOVE", "WRITE_ABOVE", olderJob.getId(), 0, load(job).getStatus().getPendingReason());
   }
 
   @Test
   public void aPausedSchedulerIsRecorded() throws Exception {
-    Job job = storeJob("_paused_job", PENDING, 100, layer("paused"), Claim.live(layer("paused")));
+    Job job = storeJob("_paused_job", PENDING, 100, layer("paused"), Claim.readHead(layer("paused")));
     JobExecutor.applySchedulerState(new SchedulerStatePatch(PAUSED, null, null, null));
     int writes = client.writes.get();
 
@@ -168,8 +169,8 @@ public class PendingReasonTest {
   @Test
   public void aJobThatIsNotPendingAnymoreIsNotFailed() throws Exception {
     String layer = layer("concurrent");
-    storeJob("_concurrent_blocker", RUNNING, 100, layer, Claim.live(layer));
-    Job job = storeJob("_concurrent_job", PENDING, 200, layer, Claim.exclusive(layer, 50, HISTORY));
+    storeJob("_concurrent_blocker", RUNNING, 100, layer, Claim.readHead(layer));
+    Job job = storeJob("_concurrent_job", PENDING, 200, layer, Claim.writeAbove(layer, 50, HISTORY));
     //Another node started the job in the meantime
     Job concurrentlyStartedJob = load(job);
     concurrentlyStartedJob.getStatus().setState(RUNNING);
@@ -187,8 +188,8 @@ public class PendingReasonTest {
   @Test
   public void aChangedBlockerIsRecordedAgain() throws Exception {
     String layer = layer("changed");
-    Job firstBlocker = storeJob("_changed_first_blocker", RUNNING, 100, layer, Claim.live(layer));
-    Job job = storeJob("_changed_job", PENDING, 300, layer, Claim.exclusive(layer, 50, HISTORY));
+    Job firstBlocker = storeJob("_changed_first_blocker", RUNNING, 100, layer, Claim.readHead(layer));
+    Job job = storeJob("_changed_job", PENDING, 300, layer, Claim.writeAbove(layer, 50, HISTORY));
     int writes = client.writes.get();
     await(JobExecutor.getInstance().startExecution(job, null));
     assertEquals(firstBlocker.getId(), load(job).getStatus().getPendingReason().getBlockingJobId());
@@ -197,11 +198,12 @@ public class PendingReasonTest {
     Job failedBlocker = load(firstBlocker);
     failedBlocker.getStatus().setState(FAILED);
     await(failedBlocker.storeStatus(RUNNING));
-    Job secondBlocker = storeJob("_changed_second_blocker", RUNNING, 200, layer, Claim.live(layer));
+    Job secondBlocker = storeJob("_changed_second_blocker", RUNNING, 200, layer, Claim.readHead(layer));
 
     await(JobExecutor.getInstance().startExecution(load(job), null));
 
-    assertReason(Kind.RUNNING_CONFLICT, layer, "EXCLUSIVE", "LIVE", secondBlocker.getId(), 0, load(job).getStatus().getPendingReason());
+    assertReason(Kind.RUNNING_CONFLICT, layer, "WRITE_ABOVE", "READ_HEAD", secondBlocker.getId(), 0,
+        load(job).getStatus().getPendingReason());
     assertEquals(writes + 2, client.writes.get());
   }
 

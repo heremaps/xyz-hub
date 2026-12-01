@@ -76,7 +76,7 @@ public class GetNextSpaceVersion<T extends GetNextSpaceVersion> extends SpaceBas
   }
 
   /**
-   * Takes the next version above H: EXCLUSIVE(H), or STRUCTURAL for a lazy space or a space without history.
+   * Takes the next version above H, the HEAD at submit: WRITE_ABOVE@H, or STRUCTURAL for a lazy space or a space without history.
    * Subclasses (e.g., {@link CopySpacePre}) stay undeclared unless they override this method themselves.
    */
   @Override

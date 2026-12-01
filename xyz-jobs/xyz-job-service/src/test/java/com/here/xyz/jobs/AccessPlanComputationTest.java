@@ -63,14 +63,14 @@ public class AccessPlanComputationTest {
   }
 
   @Test
-  public void theSpaceCopyChainMergesIntoOneExclusiveClaimOnTheTarget() {
+  public void theSpaceCopyChainMergesIntoOneWriteAboveClaimOnTheTarget() {
     Map<String, Object> source = space("s", HISTORY), target = space("t", HISTORY);
     StepGraph steps = graph(
         step("GetNextSpaceVersion", Map.of("spaceId", "t", "maxSpaceVersion", 50), target),
         copy(0, source, target),
         copy(1, source, target),
         step("CopySpacePost", Map.of("spaceId", "t", "maxSpaceVersion", 50), target));
-    assertClaims(buildAccessPlan(steps, space("s"), space("t")), Claim.snapshot("s", 8, HISTORY), Claim.exclusive("t", 50, HISTORY));
+    assertClaims(buildAccessPlan(steps, space("s"), space("t")), Claim.readSnapshot("s", 8, HISTORY), Claim.writeAbove("t", 50, HISTORY));
   }
 
   @Test
@@ -122,7 +122,7 @@ public class AccessPlanComputationTest {
   @Test
   public void spaceAndFilesDatasetsAddNoClaims() {
     StepGraph steps = graph(export("s"));
-    Claim expected = Claim.snapshot("s", 5, HISTORY);
+    Claim expected = Claim.readSnapshot("s", 5, HISTORY);
     assertClaims(buildAccessPlan(steps, space("s"), new Files<>()), expected);
     assertClaims(buildAccessPlan(steps, null, null), expected);
     assertEquals(List.of(), new Files<>().declareClaims(true));
@@ -133,7 +133,7 @@ public class AccessPlanComputationTest {
   @Test
   public void aDatasetsSourceAddsTheClaimsOfItsDatasets() {
     Datasets source = new Datasets().withDatasets(Map.of("input", space("s")));
-    assertClaims(buildAccessPlan(graph(export("s")), source, new Files<>()), Claim.snapshot("s", 5, HISTORY));
+    assertClaims(buildAccessPlan(graph(export("s")), source, new Files<>()), Claim.readSnapshot("s", 5, HISTORY));
   }
 
   @Test
@@ -151,7 +151,7 @@ public class AccessPlanComputationTest {
 
   @Test
   public void theAccessPlanIsPersistedInTheStaticViewOnly() {
-    AccessPlan plan = AccessPlan.of(List.of(Claim.snapshot("s", 5, HISTORY), Claim.exclusive("t", 50, HISTORY)));
+    AccessPlan plan = AccessPlan.of(List.of(Claim.readSnapshot("s", 5, HISTORY), Claim.writeAbove("t", 50, HISTORY)));
     Map<String, Object> persistedJob = exportJob().toMap(Static.class);
     persistedJob.put("accessPlan", plan.toMap());
     Job job = XyzSerializable.fromMap(persistedJob, Job.class);
@@ -169,7 +169,7 @@ public class AccessPlanComputationTest {
   public void aPlanOfAnotherSchemaVersionIsReadButNotSupported() {
     Map<String, Object> persistedJob = exportJob().toMap(Static.class);
     persistedJob.put("accessPlan", Map.of("schemaVersion", 2, "unknown", 1,
-        "claims", Map.of("s", Map.of("mode", "SNAPSHOT", "version", 5, "versionsToKeep", HISTORY))));
+        "claims", Map.of("s", Map.of("mode", "READ_SNAPSHOT", "version", 5, "versionsToKeep", HISTORY))));
     Job job = XyzSerializable.fromMap(persistedJob, Job.class);
     assertNotNull(job.getAccessPlan());
     assertFalse(job.getAccessPlan().isSupported());
