@@ -135,6 +135,15 @@
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-javadoc-plugin</artifactId>
+            <configuration>
+              <!--
+                xyz-psql-connector and xyz-iceberg-connector skip their javadoc. With offline link detection on, the modules
+                depending on them (xyz-job-steps, xyz-hub-service) start a nested Maven build per missing javadoc. That build
+                does not get the settings of the outer one, so it resolves the BOMs from the public repositories, where a rate
+                limit (HTTP 429) holds it for about 20 minutes before it fails and the javadoc is generated without the links.
+              -->
+              <detectOfflineLinks>false</detectOfflineLinks>
+            </configuration>
             <executions>
               <execution>
                 <id>attach-javadocs</id>
