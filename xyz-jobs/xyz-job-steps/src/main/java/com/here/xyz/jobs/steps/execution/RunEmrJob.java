@@ -28,6 +28,7 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.here.xyz.jobs.JobClientInfo;
 import com.here.xyz.jobs.steps.Config;
 import com.here.xyz.jobs.steps.StepExecution;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.inputs.Input;
 import com.here.xyz.jobs.steps.outputs.DownloadUrl;
 import com.here.xyz.jobs.steps.resources.Load;
@@ -98,6 +99,12 @@ public class RunEmrJob extends LambdaBasedStep<RunEmrJob> {
 
   public static String globalStepIdFromEmrJobName(String emrJobName) {
     return emrJobName.startsWith(EMR_JOB_NAME_PREFIX) ? emrJobName.substring(emrJobName.indexOf(':') + 1) : null;
+  }
+
+  @Override
+  public List<Claim> declareClaims() {
+    //Runs on EMR and works on files only, it claims no space
+    return List.of();
   }
 
   @Override
