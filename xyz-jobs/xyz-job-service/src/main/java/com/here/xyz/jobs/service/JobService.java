@@ -99,6 +99,7 @@ public class JobService extends Core {
 
   private static Future<JsonObject> parseConfiguration(JsonObject config) {
     config.mapTo(serviceConfigurationClass);
+    JobExecutor.initSchedulerState(Config.instance);
     return Future.succeededFuture(config);
   }
 

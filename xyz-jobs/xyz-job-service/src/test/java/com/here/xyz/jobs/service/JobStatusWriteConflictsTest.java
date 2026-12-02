@@ -125,7 +125,8 @@ public class JobStatusWriteConflictsTest {
   public void resetScheduler() {
     compilationBarrier = null;
     JobExecutor.applySchedulerState(new SchedulerStatePatch(previousSchedulerState.state(),
-        previousSchedulerState.singleJobAllowedPoliciesEnabled(), previousSchedulerState.singleJobPerResourceEnabled()));
+        previousSchedulerState.singleJobAllowedPoliciesEnabled(), previousSchedulerState.singleJobPerResourceEnabled(),
+        previousSchedulerState.versionAwareConflictCheckEnabled()));
   }
 
   @Test
@@ -442,7 +443,7 @@ public class JobStatusWriteConflictsTest {
   }
 
   private static void pauseScheduler() {
-    JobExecutor.applySchedulerState(new SchedulerStatePatch(PAUSED, null, null));
+    JobExecutor.applySchedulerState(new SchedulerStatePatch(PAUSED, null, null, null));
   }
 
   private static List<String> stepIds(Job job) {

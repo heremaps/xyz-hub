@@ -25,7 +25,7 @@
     <groupId>com.here.xyz</groupId>
     <artifactId>xyz-hub</artifactId>
     <relativePath>../pom.xml</relativePath>
-    <version>4.0.14-SNAPSHOT</version>
+    <version>4.0.17-SNAPSHOT</version>
   </parent>
 
   <licenses>
@@ -58,9 +58,10 @@
 
   <profiles>
     <!--
-      Runs the ITs of the lazy space tables, which need postgres only, with -DskipTests=false, like the other modules.
-      The other ITs of this module stay unbound: the Hub*TestSuiteIT classes need the full stack, and the rest have not
-      run in a build so far.
+      Runs the ITs of the lazy space tables (group lazy-space-tables) and the lock timeout ITs of the history partition
+      creation (group history-partition-lock-timeout), which need postgres only, with -DskipTests=false, like the other
+      modules. The other ITs of this module stay unbound: the Hub*TestSuiteIT classes need the full stack, and the rest
+      have not run in a build so far.
     -->
     <profile>
       <id>lazy-space-table-its</id>
@@ -86,8 +87,9 @@
                     <include>com.here.xyz.util.db.datasource.DatabaseSettingsScriptCheckIT</include>
                     <include>com.here.xyz.test.sql.spacemanagement.XyzSpaceTableHelperIT</include>
                   </includes>
-                  <!--The three older classes above run only their lazy space table cases-->
-                  <groups>lazy-space-tables</groups>
+                  <!--The three older classes above run only their lazy space table cases, XyzSpaceTableHelperIT also its
+                    history partition lock timeout cases-->
+                  <groups>lazy-space-tables,history-partition-lock-timeout</groups>
                 </configuration>
                 <id>integration-test</id>
                 <goals>

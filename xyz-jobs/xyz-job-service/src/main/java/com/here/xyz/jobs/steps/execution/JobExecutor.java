@@ -33,10 +33,14 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 
 import com.here.xyz.XyzSerializable;
 import com.here.xyz.jobs.Job;
+import com.here.xyz.jobs.PendingReason;
 import com.here.xyz.jobs.RuntimeInfo.State;
 import com.here.xyz.jobs.config.JobConfigClient;
+import com.here.xyz.jobs.service.Config;
 import com.here.xyz.jobs.steps.Step;
 import com.here.xyz.jobs.steps.StepGraph;
+import com.here.xyz.jobs.steps.claims.AccessPlan;
+import com.here.xyz.jobs.steps.claims.ClaimMode;
 import com.here.xyz.jobs.steps.inputs.ModelBasedInput;
 import com.here.xyz.jobs.steps.resources.ResourcesRegistry;
 import com.here.xyz.util.service.Core;
@@ -66,10 +70,11 @@ public abstract class JobExecutor implements Initializable {
   /**
    * Live scheduler configuration.
    * <p>Defaults: state={@code RUNNING}, singleJobAllowedPoliciesEnabled={@code true},
-   * singleJobPerResourceEnabled={@code false}.
+   * singleJobPerResourceEnabled={@code false}, versionAwareConflictCheckEnabled={@code false} (set from
+   * {@link Config#VERSION_AWARE_CONFLICT_CHECK_ENABLED} at startup, see {@link #initSchedulerState(Config)}).
    */
   private static volatile SchedulerState schedulerState = new SchedulerState(
-      SchedulerState.SchedulerRuntimeState.RUNNING, true, true
+      SchedulerState.SchedulerRuntimeState.RUNNING, true, true, false
   );
   private static final long CANCELLATION_TIMEOUT = 10 * 60 * 1_000; //10 min
   private static final long CANCELLATION_CHECK_RERUN_PERIOD = 10_000; //10 sec
@@ -79,7 +84,8 @@ public abstract class JobExecutor implements Initializable {
   public record SchedulerState(
           SchedulerRuntimeState state,
           boolean singleJobAllowedPoliciesEnabled,
-          boolean singleJobPerResourceEnabled
+          boolean singleJobPerResourceEnabled,
+          boolean versionAwareConflictCheckEnabled
   ) implements XyzSerializable {
     public enum SchedulerRuntimeState {
       RUNNING,
@@ -95,7 +101,8 @@ public abstract class JobExecutor implements Initializable {
   public record SchedulerStatePatch(
           SchedulerState.SchedulerRuntimeState state,
           Boolean singleJobAllowedPoliciesEnabled,
-          Boolean singleJobPerResourceEnabled
+          Boolean singleJobPerResourceEnabled,
+          Boolean versionAwareConflictCheckEnabled
   ) implements XyzSerializable {}
 
   {
@@ -111,7 +118,7 @@ public abstract class JobExecutor implements Initializable {
   public final Future<Void> startExecution(Job job, String formerExecutionId) {
     if (isSchedulingPaused()) {
       logger.info("[{}] Scheduler is paused. Job remains in PENDING and will not be started.", job.getId());
-      return Future.succeededFuture();
+      return recordPendingReason(job, PendingReason.paused());
     }
 
     //The state of the job as it is stored, until this call stores the RUNNING state
@@ -134,6 +141,7 @@ public abstract class JobExecutor implements Initializable {
           //Update the job status atomically to RUNNING to make sure no other node will try to start it.
           job.getStatus()
               .withState(RUNNING)
+              .withPendingReason(null)
               .withInitialEndTimeEstimation(Core.currentTimeMillis()
                   + job.getSteps().stepStream().mapToInt(step -> step.getEstimatedExecutionSeconds()).sum() * 1_000);
 
@@ -397,12 +405,24 @@ public abstract class JobExecutor implements Initializable {
   public abstract Future<Boolean> deleteExecution(String executionId);
 
   /**
-   * Checks for all resource-loads of the specified job whether they can be fulfilled. If yes, the job may be executed.
+   * Checks whether the specified job may be executed, see {@link #findPendingReason(Job)}.
+   * If not, the reason is recorded in the job's status, see {@link #recordPendingReason(Job, PendingReason)}.
    *
    * @param job The job to be checked
    * @return true, if the job may be executed / enough resources are free
    */
   private Future<Boolean> mayExecute(Job job) {
+    return findPendingReason(job)
+        .compose(reason -> reason == null ? Future.succeededFuture(true) : recordPendingReason(job, reason).map(false));
+  }
+
+  /**
+   * Checks the execution policies, the resources used by other jobs and all resource-loads of the specified job.
+   *
+   * @param job The job to be checked
+   * @return null, if the job may be executed, otherwise the first reason why the job has to stay PENDING
+   */
+  private Future<PendingReason> findPendingReason(Job job) {
     Set<Predicate<Job>> policiesToApply = isSingleJobAllowedPoliciesEnabled() ? findMatchingJobPolicies(job) : Set.of();
     boolean needRunningForPolicies = !policiesToApply.isEmpty();
     boolean needRunningForResources = isSingleJobPerResourceEnabled()
@@ -415,33 +435,94 @@ public abstract class JobExecutor implements Initializable {
 
     return runningJobsFuture
         .compose(runningJobs -> executionPoliciesSatisfied(job, runningJobs, policiesToApply)
-            .compose(policiesSatisfied -> {
-              if (!policiesSatisfied)
-                return Future.succeededFuture(false);
+            .compose(policyReason -> {
+              if (policyReason != null)
+                return Future.succeededFuture(policyReason);
               return singleJobPerResourceSatisfied(job, runningJobs);
             })
-            .compose(singleJobCanGetStarted -> {
-              if (!singleJobCanGetStarted)
-                return Future.succeededFuture(false);
+            .compose(resourceReason -> {
+              if (resourceReason != null)
+                return Future.succeededFuture(resourceReason);
               return enoughResourcesAvailable(job);
             }));
+  }
+
+  /**
+   * Logs why the job stays PENDING and stores the reason in the job's status, if it changed.
+   * The reason is only stored as long as the job's stored state is PENDING, and the status' update time is not changed, see
+   * {@link JobConfigClient#updatePendingReason(Job, PendingReason)}.
+   * Failures are only logged, the returned future always succeeds.
+   */
+  private static Future<Void> recordPendingReason(Job job, PendingReason reason) {
+    logger.info("[{}] Job stays PENDING: {}", job.getId(), reason);
+    if (reason.equals(job.getStatus().getPendingReason()))
+      return Future.succeededFuture();
+
+    return Future.succeededFuture()
+        .compose(v -> JobConfigClient.getInstance().updatePendingReason(job, reason))
+        .onSuccess(v -> job.getStatus().setPendingReason(reason))
+        .recover(t -> {
+          if (JobConfigClient.isStateConflict(t))
+            logger.info("[{}] Did not store why the job stays PENDING, because its state is not PENDING anymore.", job.getId());
+          else
+            logger.warn("[{}] Could not store why the job stays PENDING.", job.getId(), t);
+          return Future.succeededFuture();
+        });
+  }
+
+  /**
+   * Selects the job that is reported as the blocker of a PENDING job: the oldest one by its creation time, then by its ID.
+   *
+   * @param blockers The jobs blocking a PENDING job, must not be empty
+   * @return The blocker to be reported
+   */
+  static Job selectBlocker(Collection<Job> blockers) {
+    return blockers.stream().min(comparingLong(Job::getCreatedAt).thenComparing(Job::getId)).orElseThrow();
+  }
+
+  /**
+   * @param job The PENDING job
+   * @param conflictingRunning The RUNNING jobs conflicting with the job, must not be empty
+   * @return The reason with the blocker selected by {@link #selectBlocker(Collection)}
+   */
+  static PendingReason runningConflictReason(Job job, Collection<Job> conflictingRunning) {
+    Job blocker = selectBlocker(conflictingRunning);
+    return PendingReason.runningConflict(findResourceConflict(job, blocker), blocker.getId(), conflictingRunning.size() - 1);
+  }
+
+  /**
+   * @param job The PENDING job
+   * @param olderPendingConflicts The older PENDING jobs conflicting with the job, must not be empty
+   * @return The reason with the blocker selected by {@link #selectBlocker(Collection)}
+   */
+  static PendingReason olderPendingReason(Job job, Collection<Job> olderPendingConflicts) {
+    Job blocker = selectBlocker(olderPendingConflicts);
+    return PendingReason.olderPending(findResourceConflict(job, blocker), blocker.getId(), olderPendingConflicts.size() - 1);
+  }
+
+  /**
+   * @param matchingRunning The RUNNING jobs matching an execution policy of the PENDING job, must not be empty
+   * @return The reason with the blocker selected by {@link #selectBlocker(Collection)}
+   */
+  static PendingReason policyReason(Collection<Job> matchingRunning) {
+    return PendingReason.policy(selectBlocker(matchingRunning).getId(), matchingRunning.size() - 1);
   }
 
   /**
    * If the {@code singleJobPerResourceEnabled} flag is on, ensures no other RUNNING job occupies a
    * resource (source/target) of the given job. See {@link #resourcesConflict(Job, Job)} for the conflict semantics.
    *
-   * @return A future that resolves to true if the job may execute, false if another RUNNING job
+   * @return A future that resolves to null if the job may execute, or to the reason if another RUNNING job
    *         already occupies one of its resources or an older PENDING job exists for overlapping
    *         resources (in which case the job remains in PENDING and is re-checked later).
    */
-  private static Future<Boolean> singleJobPerResourceSatisfied(Job job, List<Job> runningJobs) {
+  private static Future<PendingReason> singleJobPerResourceSatisfied(Job job, List<Job> runningJobs) {
     if (!isSingleJobPerResourceEnabled())
-      return Future.succeededFuture(true);
+      return Future.succeededFuture();
 
     Set<String> resourceKeys = job.getResourceKeys();
     if (resourceKeys == null || resourceKeys.isEmpty())
-      return Future.succeededFuture(true);
+      return Future.succeededFuture();
 
     //Filter the pre-loaded RUNNING jobs to those conflicting
     //on at least one resource (and excluding the job itself)
@@ -455,7 +536,7 @@ public abstract class JobExecutor implements Initializable {
               + "its source/target resources: {}",
           job.getId(),
           conflictingRunning.stream().map(Job::getId).collect(Collectors.joining(", ")));
-      return Future.succeededFuture(false);
+      return Future.succeededFuture(runningConflictReason(job, conflictingRunning));
     }
 
     //No RUNNING conflict exists. Enforce FIFO for pending jobs on overlapping resources.
@@ -471,19 +552,19 @@ public abstract class JobExecutor implements Initializable {
           List<Job> olderPendingConflicts = olderPendingConflicts(job, pendingJobs);
 
           if (olderPendingConflicts.isEmpty())
-            return true;
+            return null;
 
           logger.info("[{}] Job can not be executed (yet) because older PENDING job(s) exist for overlapping resources: {}",
               job.getId(),
               olderPendingConflicts.stream().map(Job::getId).collect(Collectors.joining(", ")));
-          return false;
+          return olderPendingReason(job, olderPendingConflicts);
         });
   }
 
   /**
    * Returns the PENDING jobs that are older than the given job and conflict with it on at least one resource.
-   * See {@link #resourcesConflict(Job, Job)} for the conflict semantics. Only the jobs' IDs, creation times and
-   * resource keys are read, so the pending jobs do not need to have their steps loaded.
+   * See {@link #resourcesConflict(Job, Job)} for the conflict semantics. Only the jobs' IDs, creation times,
+   * resource keys and access plans are read, so the pending jobs do not need to have their steps loaded.
    *
    * @param job The job to be checked
    * @param pendingJobs The PENDING jobs sharing at least one resource key with the job
@@ -499,61 +580,120 @@ public abstract class JobExecutor implements Initializable {
   }
 
   /**
-   * Checks whether two jobs must not run in parallel, because they share at least one resource.
+   * Checks whether two jobs must not run in parallel, see {@link #findResourceConflict(Job, Job)}.
+   *
+   * @return true, if the jobs must not run in parallel
+   */
+  static boolean resourcesConflict(Job job, Job otherJob) {
+    return findResourceConflict(job, otherJob) != null;
+  }
+
+  /**
+   * Finds the resource because of which two jobs must not run in parallel.
    * <p>
+   * If the version-aware conflict check is enabled ({@link #isVersionAwareConflictCheckEnabled()}) and both jobs have a
+   * supported access plan, the claims of both plans on their shared resources are compared, see {@link AccessPlan#findConflict}.
+   * <p>
+   * Otherwise, the resource keys of both jobs are compared:
    * A shared non-base resource is always a conflict.
    * A shared base resource (e.g., a global layer extended by composite layers) is only a conflict, if it is the primary
    * resource ({@link Job#getResourceKey()}) of at least one of both jobs. If both jobs only inherit it (e.g., jobs on two
    * different composite layers extending the same base layer), they may run in parallel.
    *
-   * @return true, if the jobs must not run in parallel
+   * @return The first conflicting resource in sorted order, or null if the jobs may run in parallel
    */
-  static boolean resourcesConflict(Job job, Job otherJob) {
+  static ResourceConflict findResourceConflict(Job job, Job otherJob) {
+    AccessPlan accessPlan = job.getAccessPlan();
+    AccessPlan otherAccessPlan = otherJob.getAccessPlan();
+    if (isVersionAwareConflictCheckEnabled() && accessPlan != null && accessPlan.isSupported()
+        && otherAccessPlan != null && otherAccessPlan.isSupported()) {
+      AccessPlan.Conflict conflict = accessPlan.findConflict(otherAccessPlan);
+      return conflict == null ? null
+          : new ResourceConflict(conflict.resourceKey(), conflict.own().getClaimMode(), conflict.other().getClaimMode());
+    }
+    return findResourceKeyConflict(job, otherJob);
+  }
+
+  private static ResourceConflict findResourceKeyConflict(Job job, Job otherJob) {
     Set<String> resourceKeys = job.getResourceKeys();
     Set<String> otherResourceKeys = otherJob.getResourceKeys();
     if (resourceKeys == null || otherResourceKeys == null)
-      return false;
-
+      return null;
     String primaryResourceKey = job.getResourceKey();
     String otherPrimaryResourceKey = otherJob.getResourceKey();
-
     return resourceKeys.stream()
         .filter(otherResourceKeys::contains)
-        .anyMatch(sharedResourceKey -> !isBaseResource(sharedResourceKey)
+        .filter(sharedResourceKey -> !isBaseResource(sharedResourceKey)
             || sharedResourceKey.equals(primaryResourceKey)
-            || sharedResourceKey.equals(otherPrimaryResourceKey));
+            || sharedResourceKey.equals(otherPrimaryResourceKey))
+        .sorted()
+        .findFirst()
+        .map(sharedResourceKey -> new ResourceConflict(sharedResourceKey, null, null))
+        .orElse(null);
   }
+
+  /**
+   * @return Whether the scheduler compares the access plans of jobs. Initially {@link Config#VERSION_AWARE_CONFLICT_CHECK_ENABLED},
+   *  changed at runtime by {@link #applySchedulerState(SchedulerStatePatch)}.
+   */
+  public static boolean isVersionAwareConflictCheckEnabled() {
+    return schedulerState.versionAwareConflictCheckEnabled();
+  }
+
+  /**
+   * A resource because of which two jobs must not run in parallel.
+   *
+   * @param resourceKey The key of the resource
+   * @param ownMode The mode of the claim of the checked job on the resource, null if the resource keys were compared
+   * @param otherMode The mode of the claim of the other job on the resource, null if the resource keys were compared
+   */
+  public record ResourceConflict(String resourceKey, ClaimMode ownMode, ClaimMode otherMode) {}
 
   private static boolean isBaseResource(String resourceKey) {
     //TODO: Remove this hotfix, once the base resource-keys were separated from the rest of the resource-keys
     return resourceKey.contains("-stable-");
   }
 
-  private static Future<Boolean> enoughResourcesAvailable(Job job) {
+  /**
+   * @return A future that resolves to null if all resource loads of the job can be fulfilled, or to the reason naming the first
+   *  resource without enough free virtual units
+   */
+  private static Future<PendingReason> enoughResourcesAvailable(Job job) {
     //Check for all necessary resource loads whether they can be fulfilled
     logger.info("[{}] Checking whether there are enough resources to execute the job ...", job.getId());
     return ResourcesRegistry.getFreeVirtualUnits()
         .compose(freeVirtualUnits -> job.calculateResourceLoads()
-            .map(neededResources -> neededResources.stream().allMatch(load -> {
-              final boolean sufficientFreeUnits = freeVirtualUnits.containsKey(load.getResource())
-                  && load.getEstimatedVirtualUnits() < freeVirtualUnits.get(load.getResource());
-              if (!sufficientFreeUnits)
-                logger.info("Job {} can not be executed (yet) as the resource {} is not available or there are not sufficient "
-                        + "resource units available. Needed units: {}, currently available units: {}",
-                    job.getId(), load.getResource(), load.getEstimatedVirtualUnits(), freeVirtualUnits.get(load.getResource()));
-              return sufficientFreeUnits;
-            })));
+            .map(neededResources -> neededResources.stream()
+                .filter(load -> {
+                  final boolean sufficientFreeUnits = freeVirtualUnits.containsKey(load.getResource())
+                      && load.getEstimatedVirtualUnits() < freeVirtualUnits.get(load.getResource());
+                  if (!sufficientFreeUnits)
+                    logger.info("Job {} can not be executed (yet) as the resource {} is not available or there are not sufficient "
+                            + "resource units available. Needed units: {}, currently available units: {}",
+                        job.getId(), load.getResource(), load.getEstimatedVirtualUnits(), freeVirtualUnits.get(load.getResource()));
+                  return !sufficientFreeUnits;
+                })
+                //Like before, only the first resource without enough free units is logged
+                .findFirst()
+                .map(load -> PendingReason.virtualUnits(String.valueOf(load.getResource())))
+                .orElse(null)));
   }
 
-  private Future<Boolean> executionPoliciesSatisfied(Job job, List<Job> runningJobs, Set<Predicate<Job>> policiesToApply) {
+  /**
+   * @return A future that resolves to null if no RUNNING job matches one of the policies, or to the reason naming the oldest
+   *  matching RUNNING job
+   */
+  private Future<PendingReason> executionPoliciesSatisfied(Job job, List<Job> runningJobs, Set<Predicate<Job>> policiesToApply) {
     if (policiesToApply.isEmpty())
-      return Future.succeededFuture(true);
+      return Future.succeededFuture();
 
     logger.info("[{}] Checking all execution policies prior to executing the job ...", job.getId());
 
     //Check if there exists at least one other RUNNING job that matches one of the policies (if yes, the current job may not be executed)
-    return Future.succeededFuture(runningJobs.stream().noneMatch(runningJob ->
-        policiesToApply.stream().anyMatch(policy -> policy.test(runningJob))));
+    List<Job> matchingRunning = runningJobs.stream()
+        .filter(runningJob -> policiesToApply.stream().anyMatch(policy -> policy.test(runningJob)))
+        .toList();
+    return Future.succeededFuture(matchingRunning.isEmpty() ? null : policyReason(matchingRunning));
   }
 
   private Future<Boolean> needsExecution(Job job) {
@@ -636,7 +776,8 @@ public abstract class JobExecutor implements Initializable {
     if (patch == null
         || (patch.state() == null
             && patch.singleJobAllowedPoliciesEnabled() == null
-            && patch.singleJobPerResourceEnabled() == null))
+            && patch.singleJobPerResourceEnabled() == null
+            && patch.versionAwareConflictCheckEnabled() == null))
       return false;
 
     SchedulerState current = schedulerState;
@@ -645,9 +786,20 @@ public abstract class JobExecutor implements Initializable {
         patch.singleJobAllowedPoliciesEnabled() != null
             ? patch.singleJobAllowedPoliciesEnabled() : current.singleJobAllowedPoliciesEnabled(),
         patch.singleJobPerResourceEnabled() != null
-            ? patch.singleJobPerResourceEnabled() : current.singleJobPerResourceEnabled()
+            ? patch.singleJobPerResourceEnabled() : current.singleJobPerResourceEnabled(),
+        patch.versionAwareConflictCheckEnabled() != null
+            ? patch.versionAwareConflictCheckEnabled() : current.versionAwareConflictCheckEnabled()
     );
     return true;
+  }
+
+  /**
+   * Sets the parts of the scheduler state that are configured, once the configuration is loaded.
+   * NOTE: The scheduler state lives in the memory of each node. A change by {@link #applySchedulerState(SchedulerStatePatch)}
+   * applies to the node that receives it, until that node restarts.
+   */
+  public static void initSchedulerState(Config config) {
+    applySchedulerState(new SchedulerStatePatch(null, null, null, config.VERSION_AWARE_CONFLICT_CHECK_ENABLED));
   }
 
   public static Future<SchedulerState> loadSchedulerState() {

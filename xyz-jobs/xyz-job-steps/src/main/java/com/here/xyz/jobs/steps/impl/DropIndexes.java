@@ -24,6 +24,7 @@ import static com.here.xyz.util.db.pg.IndexHelper.buildSpaceTableDropIndexQuerie
 import static com.here.xyz.util.db.pg.LazySpaceTables.Profile.BARE;
 
 import com.fasterxml.jackson.annotation.JsonView;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.execution.StepException;
 import com.here.xyz.jobs.steps.resources.Load;
 import com.here.xyz.jobs.steps.resources.TooManyResourcesClaimed;
@@ -91,6 +92,14 @@ public class DropIndexes extends SpaceBasedStep<DropIndexes> {
   public DropIndexes withSpaceDeactivation(boolean spaceDeactivation) {
     setSpaceDeactivation(spaceDeactivation);
     return this;
+  }
+
+  /**
+   * Changes the space's table in a way that is not bound to versions.
+   */
+  @Override
+  public List<Claim> declareClaims() {
+    return List.of(Claim.structural(getSpaceId()));
   }
 
   @Override

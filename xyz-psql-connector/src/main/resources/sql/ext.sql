@@ -2166,7 +2166,9 @@ LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE;
 ------------------------------------------------
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'load_feature_version_input') THEN
+    --check in the schema being installed only, each schema the script is installed into needs its own type
+    IF NOT EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+                   WHERE t.typname = 'load_feature_version_input' AND n.nspname = current_schema()) THEN
     CREATE TYPE load_feature_version_input AS (
         id          TEXT,
         version     BIGINT

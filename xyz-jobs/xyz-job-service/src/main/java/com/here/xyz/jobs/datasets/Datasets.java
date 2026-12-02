@@ -19,7 +19,10 @@
 
 package com.here.xyz.jobs.datasets;
 
+import com.here.xyz.jobs.steps.claims.Claim;
+import com.here.xyz.jobs.steps.claims.ClaimDeclarations;
 import io.vertx.core.Future;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map.Entry;
 import java.util.Set;
@@ -58,6 +61,31 @@ public class Datasets extends DatasetDescription {
         .stream()
         .flatMap(dataset -> dataset.getResourceKeys().stream())
         .collect(Collectors.toSet());
+  }
+
+  /**
+   * Declares the claims of all contained datasets, each as it declares them for the same direction (source or target).
+   * A contained dataset counts only if its exact class declares {@link DatasetDescription#declareClaims(boolean)} itself
+   * (see {@link ClaimDeclarations#declaresItself(Class, String, Class[])}).
+   *
+   * @param asTarget Whether this dataset is the target (true) or the source (false) of the job
+   * @return The claims of all contained datasets, or null if the datasets are not set, or if any contained dataset is null,
+   *  undeclared or returns null
+   */
+  @Override
+  public List<Claim> declareClaims(boolean asTarget) {
+    if (getDatasets() == null)
+      return null;
+    List<Claim> claims = new ArrayList<>();
+    for (DatasetDescription dataset : getDatasets().values()) {
+      if (dataset == null || !ClaimDeclarations.declaresItself(dataset.getClass(), "declareClaims", boolean.class))
+        return null;
+      List<Claim> datasetClaims = dataset.declareClaims(asTarget);
+      if (datasetClaims == null)
+        return null;
+      claims.addAll(datasetClaims);
+    }
+    return claims;
   }
 
   @Override

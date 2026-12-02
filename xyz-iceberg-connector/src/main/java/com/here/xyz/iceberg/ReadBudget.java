@@ -55,13 +55,24 @@ final class ReadBudget {
    * @throws ScanException with PAYLOAD_TO_LARGE if the bytes do not fit into the allowed bytes
    */
   void reserve(long bytes) {
+    if (!tryReserve(bytes))
+      throw tooMuch();
+  }
+
+  /**
+   * Counts bytes before they are read from storage if they fit into the allowed bytes.
+   *
+   * @return false if the bytes do not fit; they are not counted then
+   */
+  boolean tryReserve(long bytes) {
     long read;
     do {
       read = bytesRead.get();
       if (read + bytes > maxBytes)
-        throw tooMuch();
+        return false;
     }
     while (!bytesRead.compareAndSet(read, read + bytes));
+    return true;
   }
 
   private ScanException tooMuch() {

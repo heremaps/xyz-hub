@@ -1243,6 +1243,7 @@ DECLARE
     has_stale_head BOOLEAN;
     is_composite BOOLEAN := super_tbl IS NOT NULL;
     is_old_layout BOOLEAN;
+    previous_lock_timeout TEXT;
 BEGIN
     IF source_tbl IS NULL OR target_tbl IS NULL THEN
         RAISE EXCEPTION 'source_tbl and target_tbl must be provided.'
@@ -1488,12 +1489,18 @@ BEGIN
           FROM pg_class c
           JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE c.oid = target_tbl;
+        -- Creating the partition needs an ACCESS EXCLUSIVE lock on the root table, which a long-running reader can block.
+        -- The wait is bounded to 200 ms. The partition of the batch's own version must exist, so a lock timeout (55P03) is
+        -- not swallowed: it fails the batch, which is retryable. The previous lock_timeout is restored after the creation.
+        previous_lock_timeout := current_setting('lock_timeout');
+        PERFORM set_config('lock_timeout', '200ms', true);
         PERFORM xyz_create_history_partition(
             target_schema,
             target_table,
             FLOOR(current_version / 100000)::BIGINT,
             100000::BIGINT
         );
+        PERFORM set_config('lock_timeout', previous_lock_timeout, true);
 
         EXECUTE format(
             'UPDATE %s t
