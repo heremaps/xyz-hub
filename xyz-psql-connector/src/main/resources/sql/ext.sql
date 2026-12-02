@@ -2231,10 +2231,23 @@ $BODY$
 LANGUAGE plpgsql VOLATILE;
 ------------------------------------------------
 ------------------------------------------------
+-- Starts the purge of the changesets older than minVersion in a separate session (DS-2911).
+-- * At most one purge per table and minVersion and session. Both write paths call this for every row at a purge version, and
+--   all rows of a write share its version, so without the guard a write of N features started N sessions, which all waited
+--   for the lock of the write on the table and then purged the same table. A transaction-local guard would not cover the
+--   non-transactional ModifyFeatures path, which commits every row on its own.
+-- * A guard left on a pooled connection only skips a later purge with the same minVersion, which has nothing left to delete:
+--   a later write sets next_version to its own version, which is greater than minVersion.
 CREATE OR REPLACE FUNCTION xyz_delete_changesets_async(schema TEXT, tableName TEXT, partitionSize BIGINT, minVersion BIGINT, pw TEXT)
     RETURNS VOID AS
 $BODY$
+DECLARE
+    purge TEXT := schema || '.' || tableName || ':' || minVersion;
 BEGIN
+    IF current_setting('xyz.changeset_purge', true) = purge THEN
+        RETURN;
+    END IF;
+    PERFORM set_config('xyz.changeset_purge', purge, false);
     PERFORM asyncify('SELECT xyz_delete_changesets(''' || schema || ''', ''' || tableName || ''', ' ||  partitionSize || ', ' || minVersion || ')', pw);
 END;
 $BODY$
