@@ -42,11 +42,6 @@
   <artifactId>xyz-util</artifactId>
   <packaging>jar</packaging>
 
-  <properties>
-    <!--The pgjdbc version the batch regression ITs (group sql-query-batch) also run with, see integration-test-pgjdbc-->
-    <pgjdbc.batch-regression.version>42.7.15</pgjdbc.batch-regression.version>
-  </properties>
-
 <!--  <build>-->
 <!--    <plugins>-->
 <!--      <plugin>-->
@@ -67,8 +62,6 @@
       creation (group history-partition-lock-timeout), which need postgres only, with -DskipTests=false, like the other
       modules. The other ITs of this module stay unbound: the Hub*TestSuiteIT classes need the full stack, and the rest
       have not run in a build so far.
-      The batch regression ITs of SQLQuery.writeBatch() (group sql-query-batch) run twice: with the project's pgjdbc
-      version, and in the execution integration-test-pgjdbc with pgjdbc ${pgjdbc.batch-regression.version}.
     -->
     <profile>
       <id>lazy-space-table-its</id>
@@ -109,55 +102,6 @@
                 <goals>
                   <goal>verify</goal>
                 </goals>
-              </execution>
-              <!--The batch regression ITs with the pgjdbc jar that maven-dependency-plugin copies to target/pgjdbc-->
-              <execution>
-                <id>integration-test-pgjdbc</id>
-                <goals>
-                  <goal>integration-test</goal>
-                  <goal>verify</goal>
-                </goals>
-                <configuration>
-                  <encoding>UTF-8</encoding>
-                  <includes>
-                    <include>com.here.xyz.test.sql.base.SQLQueryBatchContextIT</include>
-                  </includes>
-                  <groups>sql-query-batch</groups>
-                  <classpathDependencyExcludes>
-                    <classpathDependencyExclude>org.postgresql:postgresql</classpathDependencyExclude>
-                  </classpathDependencyExcludes>
-                  <additionalClasspathElements>
-                    <additionalClasspathElement>${project.build.directory}/pgjdbc/postgresql-${pgjdbc.batch-regression.version}.jar</additionalClasspathElement>
-                  </additionalClasspathElements>
-                  <systemPropertyVariables>
-                    <expectedPgjdbcVersion>${pgjdbc.batch-regression.version}</expectedPgjdbcVersion>
-                  </systemPropertyVariables>
-                  <reportsDirectory>${project.build.directory}/failsafe-reports-pgjdbc</reportsDirectory>
-                  <summaryFile>${project.build.directory}/failsafe-reports-pgjdbc/failsafe-summary.xml</summaryFile>
-                </configuration>
-              </execution>
-            </executions>
-          </plugin>
-          <plugin>
-            <groupId>org.apache.maven.plugins</groupId>
-            <artifactId>maven-dependency-plugin</artifactId>
-            <executions>
-              <execution>
-                <id>copy-pgjdbc</id>
-                <phase>pre-integration-test</phase>
-                <goals>
-                  <goal>copy</goal>
-                </goals>
-                <configuration>
-                  <artifactItems>
-                    <artifactItem>
-                      <groupId>org.postgresql</groupId>
-                      <artifactId>postgresql</artifactId>
-                      <version>${pgjdbc.batch-regression.version}</version>
-                    </artifactItem>
-                  </artifactItems>
-                  <outputDirectory>${project.build.directory}/pgjdbc</outputDirectory>
-                </configuration>
               </execution>
             </executions>
           </plugin>

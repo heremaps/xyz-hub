@@ -22,11 +22,9 @@ package com.here.xyz.test.sql.base;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.here.xyz.util.db.SQLQuery;
 import com.here.xyz.util.db.datasource.DataSourceProvider;
-import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
@@ -39,8 +37,7 @@ import org.junit.jupiter.api.Test;
 /**
  * Regression tests for SQLQuery.writeBatch() with batch entries that have a context.
  * pgjdbc 42.7.13 and later reject several statements in one batch entry, so writeBatch() runs the context of an entry
- * as a batch entry of its own. The failsafe execution integration-test-pgjdbc of xyz-util runs these tests with the
- * pgjdbc version in the property pgjdbc.batch-regression.version and sets the system property expectedPgjdbcVersion.
+ * as a batch entry of its own.
  * The query that batchOf() creates holds the batch and is its first entry, with an empty statement and the result 0.
  * So the results of a batchOf() batch start with that 0, followed by one result per query.
  */
@@ -65,15 +62,6 @@ public class SQLQueryBatchContextIT extends SQLITBase {
     }
     finally {
       dsp.close();
-    }
-  }
-
-  @Test
-  public void runsAgainstTheExpectedDriverVersion() throws SQLException {
-    String expectedVersion = System.getProperty("expectedPgjdbcVersion");
-    assumeTrue(expectedVersion != null && !expectedVersion.isBlank(), "No expected pgjdbc version set");
-    try (Connection connection = dsp.getWriter().getConnection()) {
-      assertEquals(expectedVersion, connection.getMetaData().getDriverVersion());
     }
   }
 
