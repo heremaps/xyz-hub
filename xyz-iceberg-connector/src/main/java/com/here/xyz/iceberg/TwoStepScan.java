@@ -21,6 +21,8 @@ package com.here.xyz.iceberg;
 
 import static com.here.xyz.iceberg.FeatureScan.FEATURE_JSON;
 import static com.here.xyz.iceberg.FeatureScan.GEOMETRY;
+import static com.here.xyz.iceberg.FeatureScan.IML_DEPTH;
+import static com.here.xyz.responses.XyzError.EXCEPTION;
 import static org.apache.parquet.filter2.predicate.FilterApi.and;
 import static org.apache.parquet.filter2.predicate.FilterApi.binaryColumn;
 import static org.apache.parquet.filter2.predicate.FilterApi.doubleColumn;
@@ -64,6 +66,7 @@ import org.apache.iceberg.inmemory.InMemoryInputFile;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.types.Conversions;
+import org.apache.iceberg.types.Types.IntegerType;
 import org.apache.iceberg.types.Types.NestedField;
 import org.apache.parquet.ParquetReadOptions;
 import org.apache.parquet.column.ColumnDescriptor;
@@ -127,6 +130,10 @@ import org.locationtech.jts.io.WKBReader;
  * <p>
  * A file task is read by the row-group reader instead if it has equality deletes, if one of the columns is missing in the file or
  * has an unexpected type, or if a column chunk has no offset index.
+ * <p>
+ * In a composite table, the {@code iml_depth} of the rows of a file comes from the bounds of the column in the file's metadata, so
+ * no page of it is read. A file whose bounds differ or are missing is read by the row-group reader, which reads the depth of each
+ * row ({@link Stats#mixedFiles}).
  */
 final class TwoStepScan {
 
@@ -282,6 +289,14 @@ final class TwoStepScan {
       return file.recordCount();
     return file.recordCount() * overlap(minX, maxX, envelope.getMinX(), envelope.getMaxX())
         * overlap(minY, maxY, envelope.getMinY(), envelope.getMaxY());
+  }
+
+  /**
+   * The bound of {@code iml_depth} of a file, or null
+   */
+  private static Integer depthBound(Map<Integer, ByteBuffer> bounds, int fieldId) {
+    ByteBuffer bound = bounds == null ? null : bounds.get(fieldId);
+    return bound == null ? null : Conversions.fromByteBuffer(IntegerType.get(), bound);
   }
 
   private static Double bound(Map<Integer, ByteBuffer> bounds, NestedField field) {
@@ -608,7 +623,7 @@ final class TwoStepScan {
       while (current[0] < rows.length && rows[current[0]] < row)
         current[0]++;
       if (current[0] < rows.length && rows[current[0]] == row && intersects[current[0]] && reader != null
-          && scan.addFeature(reader.getBinary().toStringUsingUTF8())) {
+          && scan.addFeature(reader.getBinary().toStringUsingUTF8(), slice.fileTask.depth, slice.fileTask.location)) {
         limitReached[0] = true;
         return true;
       }
@@ -898,6 +913,10 @@ final class TwoStepScan {
     private final FileScanTask task;
     private final String location;
     private final InputFile raw;
+    /**
+     * The {@code iml_depth} of all rows of the file (0 in a base table)
+     */
+    private int depth;
     private boolean twoStep;
     private ParquetMetadata footer;
     private boolean hasPageIndex;
@@ -927,6 +946,20 @@ final class TwoStepScan {
       FileIO io = files.table().io();
       raw = task.file().format() == FileFormat.PARQUET ? io.newInputFile(task.file()) : null;
       twoStep = raw != null && task.deletes().stream().noneMatch(delete -> delete.content() == FileContent.EQUALITY_DELETES);
+      if (files.depth() > 0) {
+        Integer lower = depthBound(task.file().lowerBounds(), files.depthFieldId()),
+            upper = depthBound(task.file().upperBounds(), files.depthFieldId());
+        if (lower != null && lower.equals(upper)) {
+          if (lower < 0 || lower > files.depth())
+            throw new ScanException(EXCEPTION, "File with " + IML_DEPTH + " " + lower + " outside the depths 0 to " + files.depth()
+                + " of the table: " + location);
+          depth = lower;
+        }
+        else {
+          twoStep = false;
+          stats.mixedFiles++;
+        }
+      }
     }
 
     /**

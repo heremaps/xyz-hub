@@ -73,6 +73,7 @@ import com.here.xyz.util.geo.GeoTools;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
@@ -93,6 +94,11 @@ import software.amazon.awssdk.awscore.exception.AwsServiceException;
  * The Hub passes the location of the version ({@code iceberg://<namespace>/<table>?ref=<tag>}) in
  * {@code event.params.iceberg.location}; the catalog comes from the connector params (see {@link IcebergConnectorConfig}).
  * Unsupported events and options are answered with NOT_IMPLEMENTED, so the Hub can serve the request from the primary storage.
+ * <p>
+ * A composite table (the table of a composite space, with the table properties {@code here.base.table} and
+ * {@code here.composite.depth}) lists the files of its base. As the Hub's Postgres reads of a composite space, the reads return
+ * the features the composite inherits with the version 0, see {@link FeatureScan}. A composite table without
+ * {@code here.composite.depth}, exported before the column {@code iml_depth}, is answered with NOT_IMPLEMENTED.
  * <p>
  * The connector reads whichever table of the catalog the location names. Whoever can set the location (in the Hub: the
  * {@code location} of an ICEBERG data reference) decides which data a space read returns, so only trusted callers may set it.
@@ -320,16 +326,26 @@ public class IcebergConnector extends StorageConnector {
       result = scan.run();
       return result;
     }
+    catch (ScanException e) {
+      if (e.error() == EXCEPTION)
+        logger.error("{} Invalid data in the Iceberg table, location={}: {}", traceItem, location, e.getMessage());
+      throw e;
+    }
     finally {
       FeatureScan.Stats stats = scan.stats();
       logger.info("{} iceberg-read event={} location={} snapshot={} reader={} filesPlanned={} filesPruned={} filesRead={} "
               + "rowGroupsRead={} bytesRead={} rowsScanned={} rowsMatched={} rounds={} rangeReads={} unplannedReads={} pagesRead={} "
-              + "round1Rows={} round1CpuMs={} round2CpuMs={} pageIndexBytes={} wholeFiles={} deleteReads={} ms={} outcome={}", traceItem,
+              + "round1Rows={} round1CpuMs={} round2CpuMs={} pageIndexBytes={} wholeFiles={} deleteReads={} depth={} rowsInherited={} "
+              + "mixedFiles={} versionsNotPatched={} patchMs={} ms={} outcome={}", traceItem,
           event.getClass().getSimpleName(), location, files.snapshotId(), stats.reader, stats.filesPlanned, stats.filesPruned,
           stats.filesRead, stats.rowGroupsRead, scan.bytesRead(), stats.rowsScanned, stats.rowsMatched, stats.rounds,
           stats.rangeReads, stats.unplannedReads, stats.pagesRead, stats.round1Rows, stats.round1Nanos / 1_000_000,
-          stats.round2Nanos / 1_000_000, stats.pageIndexBytes, stats.wholeFiles, stats.deleteReads, System.currentTimeMillis() - startTime,
-          result != null ? "ok" : "error");
+          stats.round2Nanos / 1_000_000, stats.pageIndexBytes, stats.wholeFiles, stats.deleteReads, files.depth(), stats.rowsInherited,
+          stats.mixedFiles, stats.versionsNotPatched, String.format(Locale.ROOT, "%.3f", stats.patchNanos / 1_000_000.0),
+          System.currentTimeMillis() - startTime, result != null ? "ok" : "error");
+      if (stats.versionsNotPatched > 0)
+        logger.warn("{} {} inherited features of the composite table without properties.@ns:com:here:xyz are returned with their "
+            + "stored version, location={}", traceItem, stats.versionsNotPatched, location);
     }
   }
 

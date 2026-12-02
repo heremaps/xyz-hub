@@ -58,6 +58,7 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableScan;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -282,15 +283,26 @@ public final class IcebergTestTables {
 
   /**
    * Adds the data files and deletion vectors of {@code from} at the tag to main of {@code to}, in one RowDelta commit, without
-   * copying them: {@code to} then references the files of {@code from}, in manifests of its own. The table of a composite space
-   * on a pinned base version starts like this.
+   * copying them: {@code to} then references the files of {@code from}, with their column statistics, in manifests of its own.
+   * The table of a composite space on a pinned base version starts like this.
    */
   public static void shareFiles(Table from, String tag, Table to) {
+    shareFiles(from, tag, to, true);
+  }
+
+  /**
+   * See {@link #shareFiles(Table, String, Table)}
+   *
+   * @param keepStats Whether the manifests of {@code to} keep the column statistics of the files (lower and upper bounds, counts):
+   *     a scan without {@code includeColumnStats()} drops them
+   */
+  public static void shareFiles(Table from, String tag, Table to, boolean keepStats) {
     from.refresh();
     to.refresh();
     List<DataFile> dataFiles = new ArrayList<>();
     Map<String, DeleteFile> deleteFiles = new LinkedHashMap<>();
-    try (CloseableIterable<FileScanTask> tasks = from.newScan().useRef(tag).planFiles()) {
+    TableScan scan = from.newScan().useRef(tag);
+    try (CloseableIterable<FileScanTask> tasks = (keepStats ? scan.includeColumnStats() : scan).planFiles()) {
       for (FileScanTask task : tasks) {
         DataFile file = task.file();
         dataFiles.add(DataFiles.builder(from.specs().get(file.specId())).copy(file).withFirstRowId(null).build());
