@@ -38,6 +38,8 @@ import com.fasterxml.jackson.annotation.JsonView;
 import com.here.xyz.Typed;
 import com.here.xyz.jobs.JobClientInfo;
 import com.here.xyz.jobs.RuntimeInfo;
+import com.here.xyz.jobs.steps.claims.Claim;
+import com.here.xyz.jobs.steps.claims.ClaimDeclarations;
 import com.here.xyz.jobs.steps.execution.DelegateStep;
 import com.here.xyz.jobs.steps.execution.LambdaBasedStep;
 import com.here.xyz.jobs.steps.execution.RunEmrJob;
@@ -477,6 +479,21 @@ public abstract class Step<T extends Step> implements Typed, StepExecution {
    */
   public void prepare(String owner, JobClientInfo ownerAuth) throws ValidationException {
     //Nothing to do by default. May be overridden.
+  }
+
+  /**
+   * Declares how this step accesses its resources. The job service calls this method at submit, after {@link #prepare(String,
+   * JobClientInfo)}, and merges the claims of all steps into the job's access plan.
+   * <p>
+   * The declaration counts only if the exact runtime class declares this method itself (see {@link ClaimDeclarations}). A subclass
+   * that does not override it is undeclared, even if one of its super classes declares it.
+   * </p>
+   *
+   * @return The claims of this step; null (the default) if the step is undeclared, which means the job gets no access plan;
+   *  an empty list if the step claims nothing. A {@link RuntimeException} also means that the job gets no access plan.
+   */
+  public List<Claim> declareClaims() {
+    return null;
   }
 
   /**

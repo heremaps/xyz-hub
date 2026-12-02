@@ -31,6 +31,7 @@ import static com.here.xyz.jobs.steps.impl.SpaceBasedStep.LogPhase.STEP_ON_ASYNC
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format.FAST_IMPORT_INTO_EMPTY;
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format.GEOJSON;
 import static com.here.xyz.util.db.pg.LazySpaceTables.Profile.FULL;
+import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HISTORY_PARTITION_LOCK_TIMEOUT;
 import static com.here.xyz.util.web.XyzWebClient.WebClientException;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
@@ -39,6 +40,7 @@ import com.here.xyz.events.ContextAwareEvent;
 import com.here.xyz.events.UpdateStrategy;
 import com.here.xyz.jobs.steps.Config;
 import com.here.xyz.jobs.steps.S3DataFile;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.execution.StepException;
 import com.here.xyz.jobs.steps.impl.tools.ResourceAndTimeCalculator;
 import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.ImportInput;
@@ -345,9 +347,11 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
     String rootTable = getRootTableName(space());
 
     runBatchWriteQuerySync(SQLQuery.batchOf(
-        XyzSpaceTableHelper.buildCreateHistoryPartitionQuery(schema, rootTable, currentPartitionNo, true),
-        XyzSpaceTableHelper.buildCreateHistoryPartitionQuery(schema, rootTable, currentPartitionNo + 1, true),
-        XyzSpaceTableHelper.buildCreateHistoryPartitionQuery(schema, rootTable, currentPartitionNo + 2, true)
+        XyzSpaceTableHelper.buildCreateHistoryPartitionQuery(schema, rootTable, currentPartitionNo, HISTORY_PARTITION_LOCK_TIMEOUT, false),
+        XyzSpaceTableHelper.buildCreateHistoryPartitionQuery(schema, rootTable, currentPartitionNo + 1, HISTORY_PARTITION_LOCK_TIMEOUT,
+            true),
+        XyzSpaceTableHelper.buildCreateHistoryPartitionQuery(schema, rootTable, currentPartitionNo + 2, HISTORY_PARTITION_LOCK_TIMEOUT,
+            true)
     ), db(), 0);
   }
 
@@ -429,6 +433,36 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
       infoLog(JOB_EXECUTOR,  "Calculated estimatedSeconds: "+estimatedSeconds );
     }
     return estimatedSeconds;
+  }
+
+  /**
+   * An import with the feature writer (also in express mode) writes versions above H, the HEAD of the target at submit
+   * (WRITE_ABOVE@H, or STRUCTURAL for a lazy target or a target without history). An import into an empty layer is STRUCTURAL.
+   * A composite target with context DEFAULT also reads its base: READ_SNAPSHOT at the bound base version, or READ_HEAD if the base is
+   * not bound.
+   * With context EXTENSION, no base is read. Nested composites get no claims.
+   */
+  @Override
+  public List<Claim> declareClaims() {
+    try {
+      if (isNestedComposite())
+        return null;
+      if (maxSpaceVersion < 0)
+        throw new IllegalStateException("The max version of " + getSpaceId() + " is unknown.");
+
+      List<Claim> claims = new ArrayList<>();
+      claims.add(useFeatureWriter() ? writeClaim(space(), maxSpaceVersion) : Claim.structural(getSpaceId()));
+      if (space().getExtension() != null && getContext() != EXTENSION) {
+        Space base = superSpace();
+        claims.add(boundBaseVersion != null
+            ? Claim.readSnapshot(base.getId(), boundBaseVersion, base.getVersionsToKeep())
+            : Claim.readHead(base.getId()));
+      }
+      return claims;
+    }
+    catch (WebClientException e) {
+      throw new IllegalStateException("Unable to declare the claims of the import into " + getSpaceId(), e);
+    }
   }
 
   @Override

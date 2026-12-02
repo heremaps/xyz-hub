@@ -25,7 +25,7 @@
     <groupId>com.here.xyz</groupId>
     <artifactId>xyz-hub</artifactId>
     <relativePath>../pom.xml</relativePath>
-    <version>4.0.13-SNAPSHOT</version>
+    <version>4.0.17-SNAPSHOT</version>
   </parent>
 
   <licenses>
@@ -168,6 +168,13 @@
                 <include>**</include>
               </includes>
             </filter>
+            <filter>
+              <!--org.crac finds the CRaC implementation of the runtime by reflection-->
+              <artifact>org.crac:crac</artifact>
+              <includes>
+                <include>**</include>
+              </includes>
+            </filter>
           </filters>
           <minimizeJar>true</minimizeJar>
         </configuration>
@@ -298,6 +305,15 @@
     <dependency>
       <artifactId>guava</artifactId>
       <groupId>com.google.guava</groupId>
+    </dependency>
+    <!--
+      SnapStart priming of the Lambda function (PsqlPriming, run by the hook of xyz-connectors). Optional, so that it is no dependency of
+      the modules which use this connector, but it is in this module's shaded jar, the Lambda artifact. Outside Lambda nothing loads it.
+    -->
+    <dependency>
+      <groupId>org.crac</groupId>
+      <artifactId>crac</artifactId>
+      <optional>true</optional>
     </dependency>
 
     <!-- Test -->

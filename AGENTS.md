@@ -46,6 +46,13 @@ The Iceberg connector's Lambda artifact is the shaded jar `xyz-iceberg-connector
 (classifier `lambda`, handler `com.here.xyz.iceberg.IcebergConnector::handleRequest`), built with
 `mvn -DskipTests -pl xyz-iceberg-connector -am package`. The Hub keeps using the thin jar.
 
+SnapStart priming of the connector Lambdas (Iceberg and PSQL): with `AWS_LAMBDA_INITIALIZATION_TYPE=snap-start`,
+`EntryConnectorHandler` registers `connectors.snapstart.SnapStartPriming`, a CRaC `beforeCheckpoint` hook that runs the
+`ConnectorPriming`s listed in the jar's `META-INF/services` (`IcebergPriming`, `PsqlPriming`). They send canned events through the
+handler without calling AWS or opening a connection; `PsqlPriming` runs the PSQL connector on JDBC objects in the JVM
+(`PrimingJdbc`). `connectors.snapstart.harness.SnapStartHarness` (xyz-connectors test sources) runs the hook of a Lambda jar in a
+fresh JVM.
+
 Iceberg reads (`xyz-hub-service` `task/IcebergReadRouting`, `task/IcebergReadMode`): the hub setting `ICEBERG_READS`
 (`OFF` by default, or `ON`) applies to spaces without the internal space property `icebergReads` (`OFF`, `ON` or
 `SHADOW`, admin-only). The `location` of a space's ICEBERG data reference selects the Iceberg table and tag its version

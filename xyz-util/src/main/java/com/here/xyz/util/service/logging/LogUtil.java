@@ -70,6 +70,9 @@ public class LogUtil {
   private static final Pattern IPV6_STD_PATTERN = Pattern.compile(IPV6_STD_REGEX);
   private static final Pattern IPV6_HEX_COMPRESSED_PATTERN = Pattern.compile(IPV6_HEX_COMPRESSED_REGEX);
 
+  static final int MAX_STREAM_ID_LENGTH = 256;
+  private static final Pattern STREAM_ID_DISALLOWED_CHARS = Pattern.compile("[^A-Za-z0-9 _\\-.:|=()\\[\\],+@#]");
+
   private static String getIp(RoutingContext context) {
     String ips = context.request().getHeader(X_FORWARDED_FOR);
     if (!Strings.isNullOrEmpty(ips)) {
@@ -186,11 +189,25 @@ public class LogUtil {
 
     Marker marker = context.get(MARKER);
     if (marker == null) {
-      String sid = context.request().getHeader(STREAM_ID);
+      String sid = sanitizeStreamId(context.request().getHeader(STREAM_ID));
       marker = new Log4jMarker(sid != null ? sid : randomAlphaNumeric(10));
       context.put(MARKER, marker);
     }
     return marker;
+  }
+
+  /**
+   * Makes a client-provided stream ID safe to use in logs, headers and SQL labels.
+   *
+   * @return The stream ID cut to {@link #MAX_STREAM_ID_LENGTH} with every disallowed character replaced by "_",
+   *     or null if the stream ID is null or empty
+   */
+  public static String sanitizeStreamId(String streamId) {
+    if (streamId == null || streamId.isEmpty())
+      return null;
+    if (streamId.length() > MAX_STREAM_ID_LENGTH)
+      streamId = streamId.substring(0, MAX_STREAM_ID_LENGTH);
+    return STREAM_ID_DISALLOWED_CHARS.matcher(streamId).replaceAll("_");
   }
 
   /**

@@ -46,4 +46,25 @@ class ExpressImportSqlDefinitionTest {
       assertFalse(expressWriter.contains("write_features("));
     }
   }
+
+  @Test
+  void expressWriterBoundsTheLockWaitOfTheHistoryPartitionCreation() throws IOException {
+    try (InputStream stream = getClass().getResourceAsStream("/jobs/transport.sql")) {
+      assertNotNull(stream);
+      String transportSql = new String(stream.readAllBytes(), UTF_8);
+      String expressWriter = transportSql.substring(
+          transportSql.indexOf("CREATE OR REPLACE FUNCTION execute_express_import_batch"),
+          transportSql.indexOf("CREATE OR REPLACE FUNCTION perform_express_import_from_tmp_table_task")
+      );
+      int creation = expressWriter.indexOf("PERFORM xyz_create_history_partition(");
+      int previous = expressWriter.lastIndexOf("previous_lock_timeout := current_setting('lock_timeout');", creation);
+      int set = expressWriter.lastIndexOf("PERFORM set_config('lock_timeout', '200ms', true);", creation);
+      int restore = expressWriter.indexOf("PERFORM set_config('lock_timeout', previous_lock_timeout, true);", creation);
+      assertTrue(creation > 0, "history partition creation is missing");
+      assertTrue(previous >= 0 && previous < set, "the previous lock_timeout is not read before it is set");
+      assertTrue(set >= 0, "lock_timeout is not set before the history partition creation");
+      assertTrue(restore > creation, "lock_timeout is not restored after the history partition creation");
+      assertFalse(expressWriter.contains("lock_not_available"), "a lock timeout of the batch's own partition must not be swallowed");
+    }
+  }
 }

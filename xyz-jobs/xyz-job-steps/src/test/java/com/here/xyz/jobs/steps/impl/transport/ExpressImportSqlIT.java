@@ -348,6 +348,83 @@ class ExpressImportSqlIT extends StepTestBase {
     }
   }
 
+  /**
+   * The batch's own history partition is created with a bounded lock wait. While a reader holds ACCESS SHARE on the target, the
+   * creation of a new partition fails with a lock timeout instead of waiting for the reader. Without the reader it succeeds and the
+   * lock_timeout of the transaction is the previous one again.
+   */
+  @Test
+  void historyPartitionCreationOfABatchHasABoundedLockWait() throws Exception {
+    statement.execute("""
+        CREATE OR REPLACE FUNCTION xyz_create_history_partition(
+            schema_name TEXT, table_name TEXT, partition_no BIGINT, partition_size BIGINT) RETURNS VOID
+            LANGUAGE plpgsql AS $$
+        BEGIN
+          EXECUTE format('CREATE TABLE IF NOT EXISTS %I.%I PARTITION OF %I.%I FOR VALUES FROM (%L) TO (%L)', schema_name,
+              table_name || '_p' || partition_no, schema_name, table_name, partition_size * partition_no,
+              partition_size * (partition_no + 1));
+        END
+        $$;
+        CREATE TABLE source_features(jsondata TEXT, i BIGSERIAL PRIMARY KEY);
+        CREATE TABLE target_features(
+            id TEXT NOT NULL, version BIGINT NOT NULL,
+            next_version BIGINT NOT NULL DEFAULT 9223372036854775807,
+            operation CHAR NOT NULL, author TEXT, jsondata JSONB,
+            geo geometry(GeometryZ, 4326),
+            UNIQUE(id, next_version), PRIMARY KEY(id, version, next_version)
+        ) PARTITION BY RANGE(next_version);
+        CREATE TABLE target_features_head PARTITION OF target_features FOR VALUES FROM (9223372036854775807) TO (MAXVALUE);
+        INSERT INTO source_features(jsondata) VALUES ('{"type":"Feature","id":"new","properties":{"name":"first"}}');
+        """);
+    String batch = """
+        SELECT * FROM execute_express_import_batch(
+            'source_features', 'target_features', NULL, 'DEFAULT', 1, 1, 'owner', 2, true)
+        """;
+    //Fails the test instead of hanging if the lock wait were not bounded
+    statement.setQueryTimeout(10);
+
+    try (Connection reader = getTestDatabaseConnection(); Statement readerStatement = reader.createStatement()) {
+      reader.setAutoCommit(false);
+      readerStatement.execute("SELECT 1 FROM " + schema + ".target_features LIMIT 1");
+      try {
+        long start = System.currentTimeMillis();
+        SQLException exception = assertThrows(SQLException.class, () -> statement.executeQuery(batch));
+        assertEquals("55P03", exception.getSQLState(), exception.getMessage());
+        assertTrue(System.currentTimeMillis() - start < 5_000);
+      }
+      finally {
+        reader.rollback();
+      }
+    }
+    assertPartitionExists(false);
+
+    connection.setAutoCommit(false);
+    try {
+      statement.execute("SET LOCAL lock_timeout = '7s'");
+      statement.executeQuery(batch).close();
+      try (ResultSet result = statement.executeQuery("SHOW lock_timeout")) {
+        assertTrue(result.next());
+        assertEquals("7s", result.getString(1));
+      }
+      connection.commit();
+    }
+    finally {
+      connection.setAutoCommit(true);
+    }
+    assertPartitionExists(true);
+    try (ResultSet result = statement.executeQuery("SELECT count(*) FROM target_features WHERE id = 'new' AND version = 2")) {
+      assertTrue(result.next());
+      assertEquals(1, result.getInt(1));
+    }
+  }
+
+  private void assertPartitionExists(boolean expected) throws SQLException {
+    try (ResultSet result = statement.executeQuery("SELECT to_regclass('" + schema + ".target_features_p0') IS NOT NULL")) {
+      assertTrue(result.next());
+      assertEquals(expected, result.getBoolean(1));
+    }
+  }
+
   private static void installDependencies(Statement statement) throws Exception {
     statement.execute("""
         CREATE FUNCTION max_bigint() RETURNS BIGINT

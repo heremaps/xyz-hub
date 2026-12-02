@@ -22,6 +22,7 @@ package com.here.xyz.jobs.steps.impl;
 import static com.here.xyz.jobs.steps.impl.SpaceBasedStep.TableState.NEVER_MATERIALIZED;
 
 import com.fasterxml.jackson.annotation.JsonView;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.resources.Load;
 import com.here.xyz.jobs.steps.resources.TooManyResourcesClaimed;
 import com.here.xyz.util.db.SQLQuery;
@@ -41,6 +42,14 @@ public class AnalyzeSpaceTable extends SpaceBasedStep<AnalyzeSpaceTable> {
   //Whether the last execution started no query, because the space has no table yet
   @JsonView({Internal.class, Static.class})
   private boolean skippedNeverMaterialized = false;
+
+  /**
+   * Changes the space's table in a way that is not bound to versions.
+   */
+  @Override
+  public List<Claim> declareClaims() {
+    return List.of(Claim.structural(getSpaceId()));
+  }
 
   @Override
   public List<Load> getNeededResources() {
