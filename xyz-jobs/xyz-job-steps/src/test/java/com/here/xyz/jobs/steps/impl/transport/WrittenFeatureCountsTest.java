@@ -71,6 +71,17 @@ class WrittenFeatureCountsTest {
     assertCounts(counts, 10, 2, 3, 1, 4);
   }
 
+  /**
+   * An import without anything to import (e.g., an empty category of a patch) has written nothing, its counts are known to be 0.
+   */
+  @Test
+  void countsAnImportWithoutTasksAsNothingWritten() {
+    WrittenFeatureCounts counts = WrittenFeatureCounts.of(withWrittenFeatures(new FeatureStatistics(), List.of()));
+
+    assertNotNull(counts);
+    assertCounts(counts, 0, 0, 0, 0, 0);
+  }
+
   @Test
   void hasNoCountsIfTheImportHasNotCountedAllRows() {
     //A task which did not report what it has written (e.g., of a previous version)

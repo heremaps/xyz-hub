@@ -177,6 +177,8 @@ public class TaskedImportStepTest extends StepTest {
       List<Output> userOutputs = step.loadUserOutputs();
       Assertions.assertEquals(1, userOutputs.size(), "The step has to register its statistics");
       checkStatistics(0, userOutputs);
+      //Nothing imported is counted as nothing written, not as "not counted"
+      checkWrittenCounts(step, 0, 0, 0, 0, 0);
 
       //A second success report, e.g., a late success callback after the STATE_CHECK fallback, must neither fail the step
       //(simulated failures are thrown) nor process the outputs again

@@ -618,7 +618,8 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
 
   @Override
   protected void processFinalizedTasks(List<FinalizedTaskItem<ImportInput, ImportOutput>> finalizedTaskItems)throws IOException, WebClientException {
-    FeatureStatistics statistics = new FeatureStatistics();
+    //Nothing to import (e.g., an empty category of a patch): nothing written, so all counts are 0
+    FeatureStatistics statistics = withWrittenFeatures(new FeatureStatistics(), List.of());
 
     if(!finalizedTaskItems.isEmpty()){
       long totalImportedRows = finalizedTaskItems.stream().mapToLong(item -> item.output().extractRowCount()).sum();

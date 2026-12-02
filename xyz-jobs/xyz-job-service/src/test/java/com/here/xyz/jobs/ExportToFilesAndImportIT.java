@@ -179,8 +179,8 @@ public class ExportToFilesAndImportIT extends JobTest {
     checkSucceededJob(job);
 
     List<Map> outputs = getJobOutputs(job.getId());
-    //Nothing imported, so no counts of the import
-    Assertions.assertEquals(4, outputs.size());
+    //Including the counts of the import, which are all 0 (WrittenFeatureCounts, SYSTEM visibility)
+    Assertions.assertEquals(5, outputs.size());
     outputs.stream().filter(o -> o instanceof FeatureStatistics).forEach(o ->
       Assertions.assertEquals(0, o.get("featureCount")
     ));
