@@ -126,8 +126,8 @@ class IcebergConnectorTest {
         point("far2", "Building", -70, -30, "far2")));
     IcebergTestTables.tag(table, "v1");
 
-    IcebergTestTables.upsertAndDelete(table, null, List.of(point("p2", "Building", 2, 2, "p2-v2"), point("p5", "Road", 1.5, 1.5,
-        "p5")), List.of("p3"));
+    IcebergTestTables.upsertAndDelete(table, null, List.of(point("p2", "Building", 2, 2, "p2-v2", 2), point("p5", "Road", 1.5, 1.5,
+        "p5", 2)), List.of("p3"));
     IcebergTestTables.tag(table, "v2");
 
     IcebergTestTables.branchFromTag(table, BRANCH, "v2");
@@ -437,7 +437,9 @@ class IcebergConnectorTest {
   /**
    * A table which references the data files and deletion vectors of another table at a tag, as the table of a composite space on
    * a pinned base version does, plus changes of its own: a delete in a data file which has a deletion vector already (merged into
-   * a new deletion vector of the second table) and an update.
+   * a new deletion vector of the second table) and an update. As a composite space's table, it has the composite properties, and
+   * its own rows have the depth 1. The composite's change has the version 2, as the inherited p2 and p5 have in the base. As in
+   * Postgres, the inherited features have the version 0 in the reads, and the composite's own feature has its version.
    */
   @Test
   void readsATableWhichSharesTheFilesOfAnother() throws Exception {
@@ -446,17 +448,29 @@ class IcebergConnectorTest {
     Table shared = IcebergTestTables.createTable(catalog, TableIdentifier.of(Namespace.of(NAMESPACE), sharedTable));
     assertThat(shared.schema().asStruct()).isEqualTo(base.schema().asStruct());
     IcebergTestTables.shareFiles(base, "v2", shared);
+    composite(shared, NAMESPACE + "." + TABLE, "v2", "1");
     //p1 is in the data file with the deletion vector of p2 and p3
-    IcebergTestTables.upsertAndDelete(shared, null, List.of(point("r1", "Road", 10.3, 10, "r1-shared")), List.of("p1"));
-    IcebergTestTables.tag(shared, "v5");
+    IcebergTestTables.upsertAndDelete(shared, null, List.of(point("r1", "Road", 10.3, 10, "r1-shared", 2)), List.of("p1"));
+    IcebergTestTables.tag(shared, "v2");
     Set<String> expected = new HashSet<>(V2_IDS);
     expected.remove("p1");
+    Map<String, Long> expectedVersions = new HashMap<>();
+    expected.forEach(id -> expectedVersions.put(id, 0L));
+    expectedVersions.put("r1", 2L);
     IterateFeaturesEvent<?> event = new IterateFeaturesEvent<>().withLimit(1000);
-    event.setParams(icebergParams(new IcebergLocation(NAMESPACE, sharedTable, "v5")));
+    event.setParams(icebergParams(new IcebergLocation(NAMESPACE, sharedTable, "v2")));
     FeatureCollection read = featureCollection(invoke(withConnectorParams(event, connectorParams(Map.of()))));
     assertThat(ids(read)).containsExactlyInAnyOrderElementsOf(expected);
     assertThat(names(read, "r1")).containsExactly("r1-shared");
     assertThat(names(read, "p2")).containsExactly("p2-v2");
+    assertThat(versions(read)).isEqualTo(expectedVersions);
+    for (boolean twoStep : new boolean[] {true, false}) {
+      GetFeaturesByBBoxEvent<?> bbox = new GetFeaturesByBBoxEvent<>().withBbox(new BBox(-180, -90, 180, 90));
+      bbox.setParams(icebergParams(new IcebergLocation(NAMESPACE, sharedTable, "v2")));
+      Map<String, Long> withGeometry = new HashMap<>(expectedVersions);
+      withGeometry.remove("n1");
+      assertThat(versions(featureCollection(invoke(reader(bbox, twoStep))))).as("twoStepReads=" + twoStep).isEqualTo(withGeometry);
+    }
     //The base is unchanged
     FeatureCollection baseRead = featureCollection(invoke(iterate("v2", 1000, null)));
     assertThat(ids(baseRead)).containsExactlyInAnyOrderElementsOf(V2_IDS);
@@ -468,7 +482,7 @@ class IcebergConnectorTest {
     shared.refresh();
     int sharedDataFiles = 0;
     int mergedDeletionVectors = 0;
-    try (var tasks = shared.newScan().useRef("v5").planFiles()) {
+    try (var tasks = shared.newScan().useRef("v2").planFiles()) {
       for (FileScanTask task : tasks) {
         assertThat(task.deletes()).hasSizeLessThanOrEqualTo(1);
         if (path(task.file().location()).startsWith(baseFolder))
@@ -483,9 +497,60 @@ class IcebergConnectorTest {
     }
     assertThat(sharedDataFiles).isGreaterThan(0);
     assertThat(mergedDeletionVectors).isEqualTo(1);
-    assertThat(deletedRowsByFolder(shared, "v5", sharedFolder)).isEqualTo(4);
-    assertThat(shared.snapshot("v5").allManifests(shared.io())).isNotEmpty()
+    assertThat(deletedRowsByFolder(shared, "v2", sharedFolder)).isEqualTo(4);
+    assertThat(shared.snapshot("v2").allManifests(shared.io())).isNotEmpty()
         .allSatisfy(manifest -> assertThat(path(manifest.path())).startsWith(sharedFolder).doesNotStartWith(baseFolder));
+  }
+
+  /**
+   * A base table exported before {@code iml_depth} is read as before, by both readers: the features and their versions are the
+   * stored ones.
+   */
+  @Test
+  void readsABaseTableWithoutImlDepth() throws Exception {
+    String legacyTable = "space_legacy";
+    Table legacy = IcebergTestTables.createTable(catalog, TableIdentifier.of(Namespace.of(NAMESPACE), legacyTable),
+        IcebergTestTables.Layout.LEGACY, Map.of());
+    assertThat(legacy.schema().findField("iml_depth")).isNull();
+    IcebergTestTables.append(legacy, null, List.of(point("a1", "Road", 1, 1, "a1"), point("a2", "Road", 2, 2, "a2-v1"),
+        point("a3", "Water", 3, 3, "a3")));
+    IcebergTestTables.upsertAndDelete(legacy, null, List.of(point("a2", "Road", 2, 2, "a2-v2", 2)), List.of("a3"));
+    IcebergTestTables.tag(legacy, "v2");
+    Map<String, Long> expected = Map.of("a1", 1L, "a2", 2L);
+
+    FeatureCollection all = featureCollection(invoke(located(new IterateFeaturesEvent<>().withLimit(1000), legacyTable, "v2")));
+    assertThat(versions(all)).isEqualTo(expected);
+    assertThat(names(all, "a2")).containsExactly("a2-v2");
+    for (boolean twoStep : new boolean[] {true, false}) {
+      FeatureCollection bbox = featureCollection(invoke(reader(located(new GetFeaturesByBBoxEvent<>().withBbox(new BBox(0, 0, 5, 5)),
+          legacyTable, "v2"), twoStep)));
+      assertThat(versions(bbox)).as("twoStepReads=" + twoStep).isEqualTo(expected);
+      assertThat(names(bbox, "a2")).containsExactly("a2-v2");
+    }
+  }
+
+  /**
+   * Sets the properties of a composite table, as the export does when it creates one. A null value leaves the property out.
+   */
+  static void composite(Table table, String baseTable, String baseTag, String depth) {
+    var update = table.updateProperties();
+    if (baseTable != null)
+      update.set(IcebergTestTables.BASE_TABLE, baseTable);
+    if (baseTag != null)
+      update.set(IcebergTestTables.BASE_TAG, baseTag);
+    if (depth != null)
+      update.set(IcebergTestTables.COMPOSITE_DEPTH, depth);
+    update.commit();
+  }
+
+  /**
+   * The version of each feature by id
+   */
+  static Map<String, Long> versions(FeatureCollection collection) throws Exception {
+    Map<String, Long> versions = new HashMap<>();
+    for (Feature feature : collection.getFeatures())
+      assertThat(versions.put(feature.getId(), feature.getProperties().getXyzNamespace().getVersion())).as(feature.getId()).isNull();
+    return versions;
   }
 
   /**
@@ -560,7 +625,14 @@ class IcebergConnectorTest {
    * Sets the location of the table at v1 and the default connector params
    */
   private static <T extends Event<?>> T located(T event, String table) {
-    event.setParams(icebergParams(new IcebergLocation(NAMESPACE, table, "v1")));
+    return located(event, table, "v1");
+  }
+
+  /**
+   * Sets the location of the table at the ref and the default connector params
+   */
+  private static <T extends Event<?>> T located(T event, String table, String ref) {
+    event.setParams(icebergParams(new IcebergLocation(NAMESPACE, table, ref)));
     return withConnectorParams(event, connectorParams(Map.of()));
   }
 
@@ -999,12 +1071,20 @@ class IcebergConnectorTest {
   }
 
   private static String point(String id, String momType, double lon, double lat, String name) {
-    return feature(id, momType, "{\"type\":\"Point\",\"coordinates\":[" + lon + "," + lat + "]}", name);
+    return point(id, momType, lon, lat, name, 1);
+  }
+
+  static String point(String id, String momType, double lon, double lat, String name, long version) {
+    return feature(id, momType, "{\"type\":\"Point\",\"coordinates\":[" + lon + "," + lat + "]}", name, version);
   }
 
   private static String feature(String id, String momType, String geometry, String name) {
+    return feature(id, momType, geometry, name, 1);
+  }
+
+  private static String feature(String id, String momType, String geometry, String name, long version) {
     return "{\"type\":\"Feature\",\"id\":\"" + id + "\"" + (momType == null ? "" : ",\"momType\":\"" + momType + "\"")
-        + ",\"geometry\":" + geometry + ",\"properties\":{\"name\":\"" + name + "\",\"@ns:com:here:xyz\":{\"version\":1,"
-        + "\"createdAt\":1700000000000,\"updatedAt\":1700000000000,\"author\":\"tester\"}}}";
+        + ",\"geometry\":" + geometry + ",\"properties\":{\"name\":\"" + name + "\",\"@ns:com:here:xyz\":{\"version\":"
+        + version + ",\"createdAt\":1700000000000,\"updatedAt\":1700000000000,\"author\":\"tester\"}}}";
   }
 }
