@@ -101,6 +101,8 @@ public class SQLQuery {
   private boolean labelsEnabled = true;
   private boolean loggingEnabled = true;
   private List<SQLQuery> queryBatch;
+  //The statement that sets the context of a batch entry; it runs as a batch entry of its own right before the entry
+  private String batchContextStatement;
 
   private SQLQuery() {} //Only added as workaround for an issue with Jackson's Include.NON_DEFAULT setting
 
@@ -215,13 +217,13 @@ public class SQLQuery {
     statement = text;
   }
 
-  private List<String> batchTexts() {
+  private List<SQLQuery> batchQueries() {
     if (queryBatch == null || queryBatch.isEmpty())
       throw new IllegalStateException("This SQLQuery is not a query batch.");
-    List<String> batchTexts = new ArrayList<>();
-    batchTexts.add(text());
-    batchTexts.addAll(queryBatch.stream().map(query -> query.text()).collect(Collectors.toList()));
-    return batchTexts;
+    List<SQLQuery> batchQueries = new ArrayList<>();
+    batchQueries.add(this);
+    batchQueries.addAll(queryBatch);
+    return batchQueries;
   }
 
   @Override
@@ -350,9 +352,9 @@ public class SQLQuery {
   }
 
   public SQLQuery substitute() {
-    substitute(!isBatch());
+    substitute(!isBatch(), isBatch());
     if (isBatch())
-      queryBatch.forEach(query -> query.substitute(false));
+      queryBatch.forEach(query -> query.substitute(false, true));
 
     return this;
   }
@@ -361,9 +363,12 @@ public class SQLQuery {
     return substitute().replaceUnnamedParametersForLogging();
   }
 
-  private synchronized SQLQuery substitute(boolean usePlaceholders) {
+  private synchronized SQLQuery substitute(boolean usePlaceholders, boolean batchEntry) {
     initQueryId();
-    injectContext();
+    if (batchEntry && !asyncProcedure)
+      prepareBatchContextStatement();
+    else
+      injectContext();
     replaceVars();
     replaceFragments();
     replaceNamedParameters(usePlaceholders && !isAsync());
@@ -831,6 +836,19 @@ public class SQLQuery {
     }
   }
 
+  /**
+   * A batch entry must be a single statement: pgjdbc 42.7.13 and later reject several statements in Statement.addBatch().
+   * So the context of a batch entry is set by a statement of its own, which runs right before the entry.
+   * context(JSONB) sets a session setting, so it applies to the following entry of the same batch.
+   */
+  private void prepareBatchContextStatement() {
+    batchContextStatement = context == null ? null : new SQLQuery("SELECT context(#{context}::JSONB)")
+        .withNamedParameter("context", XyzSerializable.serialize(context))
+        .withLabelsEnabled(false)
+        .substitute(false, false)
+        .text();
+  }
+
   public boolean isLabelsEnabled() {
     return labelsEnabled;
   }
@@ -1221,18 +1239,21 @@ public class SQLQuery {
         if (previousCommitState)
           connection.setAutoCommit(false);
 
-        List<String> queryTexts = batchTexts();
+        List<SQLQuery> queries = batchQueries();
         List<List<Object>> params = batchParameters();
         try (Statement stmt = connection.createStatement()) {
-          for (String queryText : queryTexts)
-            stmt.addBatch(queryText); //TODO: Use parameters
+          for (SQLQuery query : queries) {
+            if (query.batchContextStatement != null)
+              stmt.addBatch(query.batchContextStatement);
+            stmt.addBatch(query.text()); //TODO: Use parameters
+          }
 
           if (executionContext.remainingQueryTimeout > 0)
             stmt.setQueryTimeout(executionContext.remainingQueryTimeout);
 
           int[] batchResult = stmt.executeBatch();
           connection.commit();
-          return batchResult;
+          return queryResults(queries, batchResult);
         }
       }
       catch (SQLException e) {
@@ -1244,6 +1265,20 @@ public class SQLQuery {
           connection.setAutoCommit(true);
       }
     });
+  }
+
+  /**
+   * Leaves out the results of the context statements, so that there is one result per query of the batch.
+   */
+  private static int[] queryResults(List<SQLQuery> queries, int[] batchResult) {
+    int[] results = new int[queries.size()];
+    int i = 0;
+    for (int q = 0; q < queries.size(); q++) {
+      if (queries.get(q).batchContextStatement != null)
+        i++;
+      results[q] = batchResult[i++];
+    }
+    return results;
   }
 
   private <R> R exec0(DataSource dataSource, QueryExecution<R> execution) throws SQLException {
