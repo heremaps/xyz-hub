@@ -33,7 +33,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -62,10 +61,6 @@ final class H3ScratchDatabase {
       statement.execute("CREATE DATABASE " + db.name + " TEMPLATE template0");
     }
     return db;
-  }
-
-  String name() {
-    return name;
   }
 
   /**
@@ -112,20 +107,6 @@ final class H3ScratchDatabase {
         }
       }
     }
-  }
-
-  /**
-   * Returns the names of all schemas except the ones of the system.
-   */
-  Set<String> schemas() throws SQLException {
-    Set<String> schemas = new HashSet<>();
-    try (Connection connection = connect(name); Statement statement = connection.createStatement();
-        ResultSet result = statement.executeQuery("SELECT nspname FROM pg_namespace "
-            + "WHERE nspname NOT LIKE 'pg\\_%' AND nspname != 'information_schema'")) {
-      while (result.next())
-        schemas.add(result.getString(1));
-    }
-    return schemas;
   }
 
   void drop() throws SQLException {
