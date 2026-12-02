@@ -31,6 +31,7 @@ import com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format;
 import com.here.xyz.jobs.steps.impl.transport.TaskedSpaceBasedStep;
 import com.here.xyz.jobs.steps.outputs.FeatureStatistics;
 import com.here.xyz.jobs.steps.outputs.Output;
+import com.here.xyz.jobs.steps.outputs.WrittenFeatureCounts;
 import com.here.xyz.models.geojson.coordinates.PointCoordinates;
 import com.here.xyz.models.geojson.implementation.Feature;
 import com.here.xyz.events.UpdateStrategy;
@@ -71,6 +72,7 @@ import java.util.List;
 import java.util.Map;
 
 import static com.here.xyz.jobs.steps.Step.InputSet.USER_INPUTS;
+import static com.here.xyz.jobs.steps.Step.Visibility.SYSTEM;
 import static com.here.xyz.jobs.steps.execution.LambdaBasedStep.HEART_BEAT_PREFIX;
 import static com.here.xyz.jobs.steps.execution.LambdaBasedStep.LambdaStepRequest.RequestType.START_EXECUTION;
 import static com.here.xyz.jobs.steps.execution.LambdaBasedStep.LambdaStepRequest.RequestType.SUCCESS_CALLBACK;
@@ -286,6 +288,8 @@ public class TaskedImportStepTest extends StepTest {
     StatisticsResponse statsAfter = getStatistics(SPACE_ID);
     Assertions.assertEquals(Long.valueOf(fileCount * featureCountPerFile), statsAfter.getCount().getValue());
     checkStatistics(fileCount * featureCountPerFile, step.loadUserOutputs());
+    //An import into an empty layer inserts all rows
+    checkWrittenCounts(step, fileCount * featureCountPerFile, fileCount * featureCountPerFile, 0, 0, 0);
   }
 
 /****  */
@@ -422,6 +426,13 @@ public class TaskedImportStepTest extends StepTest {
     //The delete strategy deletes a and retains (does not create) c
     Assertions.assertEquals(Long.valueOf(deleteStrategy ? 1 : 3), getStatistics(SPACE_ID).getCount().getValue());
     checkStatistics(5, step.loadUserOutputs());
+    //5 rows: a, c and 3 blank lines
+    if (deleteStrategy)
+      checkWrittenCounts(step, 5, 0, 0, 1, 4);
+    else
+      checkWrittenCounts(step, 5, 1, 1, 0, 3);
+    //Not shown to the users
+    Assertions.assertTrue(step.loadUserOutputs().stream().noneMatch(output -> output instanceof WrittenFeatureCounts));
   }
 
 /****  */
@@ -927,6 +938,24 @@ public class TaskedImportStepTest extends StepTest {
     //We have 2 files with 20 features each.
     Assertions.assertEquals(Long.valueOf(40 + featureCountSource), statsAfter.getCount().getValue());
     checkStatistics(40, step.loadUserOutputs());
+  }
+
+  /**
+   * The output of the import for later steps with what it has actually changed in the target space.
+   */
+  private static void checkWrittenCounts(LambdaBasedStep step, long featureCount, long inserted, long updated, long deleted,
+      long unchanged) {
+    List<WrittenFeatureCounts> counts = step.loadOutputs(SYSTEM).stream()
+        .filter(output -> output instanceof WrittenFeatureCounts)
+        .map(output -> (WrittenFeatureCounts) output)
+        .toList();
+    Assertions.assertEquals(1, counts.size(), "One output with the written counts");
+    WrittenFeatureCounts written = counts.get(0);
+    Assertions.assertEquals(featureCount, written.getFeatureCount(), "featureCount");
+    Assertions.assertEquals(inserted, written.getInsertedCount(), "inserted");
+    Assertions.assertEquals(updated, written.getUpdatedCount(), "updated");
+    Assertions.assertEquals(deleted, written.getDeletedCount(), "deleted");
+    Assertions.assertEquals(unchanged, written.getUnchangedCount(), "unchanged");
   }
 
   protected void checkStatistics(int expectedFeatureCount, List<Output> outputs) throws IOException {

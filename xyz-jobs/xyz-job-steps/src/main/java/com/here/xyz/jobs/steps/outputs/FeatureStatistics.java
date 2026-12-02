@@ -45,9 +45,8 @@ public class FeatureStatistics extends ModelBasedOutput {
     /**
      * For an import: The features which were not visible before and are now. With the updated, deleted and unchanged counts it adds
      * up to the featureCount. All four are null if not counted (see TaskedImportFilesToSpace#withWrittenFeatures()).
-     * NOTE: Not serialized, only logged for now.
-     * TODO: Decide how to publish them, e.g., with the output (remove @JsonIgnore, document in openapi.yaml) or as a separate output
-     *  with SYSTEM visibility for a reporter.
+     * NOTE: Not serialized, so the user-facing statistics stay unchanged. The import registers the counts as a separate output with
+     *  SYSTEM visibility for later steps instead, see {@link WrittenFeatureCounts}.
      */
     @JsonIgnore
     private Long insertedCount;

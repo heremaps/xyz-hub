@@ -23,6 +23,7 @@ import static com.here.xyz.events.ContextAwareEvent.SpaceContext.EXTENSION;
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.DEFAULT;
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.SUPER;
 import static com.here.xyz.events.UpdateStrategy.DEFAULT_UPDATE_STRATEGY;
+import static com.here.xyz.jobs.steps.Step.Visibility.SYSTEM;
 import static com.here.xyz.jobs.steps.Step.Visibility.USER;
 import static com.here.xyz.jobs.steps.impl.SpaceBasedStep.LogPhase.JOB_EXECUTOR;
 import static com.here.xyz.jobs.steps.impl.SpaceBasedStep.LogPhase.JOB_VALIDATE;
@@ -53,6 +54,7 @@ import com.here.xyz.jobs.steps.inputs.InputFromOutput;
 import com.here.xyz.jobs.steps.inputs.UploadUrl;
 import com.here.xyz.jobs.steps.outputs.CreatedVersion;
 import com.here.xyz.jobs.steps.outputs.FeatureStatistics;
+import com.here.xyz.jobs.steps.outputs.WrittenFeatureCounts;
 import com.here.xyz.jobs.steps.resources.IOResource;
 import com.here.xyz.jobs.steps.resources.Load;
 import com.here.xyz.jobs.steps.resources.TooManyResourcesClaimed;
@@ -84,11 +86,16 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
       !"false".equalsIgnoreCase(System.getenv("EXPRESS_IMPORT_ENABLED"));
 
   public static final String STATISTICS = "statistics";
+  /**
+   * What the import has actually changed in the target space ({@link WrittenFeatureCounts}), for later steps (e.g., a reporter), not for
+   * the users.
+   */
+  public static final String WRITTEN_COUNTS = "writtenCounts";
 
   {
     //Use 25 Threads as default for import tasks
     threadCount = 25;
-    addOutputSets(List.of(new OutputSet(STATISTICS, USER, true)));
+    addOutputSets(List.of(new OutputSet(STATISTICS, USER, true), new OutputSet(WRITTEN_COUNTS, SYSTEM, true)));
   }
 
   //TODO: Work with enriched files which have a custom format. Here we plan to import into empty layers without using Triggers.
@@ -635,9 +642,26 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
         + " inserted=" + statistics.getInsertedCount() + " updated=" + statistics.getUpdatedCount()
         + " deleted=" + statistics.getDeletedCount() + " unchanged=" + statistics.getUnchangedCount());
     registerOutputs(List.of(statistics), STATISTICS);
+    registerWrittenCounts(statistics);
 
     infoLog(STEP_ON_ASYNC_SUCCESS, "Set contentUpdatedAt on target space");
     hubWebClient().patchSpace(getSpaceId(), Map.of("contentUpdatedAt", Core.currentTimeMillis()));
+  }
+
+  /**
+   * Registers the counts of the statistics as the output {@link #WRITTEN_COUNTS}, if the import has counted all its rows.
+   * NOTE: A step which was compiled by a previous version has no such output set, then the counts are only logged.
+   */
+  private void registerWrittenCounts(FeatureStatistics statistics) throws IOException {
+    WrittenFeatureCounts counts = WrittenFeatureCounts.of(statistics);
+    if (counts == null)
+      return;
+    OutputSet outputSet = getOutputSetOrNull(WRITTEN_COUNTS);
+    if (outputSet == null) {
+      infoLog(STEP_ON_ASYNC_SUCCESS, "The step has no output set " + WRITTEN_COUNTS + ", the written counts are not registered.");
+      return;
+    }
+    registerOutputs(List.of(counts.withFileName(WRITTEN_COUNTS + ".json")), outputSet);
   }
 
   /**
