@@ -77,6 +77,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.locationtech.jts.geom.Envelope;
+import org.locationtech.jts.geom.Geometry;
+import org.locationtech.jts.geom.GeometryFactory;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 
 class IcebergConnectorTest {
@@ -98,6 +101,15 @@ class IcebergConnectorTest {
   private static final Set<String> OBJECT_STORE_IDS = Set.of("os1", "os2", "os4", "os5");
   private static final Set<String> OBJECT_STORE_SHARED_IDS = Set.of("os2", "os4", "os5", "os6");
   private static final String HASHED_DATA_PATH = "/data/[01]{4}/[01]{4}/[01]{4}/[01]{8}-";
+  //Composite tables: one which shares the files of TABLE at v2, one with a file of the depths 0 and 1, two with depths above the
+  //table's, and one exported before iml_depth
+  private static final String COMPOSITE_TABLE = TABLE + "_composite__b2";
+  private static final Map<String, Long> COMPOSITE_VERSIONS = compositeVersions();
+  private static final String MIXED_TABLE = TABLE + "_mixed__b2";
+  private static final String ROW_ABOVE_TABLE = TABLE + "_row_above__b2";
+  private static final String FILE_ABOVE_TABLE = TABLE + "_file_above__b2";
+  private static final String OLD_COMPOSITE_TABLE = TABLE + "_old__b2";
+  private static final Geometry WORLD = new GeometryFactory().toGeometry(new Envelope(-180, 180, -90, 90));
 
   @TempDir
   static Path warehouseDir;
@@ -149,6 +161,61 @@ class IcebergConnectorTest {
     IcebergTestTables.tag(rowGroups, "v1");
 
     writeObjectStoreTables();
+    writeCompositeTables();
+  }
+
+  /**
+   * The inherited features of COMPOSITE_TABLE at v3 with the version 0, its own ones (p4 and c1) with the version 3
+   */
+  private static Map<String, Long> compositeVersions() {
+    Map<String, Long> versions = new HashMap<>();
+    V2_IDS.forEach(id -> versions.put(id, 0L));
+    versions.put("p4", 3L);
+    versions.put("c1", 3L);
+    return Map.copyOf(versions);
+  }
+
+  private static void writeCompositeTables() {
+    String baseTable = NAMESPACE + "." + TABLE;
+    Table base = catalog.loadTable(id(TABLE));
+    Table composite = IcebergTestTables.createTable(catalog, id(COMPOSITE_TABLE));
+    IcebergTestTables.shareFiles(base, "v2", composite);
+    composite(composite, baseTable, "v2", "1");
+    IcebergTestTables.upsertAndDelete(composite, null, List.of(point("p4", null, 4.5, 4.5, "p4-composite", 3),
+        point("c1", "Road", 1.1, 1.1, "c1", 3)), List.of());
+    IcebergTestTables.tag(composite, "v3");
+
+    //One data file with the rows of two depths, as after a compaction
+    Table mixed = IcebergTestTables.createTable(catalog, id(MIXED_TABLE));
+    composite(mixed, baseTable, "v2", "1");
+    IcebergTestTables.appendRecords(mixed, List.of(
+        IcebergTestTables.record(mixed.schema(), point("m1", "Road", 1, 1, "m1", 2), 0),
+        IcebergTestTables.record(mixed.schema(), point("m2", "Road", 1.1, 1.1, "m2", 3), 1),
+        IcebergTestTables.record(mixed.schema(), point("m3", "Road", 1.2, 1.2, "m3", 1), 0)));
+    IcebergTestTables.tag(mixed, "v3");
+
+    //A file with the depths 0 and 2, and one with only the depth 2, in tables of the depth 1
+    Table rowAbove = IcebergTestTables.createTable(catalog, id(ROW_ABOVE_TABLE));
+    composite(rowAbove, baseTable, "v2", "1");
+    IcebergTestTables.appendRecords(rowAbove, List.of(
+        IcebergTestTables.record(rowAbove.schema(), point("a1", "Road", 1, 1, "a1", 2), 0),
+        IcebergTestTables.record(rowAbove.schema(), point("a2", "Road", 1.1, 1.1, "a2", 3), 2)));
+    IcebergTestTables.tag(rowAbove, "v1");
+    Table fileAbove = IcebergTestTables.createTable(catalog, id(FILE_ABOVE_TABLE));
+    composite(fileAbove, baseTable, "v2", "1");
+    IcebergTestTables.appendRecords(fileAbove, List.of(
+        IcebergTestTables.record(fileAbove.schema(), point("a1", "Road", 1, 1, "a1", 2), 2),
+        IcebergTestTables.record(fileAbove.schema(), point("a2", "Road", 1.1, 1.1, "a2", 3), 2)));
+    IcebergTestTables.tag(fileAbove, "v1");
+
+    Table old = IcebergTestTables.createTable(catalog, id(OLD_COMPOSITE_TABLE), IcebergTestTables.Layout.LEGACY, Map.of());
+    IcebergTestTables.shareFiles(base, "v2", old);
+    composite(old, baseTable, "v2", null);
+    IcebergTestTables.tag(old, "v1");
+  }
+
+  private static TableIdentifier id(String table) {
+    return TableIdentifier.of(Namespace.of(NAMESPACE), table);
   }
 
   private static void writeObjectStoreTables() {
@@ -527,6 +594,190 @@ class IcebergConnectorTest {
       assertThat(versions(bbox)).as("twoStepReads=" + twoStep).isEqualTo(expected);
       assertThat(names(bbox, "a2")).containsExactly("a2-v2");
     }
+
+    IcebergTables tables = rowGroupTables();
+    SnapshotFiles files = tables.resolve(new IcebergLocation(NAMESPACE, legacyTable, "v2"));
+    assertThat(files.depth()).isZero();
+    for (boolean twoStep : new boolean[] {true, false}) {
+      FeatureScan scan = worldScan(tables, files, twoStep);
+      assertThat(scan.projectedColumns()).doesNotContain("iml_depth");
+      assertThat(scan.run().features()).hasSize(2);
+      assertThat(scan.stats().rowsInherited).isZero();
+    }
+  }
+
+  /**
+   * A read of a base table which has the column iml_depth does not read it and returns the stored versions
+   */
+  @Test
+  void aBaseTableReadProjectsNoDepthAndPatchesNoVersion() throws Exception {
+    IcebergTables tables = rowGroupTables();
+    SnapshotFiles files = tables.resolve(new IcebergLocation(NAMESPACE, TABLE, "v2"));
+    assertThat(files.schema().findField("iml_depth")).isNotNull();
+    assertThat(files.depth()).isZero();
+    assertThat(files.depthFieldId()).isEqualTo(-1);
+    for (boolean twoStep : new boolean[] {true, false}) {
+      FeatureScan scan = worldScan(tables, files, twoStep);
+      assertThat(scan.projectedColumns()).doesNotContain("iml_depth");
+      assertThat(scan.run().features()).isNotEmpty();
+      assertThat(scan.stats().rowsInherited).isZero();
+      assertThat(scan.stats().mixedFiles).isZero();
+      assertThat(versions(featureCollection(invoke(reader(bbox("v2", new BBox(0, 0, 3, 3)), twoStep)))))
+          .isEqualTo(Map.of("p1", 1L, "p2", 2L, "l1", 1L, "p5", 2L));
+    }
+    SnapshotFiles composite = tables.resolve(new IcebergLocation(NAMESPACE, COMPOSITE_TABLE, "v3"));
+    assertThat(composite.depth()).isEqualTo(1);
+    assertThat(new FeatureScan(tables, composite).projectedColumns()).contains("iml_depth");
+  }
+
+  /**
+   * As in Postgres, the features a composite table inherits have the version 0, the features of the composite its version
+   */
+  @ParameterizedTest(name = "twoStepReads={0}")
+  @ValueSource(booleans = {true, false})
+  void inheritedFeaturesOfACompositeHaveTheVersion0(boolean twoStep) throws Exception {
+    Map<String, Long> withGeometry = new HashMap<>(COMPOSITE_VERSIONS);
+    withGeometry.remove("n1");
+    assertThat(versions(featureCollection(invoke(reader(located(new GetFeaturesByBBoxEvent<>().withBbox(new BBox(-180, -90, 180, 90)),
+        COMPOSITE_TABLE, "v3"), twoStep))))).isEqualTo(withGeometry);
+    GetFeaturesByTileEvent tile = new GetFeaturesByTileEvent().withBbox(new BBox(0, 0, 4.8, 4.8)).withMargin(0)
+        .withResponseType(ResponseType.GEO_JSON);
+    assertThat(versions(featureCollection(invoke(reader(located(tile, COMPOSITE_TABLE, "v3"), twoStep)))))
+        .isEqualTo(Map.of("p1", 0L, "p2", 0L, "l1", 0L, "p5", 0L, "c1", 3L, "p4", 3L));
+    FeatureCollection all = featureCollection(invoke(located(new IterateFeaturesEvent<>().withLimit(1000), COMPOSITE_TABLE, "v3")));
+    assertThat(versions(all)).isEqualTo(COMPOSITE_VERSIONS);
+    assertThat(names(all, "p4")).containsExactly("p4-composite");
+    //Everything but the version is stored
+    assertThat(all.getFeatures().stream().filter(feature -> "p2".equals(feature.getId())).findFirst().orElseThrow().serialize())
+        .contains("\"createdAt\":1700000000000", "\"author\":\"tester\"", "\"name\":\"p2-v2\"");
+  }
+
+  /**
+   * The depth of the rows of the files of a composite table, each written by one layer, comes from their bounds: the two-step reader
+   * reads the same pages and bytes as for a base table
+   */
+  @Test
+  void aTwoStepReadOfFilesOfOneDepthReadsNoDepthPages() {
+    IcebergTables tables = rowGroupTables();
+    SnapshotFiles files = tables.resolve(new IcebergLocation(NAMESPACE, COMPOSITE_TABLE, "v3"));
+    SnapshotFiles asBase = new SnapshotFiles(files.table(), files.schema(), files.snapshotId(), files.tasks(), 0, -1);
+    //Caches the footers and page indexes
+    worldScan(tables, asBase, true).run();
+
+    FeatureScan base = worldScan(tables, asBase, true);
+    List<String> baseFeatures = base.run().features();
+    FeatureScan composite = worldScan(tables, files, true);
+    List<String> compositeFeatures = composite.run().features();
+    assertThat(composite.stats().reader).isEqualTo("TS");
+    assertThat(composite.stats().mixedFiles).isZero();
+    assertThat(composite.stats().rowsInherited).isEqualTo(COMPOSITE_VERSIONS.size() - 2 - 1);
+    assertThat(composite.stats().versionsNotPatched).isZero();
+    assertThat(composite.stats().pagesRead).isEqualTo(base.stats().pagesRead);
+    assertThat(composite.bytesRead()).isEqualTo(base.bytesRead());
+    assertThat(compositeFeatures).hasSameSizeAs(baseFeatures).isNotEqualTo(baseFeatures);
+    assertThat(base.stats().rowsInherited).isZero();
+  }
+
+  /**
+   * A file with the rows of several depths (as after a compaction of a composite table) is read by the row-group reader, which
+   * reads the depth of each row
+   */
+  @Test
+  void aFileOfSeveralDepthsIsReadByTheRowGroupReader() throws Exception {
+    IcebergTables tables = rowGroupTables();
+    SnapshotFiles files = tables.resolve(new IcebergLocation(NAMESPACE, MIXED_TABLE, "v3"));
+    assertThat(files.tasks()).hasSize(1);
+    FeatureScan scan = worldScan(tables, files, true);
+    assertThat(scan.run().features()).hasSize(3);
+    assertThat(scan.stats().mixedFiles).isEqualTo(1);
+    assertThat(scan.stats().reader).isEqualTo("RG");
+    assertThat(scan.stats().rowsInherited).isEqualTo(2);
+
+    Map<String, Long> expected = Map.of("m1", 0L, "m2", 3L, "m3", 0L);
+    for (boolean twoStep : new boolean[] {true, false})
+      assertThat(versions(featureCollection(invoke(reader(located(new GetFeaturesByBBoxEvent<>().withBbox(new BBox(0, 0, 2, 2)),
+          MIXED_TABLE, "v3"), twoStep))))).as("twoStepReads=" + twoStep).isEqualTo(expected);
+    assertThat(versions(featureCollection(invoke(located(new IterateFeaturesEvent<>().withLimit(1000), MIXED_TABLE, "v3")))))
+        .isEqualTo(expected);
+  }
+
+  /**
+   * Shared files whose column statistics were not kept have no bounds of iml_depth: the row-group reader reads them, with the
+   * same versions
+   */
+  @Test
+  void sharedFilesWithoutBoundsAreReadByTheRowGroupReader() throws Exception {
+    String name = TABLE + "_no_stats__b2";
+    Table table = IcebergTestTables.createTable(catalog, id(name));
+    IcebergTestTables.shareFiles(catalog.loadTable(id(TABLE)), "v2", table, false);
+    composite(table, NAMESPACE + "." + TABLE, "v2", "1");
+    IcebergTestTables.upsertAndDelete(table, null, List.of(point("p4", null, 4.5, 4.5, "p4-composite", 3),
+        point("c1", "Road", 1.1, 1.1, "c1", 3)), List.of());
+    IcebergTestTables.tag(table, "v3");
+
+    IcebergTables tables = rowGroupTables();
+    SnapshotFiles files = tables.resolve(new IcebergLocation(NAMESPACE, name, "v3"));
+    long sharedFiles = files.tasks().stream().filter(task -> task.file().lowerBounds() == null
+        || !task.file().lowerBounds().containsKey(files.depthFieldId())).count();
+    assertThat(sharedFiles).isPositive().isLessThan(files.tasks().size());
+    FeatureScan scan = worldScan(tables, files, true);
+    scan.run();
+    assertThat(scan.stats().mixedFiles).isEqualTo(sharedFiles);
+    assertThat(scan.stats().reader).isEqualTo("TS+RG");
+
+    Map<String, Long> withGeometry = new HashMap<>(COMPOSITE_VERSIONS);
+    withGeometry.remove("n1");
+    for (boolean twoStep : new boolean[] {true, false})
+      assertThat(versions(featureCollection(invoke(reader(located(new GetFeaturesByBBoxEvent<>().withBbox(
+          new BBox(-180, -90, 180, 90)), name, "v3"), twoStep))))).as("twoStepReads=" + twoStep).isEqualTo(withGeometry);
+  }
+
+  /**
+   * A row or a file whose iml_depth is above the depth of the table breaks the format, the read fails
+   */
+  @Test
+  void aDepthAboveTheTablesFailsTheRead() throws Exception {
+    for (String table : List.of(ROW_ABOVE_TABLE, FILE_ABOVE_TABLE)) {
+      for (boolean twoStep : new boolean[] {true, false})
+        assertError(invoke(reader(located(new GetFeaturesByBBoxEvent<>().withBbox(new BBox(0, 0, 2, 2)), table, "v1"), twoStep)),
+            XyzError.EXCEPTION);
+      assertError(invoke(located(new IterateFeaturesEvent<>().withLimit(1000), table, "v1")), XyzError.EXCEPTION);
+    }
+  }
+
+  /**
+   * A composite table exported before iml_depth is not read, the Hub reads the version from Postgres
+   */
+  @Test
+  void anOldCompositeTableIsNotImplemented() throws Exception {
+    for (boolean twoStep : new boolean[] {true, false})
+      assertError(invoke(reader(located(new GetFeaturesByBBoxEvent<>().withBbox(new BBox(0, 0, 2, 2)), OLD_COMPOSITE_TABLE, "v1"),
+          twoStep)), XyzError.NOT_IMPLEMENTED);
+    assertError(invoke(located(new IterateFeaturesEvent<>().withLimit(1000), OLD_COMPOSITE_TABLE, "v1")), XyzError.NOT_IMPLEMENTED);
+  }
+
+  /**
+   * Composite properties which break the format: a depth without a base table, a depth other than 1 or 2, or a composite without the
+   * column iml_depth
+   */
+  @ParameterizedTest(name = "baseTable={0} depth={1} layout={2}")
+  @CsvSource(value = {"NULL, 1, CURRENT", "NULL, 0, CURRENT", "base, 0, CURRENT", "base, 3, CURRENT", "base, 01, CURRENT",
+      "base, +1, CURRENT", "base, one, CURRENT", "base, '', CURRENT", "base, 1, LEGACY"}, nullValues = "NULL")
+  void invalidCompositePropertiesFailTheRead(String baseTable, String depth, IcebergTestTables.Layout layout) throws Exception {
+    String name = "invalid_" + UUID.randomUUID().toString().replace("-", "");
+    Table table = IcebergTestTables.createTable(catalog, id(name), layout, Map.of());
+    IcebergTestTables.append(table, null, List.of(point("i1", "Road", 1, 1, "i1")));
+    composite(table, baseTable == null ? null : NAMESPACE + "." + baseTable, baseTable == null ? null : "v1", depth);
+    IcebergTestTables.tag(table, "v1");
+    for (boolean twoStep : new boolean[] {true, false})
+      assertError(invoke(reader(located(new GetFeaturesByBBoxEvent<>().withBbox(new BBox(0, 0, 2, 2)), name, "v1"), twoStep)),
+          XyzError.EXCEPTION);
+    assertError(invoke(located(new IterateFeaturesEvent<>().withLimit(1000), name, "v1")), XyzError.EXCEPTION);
+  }
+
+  private static FeatureScan worldScan(IcebergTables tables, SnapshotFiles files, boolean twoStep) {
+    return new FeatureScan(tables, files).withBudget(new ReadBudget(Long.MAX_VALUE, Long.MAX_VALUE)).withGeometry(WORLD)
+        .withTwoStepReads(twoStep);
   }
 
   /**

@@ -19,6 +19,9 @@
 
 package com.here.xyz.iceberg;
 
+import static com.here.xyz.iceberg.FeatureScan.IML_DEPTH;
+import static com.here.xyz.responses.XyzError.EXCEPTION;
+import static com.here.xyz.responses.XyzError.NOT_IMPLEMENTED;
 import static com.here.xyz.responses.XyzError.TIMEOUT;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
@@ -38,7 +41,9 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -69,6 +74,8 @@ import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.types.Type.TypeID;
+import org.apache.iceberg.types.Types.NestedField;
 import org.apache.iceberg.util.ContentFileUtil;
 import org.apache.iceberg.util.StructLikeSet;
 import org.apache.logging.log4j.LogManager;
@@ -92,6 +99,19 @@ final class IcebergTables {
    * The columns whose statistics are kept in the planned scans, used for pruning files, in addition to the filter columns.
    */
   static final List<String> BBOX_STATS_COLUMNS = List.of("bbox.xmin", "bbox.ymin", "bbox.xmax", "bbox.ymax");
+  /**
+   * The table property of a composite table with the table whose files its seed lists
+   */
+  static final String BASE_TABLE = "here.base.table";
+  /**
+   * The table property of a composite table with its depth in the composite chain, the {@code iml_depth} of its own rows: 1 for a
+   * composite of a base, 2 for a composite of a composite
+   */
+  static final String COMPOSITE_DEPTH = "here.composite.depth";
+  /**
+   * The composite tables without {@link #COMPOSITE_DEPTH} which were logged, so that each is logged once
+   */
+  private static final Set<String> OLD_COMPOSITES = ConcurrentHashMap.newKeySet();
   private static final int TASK_WEIGHT_BYTES = 2048;
   private static final int MAX_MISSING_ENTRIES = 10_000;
   private static final int MAX_ROW_GROUP_SIZE_ENTRIES = 10_000;
@@ -226,13 +246,16 @@ final class IcebergTables {
   }
 
   /**
-   * Resolves the tag of the location to its snapshot and returns the data files of that snapshot.
+   * Resolves the tag of the location to its snapshot and returns the data files of that snapshot, with the depth of the table
+   * (see {@link #depth(Table, Schema)}).
    * Only tags are accepted: the Hub caches the responses of a version as immutable, and a branch can move.
    * A missing table or ref is remembered for {@code missingCacheTtlSeconds}.
    *
    * @throws NotFoundException if the ref does not exist in the table
    * @throws NoSuchTableException if the table does not exist
    * @throws IllegalArgumentException if the ref is a branch
+   * @throws ScanException with NOT_IMPLEMENTED for a composite table exported before {@code iml_depth}, with EXCEPTION for invalid
+   *     composite properties
    */
   SnapshotFiles resolve(IcebergLocation location) {
     TableIdentifier identifier = TableIdentifier.of(Namespace.of(location.namespace().split("\\.")), location.table());
@@ -263,9 +286,50 @@ final class IcebergTables {
     Schema schema = snapshot != null && snapshot.schemaId() != null && table.schemas().containsKey(snapshot.schemaId())
         ? table.schemas().get(snapshot.schemaId())
         : table.schema();
+    int depth = depth(table, schema);
     Table scanTable = table;
-    List<FileScanTask> tasks = scans.get(new ScanKey(identifier, snapshotId), k -> planFiles(scanTable, schema, snapshotId));
-    return new SnapshotFiles(table, schema, snapshotId, tasks);
+    List<FileScanTask> tasks = scans.get(new ScanKey(identifier, snapshotId), k -> planFiles(scanTable, schema, snapshotId, depth));
+    return new SnapshotFiles(table, schema, snapshotId, tasks, depth, depth > 0 ? schema.findField(IML_DEPTH).fieldId() : -1);
+  }
+
+  /**
+   * The depth of a table in the composite chain, which is the {@code iml_depth} of the rows it wrote itself: 0 for a base table
+   * (no {@value #BASE_TABLE} and no {@value #COMPOSITE_DEPTH}), else the value of {@value #COMPOSITE_DEPTH}, 1 or 2. A row of a
+   * composite table with a lower {@code iml_depth} is a feature the composite inherits.
+   *
+   * @param schema The schema of the snapshot
+   * @throws ScanException with NOT_IMPLEMENTED for a composite table exported before {@code iml_depth} (no
+   *     {@value #COMPOSITE_DEPTH}), which is logged once per table. With EXCEPTION, logged as an error, for a
+   *     {@value #COMPOSITE_DEPTH} without {@value #BASE_TABLE} or other than 1 or 2, or a composite without the {@code INT} column
+   *     {@code iml_depth}.
+   */
+  static int depth(Table table, Schema schema) {
+    Map<String, String> properties = table.properties();
+    String baseTable = properties.get(BASE_TABLE), depth = properties.get(COMPOSITE_DEPTH);
+    if (baseTable == null) {
+      if (depth == null)
+        return 0;
+      throw invalid(table, COMPOSITE_DEPTH + " " + depth + " without " + BASE_TABLE);
+    }
+    if (depth == null) {
+      if (OLD_COMPOSITES.add(table.name()))
+        logger.warn("The composite table {} has no {}, it was exported before iml_depth: its reads are not supported until it is "
+            + "re-exported", table.name(), COMPOSITE_DEPTH);
+      throw new ScanException(NOT_IMPLEMENTED, "Reading the composite table " + table.name() + ", which was exported before "
+          + IML_DEPTH + ", is not supported by the Iceberg connector");
+    }
+    if (!depth.equals("1") && !depth.equals("2"))
+      throw invalid(table, COMPOSITE_DEPTH + " " + depth + ", expected 1 or 2");
+    NestedField column = schema.findField(IML_DEPTH);
+    if (column == null || column.type().typeId() != TypeID.INTEGER)
+      throw invalid(table, "the composite table has no INT column " + IML_DEPTH);
+    return Integer.parseInt(depth);
+  }
+
+  private static ScanException invalid(Table table, String problem) {
+    String message = "Invalid Iceberg table " + table.name() + ": " + problem;
+    logger.error(message);
+    return new ScanException(EXCEPTION, message);
   }
 
   private Table loadTable(TableIdentifier identifier, String tableKey) {
@@ -473,8 +537,13 @@ final class IcebergTables {
     return max;
   }
 
-  private List<FileScanTask> planFiles(Table table, Schema schema, long snapshotId) {
-    List<String> statsColumns = Stream.concat(BBOX_STATS_COLUMNS.stream(), key.statsColumns().stream())
+  /**
+   * @param depth The depth of the table: for a composite table, the bounds of {@code iml_depth} are kept, see {@link TwoStepScan}
+   */
+  private List<FileScanTask> planFiles(Table table, Schema schema, long snapshotId, int depth) {
+    List<String> statsColumns = Stream.of(BBOX_STATS_COLUMNS.stream(), key.statsColumns().stream(),
+            depth > 0 ? Stream.of(IML_DEPTH) : Stream.<String>empty())
+        .flatMap(columns -> columns)
         .filter(column -> schema.findField(column) != null).toList();
     List<FileScanTask> tasks = new ArrayList<>();
     try (CloseableIterable<FileScanTask> planned = table.newScan()
@@ -503,8 +572,11 @@ final class IcebergTables {
   /**
    * The data files of a snapshot, sorted by location. The position of a file in the list is stable for the snapshot, so it can be
    * used in page tokens.
+   *
+   * @param depth The depth of the table, see {@link #depth(Table, Schema)}
+   * @param depthFieldId The field id of {@code iml_depth} in a composite table, -1 in a base table
    */
-  record SnapshotFiles(Table table, Schema schema, long snapshotId, List<FileScanTask> tasks) {}
+  record SnapshotFiles(Table table, Schema schema, long snapshotId, List<FileScanTask> tasks, int depth, int depthFieldId) {}
 
   /**
    * The column indexes and offset indexes of a Parquet file.
