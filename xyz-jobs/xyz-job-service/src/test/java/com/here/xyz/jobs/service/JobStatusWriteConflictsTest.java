@@ -311,6 +311,39 @@ public class JobStatusWriteConflictsTest {
   }
 
   @Test
+  public void emrJobRunOfAStepThatIsNotPartOfTheJobIsIgnored() throws Exception {
+    Job job = storeJob(PREFIX + "_emrClone", RUNNING, RUNNING);
+    String stepId = stepIds(job).get(0);
+    //E.g., the job run was cloned in the EMR Serverless console
+    String cloneStepId = stepId + "-clone";
+    AtomicInteger failureLookups = new AtomicInteger();
+
+    for (String emrState : List.of("RUNNING", "FAILED", "SUCCESS"))
+      await(JobAdminApi.updateStepFromEmrJobRun(await(Job.load(job.getId())), cloneStepId, emrJobRunName(job.getId(), cloneStepId),
+          EMR_JOB_RUN_ID, emrState, status -> {
+            failureLookups.incrementAndGet();
+            return Future.succeededFuture(status);
+          }));
+
+    Job storedJob = await(Job.load(job.getId()));
+    assertEquals(0, failureLookups.get());
+    assertEquals(RUNNING, storedJob.getStatus().getState());
+    for (String id : stepIds(storedJob))
+      assertEquals(RUNNING, storedJob.getStepById(id).getStatus().getState());
+  }
+
+  @Test
+  public void emrJobRunOfAStepOfTheJobUpdatesTheStep() throws Exception {
+    Job job = storeJob(PREFIX + "_emrStep", RUNNING, RUNNING);
+    String stepId = stepIds(job).get(0);
+
+    await(JobAdminApi.updateStepFromEmrJobRun(await(Job.load(job.getId())), stepId, emrJobRunName(job.getId(), stepId),
+        EMR_JOB_RUN_ID, "SUCCESS", Future::succeededFuture));
+
+    assertEquals(SUCCEEDED, await(Job.load(job.getId())).getStepById(stepId).getStatus().getState());
+  }
+
+  @Test
   public void resumedStepOfARetryableFailureIsExecutedAgain() throws Exception {
     Job failedJob = failFirstStepAfterOthersSucceeded(PREFIX + "_resume", true);
     List<String> stepIds = stepIds(failedJob);
