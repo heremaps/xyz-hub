@@ -36,7 +36,6 @@ import static io.vertx.core.http.HttpMethod.PUT;
 
 import com.google.common.base.Strings;
 import com.here.xyz.models.hub.jwt.JWTPayload;
-import io.vertx.core.MultiMap;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServerResponse;
 import io.vertx.core.http.impl.Http2ServerResponse;
@@ -102,14 +101,23 @@ public class LogUtil {
     return buf.toString().trim();
   }
 
-  private static void appendHeaders(MultiMap headers, StringBuilder buf) {
-    for (Map.Entry<String, String> header : headers) {
-      if (!skipLoggingHeaders.contains(header.getKey())) {
-        buf.append(header.getKey());
-        buf.append(" : ");
-        buf.append(header.getValue());
-        buf.append('\n');
+  static void appendHeaders(Iterable<Map.Entry<String, String>> headers, StringBuilder buf) {
+    try {
+      for (Map.Entry<String, String> header : headers) {
+        if (!skipLoggingHeaders.contains(header.getKey())) {
+          buf.append(header.getKey());
+          buf.append(" : ");
+          buf.append(header.getValue());
+          buf.append('\n');
+        }
       }
+    }
+    catch (RuntimeException e) {
+      /*
+      The headers of a response can be changed while they are iterated here (Vert.x' HeadersMultiMap then fails with a
+      NullPointerException). The response was sent already, so logging it must not fail and turn it into an error.
+       */
+      buf.append("(Headers could not be read: ").append(e).append(")\n");
     }
   }
 

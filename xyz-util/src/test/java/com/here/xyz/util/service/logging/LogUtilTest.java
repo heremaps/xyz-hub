@@ -19,10 +19,16 @@
 package com.here.xyz.util.service.logging;
 
 import static com.here.xyz.util.service.logging.LogUtil.MAX_STREAM_ID_LENGTH;
+import static com.here.xyz.util.service.logging.LogUtil.appendHeaders;
 import static com.here.xyz.util.service.logging.LogUtil.sanitizeStreamId;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.vertx.core.MultiMap;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.Map.Entry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -60,5 +66,38 @@ public class LogUtilTest {
   public void emptyStreamIdIsNull() {
     assertNull(sanitizeStreamId(null));
     assertNull(sanitizeStreamId(""));
+  }
+
+  @Test
+  public void headersAreAppended() {
+    StringBuilder buf = new StringBuilder();
+    appendHeaders(MultiMap.caseInsensitiveMultiMap().add("Stream-Id", "abc").add("X-Forwarded-For", "1.2.3.4"), buf);
+    assertEquals("Stream-Id : abc\n", buf.toString());
+  }
+
+  @Test
+  public void headersThatFailWhileIteratedDoNotFailTheLogEntry() {
+    //Like Vert.x' HeadersMultiMap if the headers are changed while they are iterated
+    Iterable<Entry<String, String>> failingHeaders = () -> new Iterator<>() {
+      private boolean first = true;
+
+      @Override
+      public boolean hasNext() {
+        return true;
+      }
+
+      @Override
+      public Entry<String, String> next() {
+        if (first) {
+          first = false;
+          return Map.entry("Stream-Id", "abc");
+        }
+        throw new NullPointerException("Cannot read field \"key\" because \"this.val$next\" is null");
+      }
+    };
+
+    StringBuilder buf = new StringBuilder();
+    appendHeaders(failingHeaders, buf);
+    assertTrue(buf.toString().startsWith("Stream-Id : abc\n(Headers could not be read: java.lang.NullPointerException"), buf.toString());
   }
 }
