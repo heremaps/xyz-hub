@@ -54,13 +54,28 @@ jobs:
         id: buildx
         with:
           use: false
-      #Gives the run steps the cache access that the docker build actions get on their own
-      - uses: crazy-max/ghaction-github-runtime@v3
+      #The gha cache backend needs the cache credentials, which the runner passes to actions but not to run steps. They
+      #become masked outputs of this step and go into the env of the build step only, so no other step (e.g. the tests)
+      #gets the runtime token.
+      - name: Read the cache credentials
+        id: runtime
+        uses: actions/github-script@v9
+        with:
+          script: |
+            core.setSecret(process.env.ACTIONS_RUNTIME_TOKEN);
+            for (const name of ['ACTIONS_RUNTIME_TOKEN', 'ACTIONS_CACHE_URL', 'ACTIONS_RESULTS_URL', 'ACTIONS_CACHE_SERVICE_V2'])
+              core.setOutput(name, process.env[name] || '');
       - name: Start the build of the postgres image
         env:
+          ACTIONS_RUNTIME_TOKEN: ${{ steps.runtime.outputs.ACTIONS_RUNTIME_TOKEN }}
+          ACTIONS_CACHE_URL: ${{ steps.runtime.outputs.ACTIONS_CACHE_URL }}
+          ACTIONS_RESULTS_URL: ${{ steps.runtime.outputs.ACTIONS_RESULTS_URL }}
+          ACTIONS_CACHE_SERVICE_V2: ${{ steps.runtime.outputs.ACTIONS_CACHE_SERVICE_V2 }}
           BUILDER: ${{ steps.buildx.outputs.name }}
           CACHE_TO: ${{ github.event_name != 'pull_request' && matrix.name == 'hub' && 'type=gha,scope=xyz-postgres,mode=max,ignore-error=true' || '' }}
         run: |
+          #Variables the runner doesn't set are unset, not empty, so that buildx falls back to the others
+          for name in ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_CACHE_SERVICE_V2; do [ -n "${!name}" ] || unset "$name"; done
           cache_to=()
           if [ -n "$CACHE_TO" ]; then cache_to=(--cache-to "$CACHE_TO"); fi
           #set +e, so a failed build still writes its status for the wait step. No output on the step's stdout, so the
