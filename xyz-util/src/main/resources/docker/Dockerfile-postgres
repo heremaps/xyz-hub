@@ -23,10 +23,11 @@ RUN apt-get update && \
     install -m 644 /tmp/aws-s3/aws_s3.control /tmp/aws-s3/aws_s3--*.sql /usr/share/postgresql/17/extension/ && \
     apt-get -y purge git make && apt-get -y autoremove --purge && \
     rm -rf /tmp/aws-s3 /var/lib/apt/lists/*
-#One-time database setup, persisted in the data dir together with the database
+#One-time database setup, persisted in the data dir together with the database. ro_user is the replica user of the test
+#connectors: read access to all data, no superuser.
 RUN printf '%s\n' \
       '#!/bin/sh -e' \
-      "psql -a -d postgres -U postgres -c \"DROP USER IF EXISTS ro_user;CREATE USER ro_user WITH SUPERUSER ENCRYPTED PASSWORD 'password';GRANT pg_read_all_data TO ro_user;GRANT pg_write_server_files TO ro_user;\" > /dev/null" \
+      "psql -a -d postgres -U postgres -c \"DROP USER IF EXISTS ro_user;CREATE USER ro_user WITH ENCRYPTED PASSWORD 'password';GRANT pg_read_all_data TO ro_user;GRANT pg_write_server_files TO ro_user;\" > /dev/null" \
       "psql -a -d postgres -U postgres -c \"DROP DATABASE IF EXISTS postgres_db2;\" > /dev/null" \
       "psql -a -d postgres -U postgres -c \"CREATE DATABASE postgres_db2;\" > /dev/null" \
       > /docker-entrypoint-initdb.d/cfg_s3_dummy.sh && \
