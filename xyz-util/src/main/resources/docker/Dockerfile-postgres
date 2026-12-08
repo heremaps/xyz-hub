@@ -8,6 +8,10 @@ FROM sibedge/postgres-plv8:17.6-3.2.4-bookworm@sha256:54b5ae2e58c506b448ad4e6559
 FROM postgres:17-trixie
 ENV POSTGRES_PASSWORD=password
 ENV PGPASSWORD=password
+#Password authentication for TCP connections from inside the container as well (initdb's default for them is trust), like on
+#RDS: dblink connections of non-superusers (asyncify as ro_user) to localhost must use the password. The init scripts and
+#pg_isready connect through the Unix socket, which stays trusted.
+ENV POSTGRES_INITDB_ARGS="--auth-host=scram-sha-256"
 COPY --from=plv8 /opt/bitnami/postgresql/lib/plv8-3.2.4.so /usr/lib/postgresql/17/lib/
 COPY --from=plv8 /opt/bitnami/postgresql/share/extension/plv8.control /opt/bitnami/postgresql/share/extension/plv8--*.sql \
      /usr/share/postgresql/17/extension/
