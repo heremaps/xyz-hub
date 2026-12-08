@@ -1,50 +1,28 @@
-FROM sibedge/postgres-plv8:17.1-3.2.3-bookworm
+#plv8 isn't packaged by PGDG, so it is copied from a plv8 build for an older PostgreSQL 17 minor version: a module built for an
+#older minor version runs on a newer server, not the other way round. Third-party image, so pinned by digest.
+FROM sibedge/postgres-plv8:17.6-3.2.4-bookworm@sha256:54b5ae2e58c506b448ad4e6559c23f483eb89872cfdf927a4d0b30d0d7536778 AS plv8
 
+#The server and the PostGIS, h3 and plpython3 modules all come from the PostgreSQL project's packages (PGDG), so their
+#versions always match and the server is never older than its modules. Not pinned by digest, so that rebuilds get the
+#newest PostgreSQL 17 minor version and Debian security updates.
+FROM postgres:17-trixie
 ENV POSTGRES_PASSWORD=password
 ENV PGPASSWORD=password
-
-USER root
-
-#The PostgreSQL modules from trixie must not be newer than the server of the base image (17.1): e.g. plpython3 17.12 needs
-#symbols which the 17.1 server doesn't have (heap_datum_check). So trixie is frozen to a snapshot with PostgreSQL 17.11.
-RUN echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261120T000000Z trixie main" >> /etc/apt/sources.list
-
+COPY --from=plv8 /opt/bitnami/postgresql/lib/plv8-3.2.4.so /usr/lib/postgresql/17/lib/
+COPY --from=plv8 /opt/bitnami/postgresql/share/extension/plv8.control /opt/bitnami/postgresql/share/extension/plv8--*.sql \
+     /usr/share/postgresql/17/extension/
+#The AWS RDS S3 extension mock "chimpler" (aws_s3, a plpython3u extension using boto3), pinned to the commit of tag v.1.0.9.
+#The build-only packages are removed again in the same layer.
+ARG AWS_S3_MOCK_COMMIT=9eea2415690bd62970a4247b40b4f6fceecac35c
 RUN apt-get update && \
-    apt-get -y install postgresql-17-postgis-3 postgresql-17-h3 postgresql-plpython3-17=17.11-0+deb13u1 git python3-boto3 make
-
-##following mappings are due to overall test state of pg.v17 for modules and assumend to be not needed when stable
-RUN for file in /usr/share/postgresql/17/extension/plpython3*; do ln -sf $file /opt/bitnami/postgresql/share/extension/$(basename "$file"); done
-RUN for file in /usr/lib/postgresql/17/lib/plpython3*; do ln -sf $file /opt/bitnami/postgresql/lib/$(basename "$file"); done
-RUN for file in /usr/share/postgresql/17/extension/h3*; do ln -sf $file /opt/bitnami/postgresql/share/extension/$(basename "$file"); done
-RUN for file in /usr/lib/postgresql/17/lib/h3*; do ln -sf $file /opt/bitnami/postgresql/lib/$(basename "$file"); done
-
-
-WORKDIR /home/1001
-#Clone forked AWS RDS S3-Extension mock called "chimpler"
-RUN git clone https://github.com/mchrza/postgres-aws-s3.git --branch v.1.0.9 .
-RUN make install
-
-
-ARG PGCONFDIR=/opt/bitnami/postgresql/conf/conf.d
-
-#Settings needed on every start (mocked aws settings, increased log level). Written at build time into the include dir
-#of postgresql.conf (include_dir = 'conf.d'), because /docker-entrypoint-initdb.d only runs on the first initialization
-#of /bitnami/postgresql, while /opt/bitnami/postgresql/conf is fresh in every new container.
-RUN mkdir -p $PGCONFDIR && \
-    printf '%s\n' \
-      "aws_s3.endpoint_url = 'http://localstack:4566'" \
-      "aws_s3.access_key_id = 'localstack'" \
-      "aws_s3.secret_access_key = 'localstack'" \
-      > $PGCONFDIR/aws_s3.conf && \
-    printf '%s\n' \
-      "log_min_messages = info" \
-      "log_min_error_statement = info" \
-      "log_statement = 'all'" \
-      > $PGCONFDIR/logging.conf
-#Every warm lambda container of the step tests keeps a connection pool per connector it uses, and the running task queries
-#add their dblink connections. The default of 100 is not enough for a full run of the job step tests.
-RUN printf '%s\n' "max_connections = 200" > $PGCONFDIR/connections.conf
-
+    apt-get -y upgrade && \
+    apt-get -y install --no-install-recommends postgresql-17-postgis-3 postgresql-17-h3 postgresql-plpython3-17 python3-boto3 && \
+    apt-get -y install --no-install-recommends ca-certificates git make && \
+    git clone https://github.com/mchrza/postgres-aws-s3.git /tmp/aws-s3 && \
+    git -C /tmp/aws-s3 checkout -q $AWS_S3_MOCK_COMMIT && \
+    install -m 644 /tmp/aws-s3/aws_s3.control /tmp/aws-s3/aws_s3--*.sql /usr/share/postgresql/17/extension/ && \
+    apt-get -y purge git make && apt-get -y autoremove --purge && \
+    rm -rf /tmp/aws-s3 /var/lib/apt/lists/*
 #One-time database setup, persisted in the data dir together with the database
 RUN printf '%s\n' \
       '#!/bin/sh -e' \
@@ -53,3 +31,17 @@ RUN printf '%s\n' \
       "psql -a -d postgres -U postgres -c \"CREATE DATABASE postgres_db2;\" > /dev/null" \
       > /docker-entrypoint-initdb.d/cfg_s3_dummy.sh && \
     chmod 755 /docker-entrypoint-initdb.d/cfg_s3_dummy.sh
+#Run as the postgres user, so the entrypoint doesn't need gosu to drop root, and remove gosu with its findings.
+RUN rm /usr/local/bin/gosu
+USER postgres
+#Settings needed on every start, as server options instead of postgresql.conf, which initdb creates in the data dir only on
+#the first start: the mocked aws settings, the increased log level, and more connections, because every warm lambda container
+#of the step tests keeps a connection pool per connector it uses, and the running task queries add their dblink connections.
+CMD ["postgres", \
+     "-c", "max_connections=200", \
+     "-c", "aws_s3.endpoint_url=http://localstack:4566", \
+     "-c", "aws_s3.access_key_id=localstack", \
+     "-c", "aws_s3.secret_access_key=localstack", \
+     "-c", "log_min_messages=info", \
+     "-c", "log_min_error_statement=info", \
+     "-c", "log_statement=all"]
