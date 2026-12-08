@@ -47,12 +47,30 @@ jobs:
           sudo echo "127.0.0.1 dynamodb postgres.local postgres postgres.replica" | sudo tee -a /etc/hosts
       - name: Build the service jars
         run: mvn clean install -DskipTests=true
+      #The postgres image is built with its layers in the GitHub Actions cache, so a run only rebuilds the layers
+      #from the first changed line of the Dockerfile on. Only the hub slice writes the cache, so the slices don't race
+      #for it, and not in pull requests, which read the cache of master.
+      #The builder serves only this step (use: false), so the compose builds below keep the default builder
+      - uses: docker/setup-buildx-action@v3
+        id: buildx
+        with:
+          use: false
+      - name: Build the postgres image
+        uses: docker/build-push-action@v6
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: .
+          file: xyz-util/src/main/resources/docker/Dockerfile-postgres
+          tags: xyz-postgres
+          load: true
+          cache-from: type=gha,scope=xyz-postgres
+          cache-to: ${{ github.event_name != 'pull_request' && matrix.name == 'hub' && 'type=gha,scope=xyz-postgres,mode=max' || '' }}
       #Only the services the tests talk to are started. The swagger, dynamodb-admin and s3-explorer
       #containers of the compose file are user interfaces that no test addresses, so naming the
       #services here leaves them and the image build of the s3 explorer out.
       - name: Start the XYZ Hub stack
         run: |
-          docker compose -f docker-compose-dynamodb.yml build postgres xyz-hub xyz-job-service
+          docker compose -f docker-compose-dynamodb.yml build xyz-hub xyz-job-service
           docker compose -f docker-compose-dynamodb.yml up --detach --no-build xyz-job-service
       - name: Deploy StepLambda for Job API
         run: ./xyz-jobs/xyz-job-steps/src/main/bash/deployLocalLambda.sh
