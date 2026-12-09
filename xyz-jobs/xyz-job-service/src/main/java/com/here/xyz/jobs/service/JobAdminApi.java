@@ -59,6 +59,7 @@ import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import software.amazon.awssdk.services.emrserverless.model.GetJobRunRequest;
 import software.amazon.awssdk.services.emrserverless.model.JobRun;
 
@@ -546,26 +547,41 @@ public class JobAdminApi extends JobApiBase {
       String stepId = globalStepIdParts[1];
 
       loadJob(jobId)
-          .compose(job -> {
-            State newStepState = switch (emrJobStatus) {
-              case "RUNNING" -> RUNNING;
-              case "SUCCESS" -> SUCCEEDED;
-              case "CANCELLING" -> CANCELLING;
-              case "CANCELLED" -> CANCELLED;
-              case "FAILED" -> FAILED;
-              default -> null;
-            };
-
-            RuntimeInfo status = new RuntimeInfo().withState(newStepState);
-            Future<RuntimeInfo> statusFuture = newStepState == FAILED
-                ? populateEmrErrorInformation(emrApplicationId, emrJobName, emrJobRunId, status)
-                : Future.succeededFuture(status);
-            return statusFuture.compose(resolvedStatus -> job.updateStepStatus(stepId, resolvedStatus, false));
-          })
+          .compose(job -> updateStepFromEmrJobRun(job, stepId, emrJobName, emrJobRunId, emrJobStatus,
+              status -> populateEmrErrorInformation(emrApplicationId, emrJobName, emrJobRunId, status)))
           .onFailure(t -> logger.error("[{}] Error updating status information for step.", globalStepId, t));
     }
     else
       logger.error("The EMR job {} - {} is not associated with a step", emrJobName, emrJobRunId);
+  }
+
+  /**
+   * Updates the step of an EMR job run with the state of the job run.
+   * An EMR job run that was not started by the job's state machine, e.g., one that was cloned in the EMR Serverless console
+   * (name {@code step:<jobId>.<stepId>-clone}), names a step that is not part of the job. Its state is ignored.
+   *
+   * @param withFailureInformation Adds the error information of a failed job run to the step's status
+   */
+  static Future<Void> updateStepFromEmrJobRun(Job job, String stepId, String emrJobName, String emrJobRunId, String emrJobStatus,
+      Function<RuntimeInfo, Future<RuntimeInfo>> withFailureInformation) {
+    if (job.getStepById(stepId) == null) {
+      logger.warn("[{}] Ignoring the state {} of EMR job run {} ({}), as the job has no step {}.", job.getId(), emrJobStatus,
+          emrJobRunId, emrJobName, stepId);
+      return Future.succeededFuture();
+    }
+
+    State newStepState = switch (emrJobStatus) {
+      case "RUNNING" -> RUNNING;
+      case "SUCCESS" -> SUCCEEDED;
+      case "CANCELLING" -> CANCELLING;
+      case "CANCELLED" -> CANCELLED;
+      case "FAILED" -> FAILED;
+      default -> null;
+    };
+
+    RuntimeInfo status = new RuntimeInfo().withState(newStepState);
+    Future<RuntimeInfo> statusFuture = newStepState == FAILED ? withFailureInformation.apply(status) : Future.succeededFuture(status);
+    return statusFuture.compose(resolvedStatus -> job.updateStepStatus(stepId, resolvedStatus, false));
   }
 
   private Future<RuntimeInfo> populateEmrErrorInformation(String emrApplicationId, String emrJobName, String emrJobRunId, RuntimeInfo status) {
