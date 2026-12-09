@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017-2025 HERE Europe B.V.
+ * Copyright (C) 2017-2026 HERE Europe B.V.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -198,11 +198,13 @@ public abstract class SpaceConfigClient implements Initializable {
   }
 
   /**
-   * Sets {@code active} of a stored space to false. Touches no other attribute of the space.
+   * Sets {@code active} of a stored space to false in one conditional operation of the store. The operation touches no other
+   * attribute of the space, also not {@code updatedAt}, and never creates a space, e.g. an extension that was deleted in parallel
+   * to the deletion of its base.
    *
    * @param marker The log marker
    * @param spaceId The ID of the space
-   * @return true if the space was deactivated, false if it does not exist (anymore). A space that does not exist is never stored.
+   * @return true if the space was deactivated, false if it does not exist (anymore)
    */
   public Future<Boolean> deactivate(Marker marker, String spaceId) {
     return deactivateSpace(marker, spaceId)
@@ -212,7 +214,7 @@ public abstract class SpaceConfigClient implements Initializable {
             logger.info(marker, "space[{}]: Deactivated", spaceId);
           }
           else
-            logger.info(marker, "space[{}]: Not deactivated, the space does not exist", spaceId);
+            logger.info(marker, "space[{}]: Not deactivated, the space does not exist (anymore)", spaceId);
         })
         .onFailure(t -> logger.error(marker, "space[{}]: Failed deactivating the space", spaceId, t));
   }
@@ -252,14 +254,10 @@ public abstract class SpaceConfigClient implements Initializable {
   protected abstract Future<ClearResult> clearLazyTableFlag(Marker marker, String spaceId, String connectorId, String tableName);
 
   /**
-   * See {@link #deactivate(Marker, String)}. This default loads the space from the store and stores it again, so a space deleted
-   * between the two calls can still come back. Stores that support conditional updates override it with one operation.
+   * Sets {@code active} to false in one conditional operation of the store, never by storing a loaded configuration. See
+   * {@link #deactivate(Marker, String)} for the result.
    */
-  protected Future<Boolean> deactivateSpace(Marker marker, String spaceId) {
-    return getSpace(marker, spaceId)
-        .compose(space -> space == null ? Future.succeededFuture(false)
-            : storeSpace(marker, (Space) space.withActive(false)).map(true));
-  }
+  protected abstract Future<Boolean> deactivateSpace(Marker marker, String spaceId);
 
   public void invalidateCache(String spaceId) {
     cache.remove(spaceId);

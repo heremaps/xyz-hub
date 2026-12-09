@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017-2025 HERE Europe B.V.
+ * Copyright (C) 2017-2026 HERE Europe B.V.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -261,9 +261,7 @@ public class DynamoSpaceConfigClient extends SpaceConfigClient {
         return true;
       }
       catch (ConditionalCheckFailedException e) {
-        //The space was deleted after it was listed, e.g. by a parallel deletion; updating it would re-create it
-        logger.warn(marker, "space[{}]: Skipped the deactivation, the space no longer exists in table {}", spaceId,
-            spaces.getTableName());
+        //The space does not exist (anymore), e.g. it was deleted in parallel after it was listed
         return false;
       }
     });

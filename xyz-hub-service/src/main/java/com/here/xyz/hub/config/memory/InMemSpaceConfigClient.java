@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017-2023 HERE Europe B.V.
+ * Copyright (C) 2017-2026 HERE Europe B.V.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,6 +22,8 @@ package com.here.xyz.hub.config.memory;
 import static com.here.xyz.models.hub.Space.LAZY_TABLE;
 import static com.here.xyz.models.hub.Space.TABLE_NAME;
 
+import com.here.xyz.XyzSerializable;
+import com.here.xyz.XyzSerializable.Static;
 import com.here.xyz.events.PropertiesQuery;
 import com.here.xyz.events.PropertyQuery.QueryOperation;
 import com.here.xyz.hub.config.SpaceConfigClient;
@@ -77,6 +79,17 @@ public class InMemSpaceConfigClient extends SpaceConfigClient {
       return space.copyWithoutLazyTable();
     });
     return Future.succeededFuture(result.get());
+  }
+
+  @Override
+  protected Future<Boolean> deactivateSpace(Marker marker, String spaceId) {
+    //The stored object may be shared by callers, so it is replaced by a copy rather than mutated
+    Space deactivated = spaceMap.computeIfPresent(spaceId, (id, space) -> {
+      Map<String, Object> spaceData = XyzSerializable.toMap(space, Static.class);
+      spaceData.put("active", false);
+      return XyzSerializable.fromMap(spaceData, Space.class);
+    });
+    return Future.succeededFuture(deactivated != null);
   }
 
   private static boolean storageMatches(Space space, String connectorId, String tableName) {
