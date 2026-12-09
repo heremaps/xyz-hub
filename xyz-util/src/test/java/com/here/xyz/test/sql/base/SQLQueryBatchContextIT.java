@@ -79,14 +79,15 @@ public class SQLQueryBatchContextIT extends SQLITBase {
 
   @Test
   public void mixedEntriesWithAndWithoutContext() throws SQLException {
+    //The entries without a context read the context too, so they would see "second" or "sixth" if it were not reset
     int[] results = SQLQuery.batchOf(
-        insertConstant(1, 1),
+        insert(1, 1),
         insert(2, 1).withContext(Map.of("name", "second")),
-        insertConstant(3, 1),
-        insertConstant(4, 1),
+        insert(3, 1),
+        insert(4, 1),
         insert(5, 1).withContext(Map.of("name", "fifth")),
         insert(6, 1).withContext(Map.of("name", "sixth")),
-        insertConstant(7, 1)
+        insert(7, 1)
     ).writeBatch(dsp);
 
     assertArrayEquals(new int[] {0, 1, 1, 1, 1, 1, 1, 1}, results);
@@ -96,7 +97,7 @@ public class SQLQueryBatchContextIT extends SQLITBase {
   @Test
   public void firstQueryOfTheBatchRunsWithItsOwnContext() throws SQLException {
     SQLQuery batch = insert(1, 2).withContext(Map.of("name", "first"));
-    batch.addBatch(insertConstant(2, 1));
+    batch.addBatch(insert(2, 1));
     batch.addBatch(insert(3, 3).withContext(Map.of("name", "third")));
 
     assertArrayEquals(new int[] {2, 1, 3}, batch.writeBatch(dsp));
@@ -133,7 +134,9 @@ public class SQLQueryBatchContextIT extends SQLITBase {
         insertConstant(5, 1)
     );
 
-    assertThrows(SQLException.class, () -> batch.writeBatch(dsp));
+    //The division by zero, not e.g. a rejected batch entry
+    SQLException e = assertThrows(SQLException.class, () -> batch.writeBatch(dsp));
+    assertEquals("22012", e.getSQLState());
     assertEquals(List.of(), rows());
 
     //The connection pool must still provide usable connections after the rollback
@@ -142,10 +145,10 @@ public class SQLQueryBatchContextIT extends SQLITBase {
   }
 
   /**
-   * Inserts rowCount rows with the value of the context field "name".
+   * Inserts rowCount rows with the value of the context field "name", or "none" if there is no such field.
    */
   private SQLQuery insert(int entry, int rowCount) {
-    return new SQLQuery("INSERT INTO ${tableName} SELECT ${{entry}}, context()->>'name' FROM generate_series(1, ${{rowCount}})")
+    return new SQLQuery("INSERT INTO ${tableName} SELECT ${{entry}}, coalesce(context()->>'name', 'none') FROM generate_series(1, ${{rowCount}})")
         .withVariable("tableName", getDefaultTmpTableName())
         .withQueryFragment("entry", "" + entry)
         .withQueryFragment("rowCount", "" + rowCount);

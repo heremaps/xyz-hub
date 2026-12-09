@@ -103,6 +103,9 @@ public class SQLQuery {
   private List<SQLQuery> queryBatch;
   //The statement that sets the context of a batch entry; it runs as a batch entry of its own right before the entry
   private String batchContextStatement;
+  //Runs before a batch entry without a context, if other entries of the batch have one. Reading the empty context gives the
+  //same results as reading no context at all: context() returns '{}' and context(key) returns NULL.
+  private static final String RESET_BATCH_CONTEXT_STATEMENT = "SELECT context('{}'::JSONB)";
 
   private SQLQuery() {} //Only added as workaround for an issue with Jackson's Include.NON_DEFAULT setting
 
@@ -351,6 +354,11 @@ public class SQLQuery {
     return batchParameters;
   }
 
+  /**
+   * NOTE: On a batch, the text of an entry doesn't contain the entry's context, only {@link #writeBatch(DataSourceProvider)}
+   * runs it, as a statement of its own. Code that executes the texts of the batch entries itself (e.g. with
+   * {@link Statement#addBatch(String)}) silently drops their contexts.
+   */
   public SQLQuery substitute() {
     substitute(!isBatch(), isBatch());
     if (isBatch())
@@ -839,7 +847,8 @@ public class SQLQuery {
   /**
    * A batch entry must be a single statement: pgjdbc 42.7.13 and later reject several statements in Statement.addBatch().
    * So the context of a batch entry is set by a statement of its own, which runs right before the entry.
-   * context(JSONB) sets a session setting, so it applies to the following entry of the same batch.
+   * context(JSONB) sets a session setting, so it would also apply to the entries after it; writeBatch() resets it before the
+   * entries without a context.
    */
   private void prepareBatchContextStatement() {
     batchContextStatement = context == null ? null : new SQLQuery("SELECT context(#{context}::JSONB)")
@@ -1120,8 +1129,13 @@ public class SQLQuery {
    * NOTE: This method will throw a {@link RuntimeException} if it is executed on a query which is not a batch.
    * If a query is actually a batch of queries can be checked using the {@link #isBatch()} method.
    *
+   * The context of a batch entry runs as a statement of its own right before the entry. If any entry has a context, the entries
+   * without one get a statement that resets the context. The returned results leave these statements out.
+   * If the batch fails, the {@link java.sql.BatchUpdateException} does not: its update counts and pgjdbc's "Batch entry N"
+   * in its message count the context statements as well, so they don't match the positions of the queries in the batch.
+   *
    * @param dataSourceProvider The data source provider depicting the target database to execute the query
-   * @return An array of update results (e.g. row counts)
+   * @return An array of update results (e.g. row counts), one per query of the batch
    * @throws SQLException
    */
   public int[] writeBatch(DataSourceProvider dataSourceProvider) throws SQLException {
@@ -1241,11 +1255,27 @@ public class SQLQuery {
 
         List<SQLQuery> queries = batchQueries();
         List<List<Object>> params = batchParameters();
+        //The index of each query's result in the results of the batch, which also contain those of the context statements
+        int[] resultIndexes = new int[queries.size()];
         try (Statement stmt = connection.createStatement()) {
-          for (SQLQuery query : queries) {
-            if (query.batchContextStatement != null)
-              stmt.addBatch(query.batchContextStatement);
+          int statementCount = 0;
+          /*
+          The context is a session setting, so an entry without a context would otherwise see the one of a previous entry, or one
+          that an earlier query left on the pooled connection. Batches without any context run unchanged.
+           */
+          boolean mayHoldContext = queries.stream().anyMatch(query -> query.batchContextStatement != null);
+          for (int q = 0; q < queries.size(); q++) {
+            SQLQuery query = queries.get(q);
+            String contextStatement = query.batchContextStatement;
+            if (contextStatement == null && mayHoldContext)
+              contextStatement = RESET_BATCH_CONTEXT_STATEMENT;
+            mayHoldContext = query.batchContextStatement != null;
+            if (contextStatement != null) {
+              stmt.addBatch(contextStatement);
+              statementCount++;
+            }
             stmt.addBatch(query.text()); //TODO: Use parameters
+            resultIndexes[q] = statementCount++;
           }
 
           if (executionContext.remainingQueryTimeout > 0)
@@ -1253,7 +1283,7 @@ public class SQLQuery {
 
           int[] batchResult = stmt.executeBatch();
           connection.commit();
-          return queryResults(queries, batchResult);
+          return queryResults(resultIndexes, batchResult);
         }
       }
       catch (SQLException e) {
@@ -1270,14 +1300,10 @@ public class SQLQuery {
   /**
    * Leaves out the results of the context statements, so that there is one result per query of the batch.
    */
-  private static int[] queryResults(List<SQLQuery> queries, int[] batchResult) {
-    int[] results = new int[queries.size()];
-    int i = 0;
-    for (int q = 0; q < queries.size(); q++) {
-      if (queries.get(q).batchContextStatement != null)
-        i++;
-      results[q] = batchResult[i++];
-    }
+  private static int[] queryResults(int[] resultIndexes, int[] batchResult) {
+    int[] results = new int[resultIndexes.length];
+    for (int q = 0; q < resultIndexes.length; q++)
+      results[q] = batchResult[resultIndexes[q]];
     return results;
   }
 
