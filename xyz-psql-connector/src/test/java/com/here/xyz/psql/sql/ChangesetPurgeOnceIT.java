@@ -81,7 +81,8 @@ public class ChangesetPurgeOnceIT extends QueryTestBase {
     //A purge that still runs would block the drop of the table
     try (DataSourceProvider dsp = getDataSourceProvider(); Connection connection = dsp.getWriter().getConnection()) {
       for (String table : TABLES)
-        awaitCondition(() -> countPurgeSessions(connection, table) == 0);
+        assertTrue(awaitCondition(() -> countPurgeSessions(connection, table) == 0),
+            "The purge sessions of " + table + " must end within " + AWAIT_TIMEOUT_MILLIS + " ms");
     }
   }
 

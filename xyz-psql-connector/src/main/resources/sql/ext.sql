@@ -2236,8 +2236,10 @@ LANGUAGE plpgsql VOLATILE;
 --   all rows of a write share its version, so without the guard a write of N features started N sessions, which all waited
 --   for the lock of the write on the table and then purged the same table. A transaction-local guard would not cover the
 --   non-transactional ModifyFeatures path, which commits every row on its own.
--- * A guard left on a pooled connection only skips a later purge with the same minVersion, which has nothing left to delete:
---   a later write sets next_version to its own version, which is greater than minVersion.
+-- * A guard left on a pooled connection only skips a later purge with the same minVersion, which has nothing left to delete
+--   once the first purge completed: a later write sets next_version to its own version, which is greater than minVersion.
+--   If the first purge failed, this session does not retry it while minVersion stays the same (e.g. pinned by a tag). The
+--   other sessions of the pool still do, at the next purge version they write.
 CREATE OR REPLACE FUNCTION xyz_delete_changesets_async(schema TEXT, tableName TEXT, partitionSize BIGINT, minVersion BIGINT, pw TEXT)
     RETURNS VOID AS
 $BODY$
