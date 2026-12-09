@@ -627,7 +627,7 @@ public class TaskedImportStepTest extends StepTest {
       runStatements(
               "DROP TRIGGER IF EXISTS insertTrigger ON public.\"" + rootTable + "\"",
               "DELETE FROM public.\"" + rootTable + "\"",
-              "UPDATE public.\"" + jobTable + "\" SET finalized = false, task_output = NULL");
+              "UPDATE public.\"" + jobTable + "\" SET finalized = false, task_output = NULL, committed_output = NULL");
       Assertions.assertNull(loadImportTriggerDefinition(rootTable));
 
       //Resume
