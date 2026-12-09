@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017-2023 HERE Europe B.V.
+ * Copyright (C) 2017-2026 HERE Europe B.V.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -140,6 +140,21 @@ public class JDBCSpaceConfigClient extends SpaceConfigClient {
     if (tableName != null)
       query.withNamedParameter("table", tableName);
     return query;
+  }
+
+  @Override
+  protected Future<Boolean> deactivateSpace(Marker marker, String spaceId) {
+    return client.write(withTable(buildDeactivateQuery(spaceId))).map(changedRows -> changedRows > 0);
+  }
+
+  /**
+   * The statement that sets {@code active} of a space to false. It changes one row if the space exists and never inserts one,
+   * e.g. for an extension deleted in parallel to the deletion of its base. The variables {@code schema} and {@code table} are not
+   * set.
+   */
+  public static SQLQuery buildDeactivateQuery(String spaceId) {
+    return new SQLQuery("UPDATE ${schema}.${table} SET config = jsonb_set(config, '{active}', 'false') WHERE id = #{spaceId}")
+        .withNamedParameter("spaceId", spaceId);
   }
 
   @Override
