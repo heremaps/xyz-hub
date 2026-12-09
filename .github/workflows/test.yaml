@@ -47,16 +47,16 @@ jobs:
           sudo echo "127.0.0.1 dynamodb postgres.local postgres postgres.replica" | sudo tee -a /etc/hosts
       #The postgres image is built in the background while Maven builds the jars, with its layers in the GitHub Actions
       #cache, so a run only rebuilds the layers from the first changed line of the Dockerfile on. Only the hub slice
-      #writes the cache, so the slices don't race for it, and not in pull requests, which read the cache of master.
-      #A failed cache export only warns.
+      #of master writes the cache, so the slices don't race for it and other branches don't fill the cache quota. Pull
+      #requests and other branches read the cache of master. A failed cache export only warns.
       #The builder serves only this build (use: false), so the compose builds below keep the default builder
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
         id: buildx
         with:
           use: false
       #The gha cache backend needs the cache credentials, which the runner passes to actions but not to run steps. They
-      #become masked outputs of this step and go into the env of the build step only, so no other step (e.g. the tests)
-      #gets the runtime token.
+      #become masked outputs of this step and go into the env of the build step only, so the runtime token is in no other
+      #step's environment (e.g. the tests). The background build process keeps it while Maven runs.
       - name: Read the cache credentials
         id: runtime
         uses: actions/github-script@v9
@@ -72,26 +72,32 @@ jobs:
           ACTIONS_RESULTS_URL: ${{ steps.runtime.outputs.ACTIONS_RESULTS_URL }}
           ACTIONS_CACHE_SERVICE_V2: ${{ steps.runtime.outputs.ACTIONS_CACHE_SERVICE_V2 }}
           BUILDER: ${{ steps.buildx.outputs.name }}
-          CACHE_TO: ${{ github.event_name != 'pull_request' && matrix.name == 'hub' && 'type=gha,scope=xyz-postgres,mode=max,ignore-error=true' || '' }}
+          CACHE_TO: ${{ github.ref == 'refs/heads/master' && matrix.name == 'hub' && 'type=gha,scope=xyz-postgres,mode=max,ignore-error=true' || '' }}
         run: |
           #Variables the runner doesn't set are unset, not empty, so that buildx falls back to the others
           for name in ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_CACHE_SERVICE_V2; do [ -n "${!name}" ] || unset "$name"; done
           cache_to=()
           if [ -n "$CACHE_TO" ]; then cache_to=(--cache-to "$CACHE_TO"); fi
-          #set +e, so a failed build still writes its status for the wait step. No output on the step's stdout, so the
-          #step ends without waiting for the build
+          #set +e, so a failed build still writes its status for the wait step. The status file is renamed into place,
+          #so the wait step never reads it half written. No output on the step's stdout, so the step ends without
+          #waiting for the build
           ( set +e; docker buildx build --builder "$BUILDER" --progress plain \
               --file xyz-util/src/main/resources/docker/Dockerfile-postgres --tag xyz-postgres --load \
               --cache-from type=gha,scope=xyz-postgres "${cache_to[@]}" . \
               > "$RUNNER_TEMP/postgres-build.log" 2>&1
-            echo $? > "$RUNNER_TEMP/postgres-build.status" ) > /dev/null 2>&1 &
+            echo $? > "$RUNNER_TEMP/postgres-build.status.tmp"
+            mv "$RUNNER_TEMP/postgres-build.status.tmp" "$RUNNER_TEMP/postgres-build.status" ) > /dev/null 2>&1 &
       - name: Build the service jars
         run: mvn clean install -DskipTests=true
+      #Waits up to 15 minutes and prints the build log in any case, also when the build hangs
       - name: Wait for the postgres image
-        timeout-minutes: 15
         run: |
-          while [ ! -f "$RUNNER_TEMP/postgres-build.status" ]; do sleep 1; done
+          for i in $(seq 900); do [ -f "$RUNNER_TEMP/postgres-build.status" ] && break; sleep 1; done
           cat "$RUNNER_TEMP/postgres-build.log"
+          if [ ! -f "$RUNNER_TEMP/postgres-build.status" ]; then
+            echo "::error::The postgres image build did not finish within 15 minutes"
+            exit 1
+          fi
           exit "$(cat "$RUNNER_TEMP/postgres-build.status")"
       #Only the services the tests talk to are started. The swagger, dynamodb-admin and s3-explorer
       #containers of the compose file are user interfaces that no test addresses, so naming the
