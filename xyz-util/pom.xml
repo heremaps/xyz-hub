@@ -86,12 +86,13 @@
                     <include>com.here.xyz.test.sql.base.ScriptInstallerIT</include>
                     <include>com.here.xyz.util.db.datasource.DatabaseSettingsScriptCheckIT</include>
                     <include>com.here.xyz.test.sql.spacemanagement.XyzSpaceTableHelperIT</include>
+                    <include>com.here.xyz.test.sql.base.SQLQueryBatchContextIT</include>
                     <!--Postgres only, tagged with the group below so that it runs with them-->
                     <include>com.here.xyz.test.featurewriter.sql.FeatureWriterCountsIT</include>
                   </includes>
                   <!--The three older classes above run only their lazy space table cases, XyzSpaceTableHelperIT also its
                     history partition lock timeout cases-->
-                  <groups>lazy-space-tables,history-partition-lock-timeout</groups>
+                  <groups>lazy-space-tables,history-partition-lock-timeout,sql-query-batch</groups>
                 </configuration>
                 <id>integration-test</id>
                 <goals>
