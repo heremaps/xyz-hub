@@ -23,6 +23,7 @@ import static com.here.xyz.events.ContextAwareEvent.SpaceContext.EXTENSION;
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.DEFAULT;
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.SUPER;
 import static com.here.xyz.events.UpdateStrategy.DEFAULT_UPDATE_STRATEGY;
+import static com.here.xyz.jobs.steps.Step.Visibility.SYSTEM;
 import static com.here.xyz.jobs.steps.Step.Visibility.USER;
 import static com.here.xyz.jobs.steps.impl.SpaceBasedStep.LogPhase.JOB_EXECUTOR;
 import static com.here.xyz.jobs.steps.impl.SpaceBasedStep.LogPhase.JOB_VALIDATE;
@@ -31,6 +32,7 @@ import static com.here.xyz.jobs.steps.impl.SpaceBasedStep.LogPhase.STEP_ON_ASYNC
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format.FAST_IMPORT_INTO_EMPTY;
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format.GEOJSON;
 import static com.here.xyz.util.db.pg.LazySpaceTables.Profile.FULL;
+import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HISTORY_PARTITION_LOCK_TIMEOUT;
 import static com.here.xyz.util.web.XyzWebClient.WebClientException;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
@@ -39,10 +41,12 @@ import com.here.xyz.events.ContextAwareEvent;
 import com.here.xyz.events.UpdateStrategy;
 import com.here.xyz.jobs.steps.Config;
 import com.here.xyz.jobs.steps.S3DataFile;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.execution.StepException;
 import com.here.xyz.jobs.steps.impl.tools.ResourceAndTimeCalculator;
 import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.ImportInput;
 import com.here.xyz.jobs.steps.impl.transport.tasks.outputs.ImportOutput;
+import com.here.xyz.jobs.steps.impl.transport.tasks.outputs.ImportOutput.WrittenFeatures;
 import com.here.xyz.jobs.steps.impl.transport.tools.ImportFilesQuickValidator;
 import com.here.xyz.jobs.steps.impl.transport.tools.ImportQueryBuilder;
 import com.here.xyz.jobs.steps.inputs.Input;
@@ -50,6 +54,7 @@ import com.here.xyz.jobs.steps.inputs.InputFromOutput;
 import com.here.xyz.jobs.steps.inputs.UploadUrl;
 import com.here.xyz.jobs.steps.outputs.CreatedVersion;
 import com.here.xyz.jobs.steps.outputs.FeatureStatistics;
+import com.here.xyz.jobs.steps.outputs.WrittenFeatureCounts;
 import com.here.xyz.jobs.steps.resources.IOResource;
 import com.here.xyz.jobs.steps.resources.Load;
 import com.here.xyz.jobs.steps.resources.TooManyResourcesClaimed;
@@ -81,11 +86,16 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
       !"false".equalsIgnoreCase(System.getenv("EXPRESS_IMPORT_ENABLED"));
 
   public static final String STATISTICS = "statistics";
+  /**
+   * What the import has actually changed in the target space ({@link WrittenFeatureCounts}), for later steps (e.g., a reporter), not for
+   * the users.
+   */
+  public static final String WRITTEN_COUNTS = "writtenCounts";
 
   {
     //Use 25 Threads as default for import tasks
     threadCount = 25;
-    addOutputSets(List.of(new OutputSet(STATISTICS, USER, true)));
+    addOutputSets(List.of(new OutputSet(STATISTICS, USER, true), new OutputSet(WRITTEN_COUNTS, SYSTEM, true)));
   }
 
   //TODO: Work with enriched files which have a custom format. Here we plan to import into empty layers without using Triggers.
@@ -345,9 +355,11 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
     String rootTable = getRootTableName(space());
 
     runBatchWriteQuerySync(SQLQuery.batchOf(
-        XyzSpaceTableHelper.buildCreateHistoryPartitionQuery(schema, rootTable, currentPartitionNo, true),
-        XyzSpaceTableHelper.buildCreateHistoryPartitionQuery(schema, rootTable, currentPartitionNo + 1, true),
-        XyzSpaceTableHelper.buildCreateHistoryPartitionQuery(schema, rootTable, currentPartitionNo + 2, true)
+        XyzSpaceTableHelper.buildCreateHistoryPartitionQuery(schema, rootTable, currentPartitionNo, HISTORY_PARTITION_LOCK_TIMEOUT, false),
+        XyzSpaceTableHelper.buildCreateHistoryPartitionQuery(schema, rootTable, currentPartitionNo + 1, HISTORY_PARTITION_LOCK_TIMEOUT,
+            true),
+        XyzSpaceTableHelper.buildCreateHistoryPartitionQuery(schema, rootTable, currentPartitionNo + 2, HISTORY_PARTITION_LOCK_TIMEOUT,
+            true)
     ), db(), 0);
   }
 
@@ -429,6 +441,36 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
       infoLog(JOB_EXECUTOR,  "Calculated estimatedSeconds: "+estimatedSeconds );
     }
     return estimatedSeconds;
+  }
+
+  /**
+   * An import with the feature writer (also in express mode) writes versions above H, the HEAD of the target at submit
+   * (WRITE_ABOVE@H, or STRUCTURAL for a lazy target or a target without history). An import into an empty layer is STRUCTURAL.
+   * A composite target with context DEFAULT also reads its base: READ_SNAPSHOT at the bound base version, or READ_HEAD if the base is
+   * not bound.
+   * With context EXTENSION, no base is read. Nested composites get no claims.
+   */
+  @Override
+  public List<Claim> declareClaims() {
+    try {
+      if (isNestedComposite())
+        return null;
+      if (maxSpaceVersion < 0)
+        throw new IllegalStateException("The max version of " + getSpaceId() + " is unknown.");
+
+      List<Claim> claims = new ArrayList<>();
+      claims.add(useFeatureWriter() ? writeClaim(space(), maxSpaceVersion) : Claim.structural(getSpaceId()));
+      if (space().getExtension() != null && getContext() != EXTENSION) {
+        Space base = superSpace();
+        claims.add(boundBaseVersion != null
+            ? Claim.readSnapshot(base.getId(), boundBaseVersion, base.getVersionsToKeep())
+            : Claim.readHead(base.getId()));
+      }
+      return claims;
+    }
+    catch (WebClientException e) {
+      throw new IllegalStateException("Unable to declare the claims of the import into " + getSpaceId(), e);
+    }
   }
 
   @Override
@@ -576,23 +618,80 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
 
   @Override
   protected void processFinalizedTasks(List<FinalizedTaskItem<ImportInput, ImportOutput>> finalizedTaskItems)throws IOException, WebClientException {
-    FeatureStatistics statistics = new FeatureStatistics();
+    //Nothing to import (e.g., an empty category of a patch): nothing written, so all counts are 0
+    FeatureStatistics statistics = withWrittenFeatures(new FeatureStatistics(), List.of());
 
     if(!finalizedTaskItems.isEmpty()){
       long totalImportedRows = finalizedTaskItems.stream().mapToLong(item -> item.output().extractRowCount()).sum();
       long totalImportedBytes = finalizedTaskItems.stream().mapToLong(item -> item.output().fileBytes()).sum();
 
-      statistics = new FeatureStatistics()
+      statistics = withWrittenFeatures(new FeatureStatistics()
               .withFeatureCount(totalImportedRows)
-              .withByteSize(totalImportedBytes);
+              .withByteSize(totalImportedBytes), finalizedTaskItems.stream().map(FinalizedTaskItem::output).toList());
       statistics.withFileName(STATISTICS + ".json");
     }
 
-    infoLog(STEP_ON_ASYNC_SUCCESS, "Job Statistics: bytes=" + statistics.getByteSize() + " rows=" + statistics.getFeatureCount());
+    if (!finalizedTaskItems.isEmpty() && statistics.getInsertedCount() == null)
+      infoLog(STEP_ON_ASYNC_SUCCESS, "The written features were not reported for all rows, so they are not counted.");
+
+    //Not expected, the count is kept (not clamped), so that it is visible
+    if (statistics.getUnchangedCount() != null && statistics.getUnchangedCount() < 0)
+      warnLog(STEP_ON_ASYNC_SUCCESS, "More features were written than requested: rows=" + statistics.getFeatureCount()
+          + " written=" + (statistics.getFeatureCount() - statistics.getUnchangedCount()));
+
+    infoLog(STEP_ON_ASYNC_SUCCESS, "Job Statistics: bytes=" + statistics.getByteSize() + " rows=" + statistics.getFeatureCount()
+        + " inserted=" + statistics.getInsertedCount() + " updated=" + statistics.getUpdatedCount()
+        + " deleted=" + statistics.getDeletedCount() + " unchanged=" + statistics.getUnchangedCount());
     registerOutputs(List.of(statistics), STATISTICS);
+    registerWrittenCounts(statistics);
 
     infoLog(STEP_ON_ASYNC_SUCCESS, "Set contentUpdatedAt on target space");
     hubWebClient().patchSpace(getSpaceId(), Map.of("contentUpdatedAt", Core.currentTimeMillis()));
+  }
+
+  /**
+   * Registers the counts of the statistics as the output {@link #WRITTEN_COUNTS}, if the import has counted all its rows.
+   * NOTE: A step which was compiled by a previous version has no such output set, then the counts are only logged.
+   */
+  private void registerWrittenCounts(FeatureStatistics statistics) throws IOException {
+    WrittenFeatureCounts counts = WrittenFeatureCounts.of(statistics);
+    if (counts == null)
+      return;
+    OutputSet outputSet = getOutputSetOrNull(WRITTEN_COUNTS);
+    if (outputSet == null) {
+      infoLog(STEP_ON_ASYNC_SUCCESS, "The step has no output set " + WRITTEN_COUNTS + ", the written counts are not registered.");
+      return;
+    }
+    registerOutputs(List.of(counts.withFileName(WRITTEN_COUNTS + ".json")), outputSet);
+  }
+
+  /**
+   * Adds how the features were written: An import into an empty layer inserts all rows. Otherwise, the batches report what they have
+   * written, the rest is unchanged. The counts stay null if the batches of a task did not report all of its rows (e.g., some ran
+   * with a previous version).
+   * NOTE: If a batch has written, but its report got lost, a resume writes it again and counts it as updated. This is not detected.
+   * NOTE: #useFeatureWriter() can not tell the kind of import anymore, as the target has changed by now.
+   */
+  static FeatureStatistics withWrittenFeatures(FeatureStatistics statistics, List<ImportOutput> taskOutputs) {
+    boolean batched = taskOutputs.stream().anyMatch(output -> output.progress() != null || output.written() != null);
+    if (!batched)
+      return statistics
+          .withInsertedCount(statistics.getFeatureCount())
+          .withUpdatedCount(0L)
+          .withDeletedCount(0L)
+          .withUnchangedCount(0L);
+
+    if (taskOutputs.stream().anyMatch(output -> (output.written() == null ? 0 : output.written().rows()) != output.extractRowCount()))
+      return statistics;
+
+    WrittenFeatures written = taskOutputs.stream()
+        .map(ImportOutput::written)
+        .reduce(WrittenFeatures.NONE, WrittenFeatures::plus);
+    return statistics
+        .withInsertedCount(written.inserted())
+        .withUpdatedCount(written.updated())
+        .withDeletedCount(written.deleted())
+        .withUnchangedCount(statistics.getFeatureCount() - written.total());
   }
 
   protected String bucketRegion(String bucketName) {

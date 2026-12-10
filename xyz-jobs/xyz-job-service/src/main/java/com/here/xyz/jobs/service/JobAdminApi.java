@@ -46,6 +46,7 @@ import com.here.xyz.jobs.config.JobConfigClient;
 import com.here.xyz.jobs.RuntimeInfo;
 import com.here.xyz.jobs.RuntimeInfo.State;
 import com.here.xyz.jobs.steps.Step;
+import com.here.xyz.jobs.steps.execution.EmrJobRunFailure;
 import com.here.xyz.jobs.steps.execution.ErrorCauseResolver;
 import com.here.xyz.jobs.steps.execution.JobExecutor;
 import com.here.xyz.jobs.steps.execution.SFNInspector;
@@ -58,6 +59,7 @@ import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import software.amazon.awssdk.services.emrserverless.model.GetJobRunRequest;
 import software.amazon.awssdk.services.emrserverless.model.JobRun;
 
@@ -457,19 +459,33 @@ public class JobAdminApi extends JobApiBase {
 
   static boolean applyFailureInformationIfMissing(RuntimeInfo target, SFNInspector.StepFailureInfo failureInfo) {
     boolean changed = false;
+    //The cause of a failed startJobRun.sync task is the EMR job run, which tells why it failed
+    EmrJobRunFailure emrFailure = EmrJobRunFailure.fromSfnCause(failureInfo.cause());
+    String errorMessage = emrFailure != null ? emrFailure.errorMessage() : failureInfo.error();
     if ((target.getErrorMessage() == null || target.getErrorMessage().isBlank())
-        && failureInfo.error() != null && !failureInfo.error().isBlank()) {
-      target.setErrorMessage(failureInfo.error());
+        && errorMessage != null && !errorMessage.isBlank()) {
+      target.setErrorMessage(errorMessage);
       changed = true;
     }
 
     if (target.getErrorCause() == null || target.getErrorCause().isBlank()) {
-      String codedCause = ErrorCauseResolver.extractCodedMessage(failureInfo.cause());
-      String cause = codedCause != null ? codedCause : ErrorCauseResolver.truncate(failureInfo.cause());
+      String cause;
+      if (emrFailure != null && emrFailure.stateDetails() != null && !emrFailure.stateDetails().isBlank())
+        cause = ErrorCauseResolver.truncate(emrFailure.stateDetails());
+      else {
+        String codedCause = ErrorCauseResolver.extractCodedMessage(failureInfo.cause());
+        cause = codedCause != null ? codedCause : ErrorCauseResolver.truncate(failureInfo.cause());
+      }
       if (cause != null && !cause.isBlank()) {
         target.setErrorCause(cause);
         changed = true;
       }
+    }
+
+    //The latest EMR job run failure decides, in addition to the reset of the flag on a resume (see Job.resume)
+    if (emrFailure != null && target.isFailedRetryable() != emrFailure.isTransient()) {
+      target.setFailedRetryable(emrFailure.isTransient());
+      changed = true;
     }
     return changed;
   }
@@ -531,30 +547,45 @@ public class JobAdminApi extends JobApiBase {
       String stepId = globalStepIdParts[1];
 
       loadJob(jobId)
-          .compose(job -> {
-            State newStepState = switch (emrJobStatus) {
-              case "RUNNING" -> RUNNING;
-              case "SUCCESS" -> SUCCEEDED;
-              case "CANCELLING" -> CANCELLING;
-              case "CANCELLED" -> CANCELLED;
-              case "FAILED" -> FAILED;
-              default -> null;
-            };
-
-            RuntimeInfo status = new RuntimeInfo().withState(newStepState);
-            Future<RuntimeInfo> statusFuture = newStepState == FAILED
-                ? populateEmrErrorInformation(emrApplicationId, emrJobName, emrJobRunId, status)
-                : Future.succeededFuture(status);
-            return statusFuture.compose(resolvedStatus -> job.updateStepStatus(stepId, resolvedStatus, false));
-          })
+          .compose(job -> updateStepFromEmrJobRun(job, stepId, emrJobName, emrJobRunId, emrJobStatus,
+              status -> populateEmrErrorInformation(emrApplicationId, emrJobName, emrJobRunId, status)))
           .onFailure(t -> logger.error("[{}] Error updating status information for step.", globalStepId, t));
     }
     else
       logger.error("The EMR job {} - {} is not associated with a step", emrJobName, emrJobRunId);
   }
 
+  /**
+   * Updates the step of an EMR job run with the state of the job run.
+   * An EMR job run that was not started by the job's state machine, e.g., one that was cloned in the EMR Serverless console
+   * (name {@code step:<jobId>.<stepId>-clone}), names a step that is not part of the job. Its state is ignored.
+   *
+   * @param withFailureInformation Adds the error information of a failed job run to the step's status
+   */
+  static Future<Void> updateStepFromEmrJobRun(Job job, String stepId, String emrJobName, String emrJobRunId, String emrJobStatus,
+      Function<RuntimeInfo, Future<RuntimeInfo>> withFailureInformation) {
+    if (job.getStepById(stepId) == null) {
+      logger.warn("[{}] Ignoring the state {} of EMR job run {} ({}), as the job has no step {}.", job.getId(), emrJobStatus,
+          emrJobRunId, emrJobName, stepId);
+      return Future.succeededFuture();
+    }
+
+    State newStepState = switch (emrJobStatus) {
+      case "RUNNING" -> RUNNING;
+      case "SUCCESS" -> SUCCEEDED;
+      case "CANCELLING" -> CANCELLING;
+      case "CANCELLED" -> CANCELLED;
+      case "FAILED" -> FAILED;
+      default -> null;
+    };
+
+    RuntimeInfo status = new RuntimeInfo().withState(newStepState);
+    Future<RuntimeInfo> statusFuture = newStepState == FAILED ? withFailureInformation.apply(status) : Future.succeededFuture(status);
+    return statusFuture.compose(resolvedStatus -> job.updateStepStatus(stepId, resolvedStatus, false));
+  }
+
   private Future<RuntimeInfo> populateEmrErrorInformation(String emrApplicationId, String emrJobName, String emrJobRunId, RuntimeInfo status) {
-    status.setErrorMessage("EMR Job " + emrJobName + " with run ID " + emrJobRunId + " failed.");
+    status.setErrorMessage(EmrJobRunFailure.errorMessage(emrJobName, emrJobRunId));
     return Core.vertx.<String>executeBlocking(() -> {
           JobRun jobRun = emrServerlessClient().getJobRun(GetJobRunRequest.builder()
               .applicationId(emrApplicationId)
@@ -566,10 +597,20 @@ public class JobAdminApi extends JobApiBase {
           logger.warn("Could not load EMR state details for application {} and job run {}.", emrApplicationId, emrJobRunId, t);
           return Future.succeededFuture((String) null);
         })
-        .map(stateDetails -> {
-          status.setErrorCause(stateDetails);
-          return status;
-        });
+        .map(stateDetails -> applyEmrStateDetails(status, stateDetails));
+  }
+
+  /**
+   * Applies the state details of a failed EMR job run to the status of its step.
+   *
+   * @param status The status of the step
+   * @param stateDetails The state details of the job run, or null if they could not be loaded
+   * @return The status, with the state details as error cause, which is retryable if the job run failed for a transient reason
+   */
+  static RuntimeInfo applyEmrStateDetails(RuntimeInfo status, String stateDetails) {
+    status.setErrorCause(stateDetails);
+    status.setFailedRetryable(EmrJobRunFailure.isTransient(stateDetails));
+    return status;
   }
 
   private Step getStepFromBody(RoutingContext context) throws HttpException {
@@ -603,7 +644,8 @@ public class JobAdminApi extends JobApiBase {
 
     if (!changeApplied)
       throw new HttpException(BAD_REQUEST,
-          "Nothing to update. Provide 'state', 'singleJobAllowedPoliciesEnabled' and/or 'singleJobPerResourceEnabled'.");
+          "Nothing to update. Provide 'state', 'singleJobAllowedPoliciesEnabled', 'singleJobPerResourceEnabled' and/or "
+              + "'versionAwareConflictCheckEnabled'.");
 
     JobExecutor.loadSchedulerState()
         .onSuccess(state -> sendResponse(context, OK, state))

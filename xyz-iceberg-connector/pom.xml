@@ -25,7 +25,7 @@
     <groupId>com.here.xyz</groupId>
     <artifactId>xyz-hub</artifactId>
     <relativePath>../pom.xml</relativePath>
-    <version>4.0.11-SNAPSHOT</version>
+    <version>4.0.17-SNAPSHOT</version>
   </parent>
 
   <licenses>
@@ -290,10 +290,15 @@
       <artifactId>sts</artifactId>
     </dependency>
     <dependency>
-      <!--Needed at runtime: Iceberg's AwsProperties has KMS model constants-->
+      <!--Needed at runtime: Iceberg's AwsProperties has KMS model constants. Compile scope for PrimingAws.ClientFactory.-->
       <groupId>software.amazon.awssdk</groupId>
       <artifactId>kms</artifactId>
-      <scope>runtime</scope>
+    </dependency>
+    <dependency>
+      <!--Only for compiling PrimingAws.ClientFactory (AwsClientFactory#dynamo); never called, not in the "lambda" jar-->
+      <groupId>software.amazon.awssdk</groupId>
+      <artifactId>dynamodb</artifactId>
+      <scope>provided</scope>
     </dependency>
     <dependency>
       <groupId>software.amazon.awssdk</groupId>
@@ -352,6 +357,15 @@
       <groupId>com.amazonaws</groupId>
       <artifactId>aws-lambda-java-log4j2</artifactId>
       <scope>runtime</scope>
+    </dependency>
+    <!--
+      SnapStart priming of the "lambda" jar (IcebergPriming, run by the hook of xyz-connectors). Optional, so that it does not reach the
+      Hub's classpath: the Hub never loads the hook.
+    -->
+    <dependency>
+      <groupId>org.crac</groupId>
+      <artifactId>crac</artifactId>
+      <optional>true</optional>
     </dependency>
 
     <!-- Test -->
