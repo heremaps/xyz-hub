@@ -20,7 +20,7 @@ package com.here.xyz.jobs.steps.impl.transport;
 
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.TaskStart.Kind.IMPORT_BATCH;
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.TaskStart.Kind.IMPORT_FILE;
-import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.TaskStart.Kind.REPORT_COMMITTED_OUTPUT;
+import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.TaskStart.Kind.RESEND_COMMITTED_OUTPUT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -62,6 +62,6 @@ class ImportTaskStartTest {
 
   @Test
   void reportsTheCommittedOutputOfAnImportIntoAnEmptyLayer() {
-    assertEquals(REPORT_COMMITTED_OUTPUT, TaskStart.of(false, PHASE_1_OUTPUT).kind());
+    assertEquals(RESEND_COMMITTED_OUTPUT, TaskStart.of(false, PHASE_1_OUTPUT).kind());
   }
 }

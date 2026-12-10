@@ -20,7 +20,7 @@ package com.here.xyz.jobs.steps.impl.transport;
 
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.TaskStart.Kind.IMPORT_BATCH;
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.TaskStart.Kind.IMPORT_FILE;
-import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.TaskStart.Kind.REPORT_COMMITTED_OUTPUT;
+import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.TaskStart.Kind.RESEND_COMMITTED_OUTPUT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -154,7 +154,7 @@ class ImportFromS3TaskReplayIT extends TaskReplayITBase {
 
     //The progress gets lost: the step never stores it
     NextQuery next = nextTaskQuery(task, restart(task, restart));
-    assertEquals(REPORT_COMMITTED_OUTPUT, next.start().kind(), "The restart must not import the file again.");
+    assertEquals(RESEND_COMMITTED_OUTPUT, next.start().kind(), "The restart must not import the file again.");
     //A re-import within the same millisecond would hide changed timestamps
     Thread.sleep(10);
     Report reportedAgain = runTaskQuery(next.query(), 1).get(0);

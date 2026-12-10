@@ -610,7 +610,7 @@ abstract class TaskReplayITBase extends StepTestBase {
     SQLQuery query = switch (start.kind()) {
       case IMPORT_FILE -> phase1Query(task, input);
       case IMPORT_BATCH -> batchQuery(task, start.rangeStart(), input.targetVersion());
-      case REPORT_COMMITTED_OUTPUT -> task.queryBuilder().buildReportTaskOutputQuery(TASK_ID, XyzSerializable.serialize(stored),
+      case RESEND_COMMITTED_OUTPUT -> task.queryBuilder().buildResendCommittedOutputQuery(TASK_ID, XyzSerializable.serialize(stored),
           STEP_PAYLOAD, LAMBDA_ARN, LAMBDA_REGION);
     };
     return new NextQuery(start, query);

@@ -137,11 +137,13 @@ public class ImportQueryBuilder extends TaskedSpaceBasedQueryBuilder {
   }
 
   /**
-   * Builds a task query which only reports the given, already committed task output again, without writing any data.
-   * It is used for a task whose work was committed, but whose progress report got lost.
+   * Builds a task query which only resends the given, already committed task output, without writing any data.
+   * It is used for a task whose work was committed, but whose progress report got lost. The output goes through a task
+   * query and its regular progress callback on purpose: the step then finalizes the task in onAsyncUpdate() like any other
+   * task, instead of needing a second way to finalize tasks and start the next ones.
    */
-  public SQLQuery buildReportTaskOutputQuery(int taskId, String serializedTaskOutput, String serializedImportStep,
-                                             String lambdaArn, String ownLambdaRegion) {
+  public SQLQuery buildResendCommittedOutputQuery(int taskId, String serializedTaskOutput, String serializedImportStep,
+                                                  String lambdaArn, String ownLambdaRegion) {
     return new SQLQuery("SELECT report_task_progress(#{lambdaFunctionArn}, #{lambdaRegion}, #{stepPayload}::JSON->'step', "
             + "#{taskId}, #{taskOutput}::JSONB)")
             .withContext(getQueryContext())

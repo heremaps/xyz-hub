@@ -566,8 +566,10 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
    *   <li>No stored output: the file was not imported yet, import it ({@link Kind#IMPORT_FILE}).</li>
    *   <li>FeatureWriter import: phase 1 (S3 into the temporary table) is committed, continue phase 2 after the last committed
    *   batch ({@link Kind#IMPORT_BATCH}).</li>
-   *   <li>Import into an empty layer: the file was imported already, only report the committed output again, so that the
-   *   task gets finalized ({@link Kind#REPORT_COMMITTED_OUTPUT}). Importing the file again is not idempotent.</li>
+   *   <li>Import into an empty layer: the file was imported already, only resend the committed output, so that the task gets
+   *   finalized ({@link Kind#RESEND_COMMITTED_OUTPUT}). Importing the file again is not idempotent. The output is resent through
+   *   a task query (and not handled directly here), so that the regular progress callback finalizes the task: that keeps
+   *   {@code onAsyncUpdate()} the only place which finalizes tasks and starts the next ones.</li>
    * </ul>
    *
    * @param kind The work to start with
@@ -575,7 +577,7 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
    */
   record TaskStart(TaskStart.Kind kind, long rangeStart) {
     enum Kind {
-      IMPORT_FILE, IMPORT_BATCH, REPORT_COMMITTED_OUTPUT
+      IMPORT_FILE, IMPORT_BATCH, RESEND_COMMITTED_OUTPUT
     }
 
     static TaskStart of(boolean useFeatureWriter, ImportOutput storedOutput) {
@@ -584,7 +586,7 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
       if (useFeatureWriter)
         return new TaskStart(Kind.IMPORT_BATCH, storedOutput.progress() != null && storedOutput.progress().endI() > 0
             ? storedOutput.progress().endI() + 1 : 1);
-      return new TaskStart(Kind.REPORT_COMMITTED_OUTPUT, 1);
+      return new TaskStart(Kind.RESEND_COMMITTED_OUTPUT, 1);
     }
   }
 
@@ -611,10 +613,11 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
 
         return buildImportFromTmpTableTaskQuery(taskId, start.rangeStart(), taskInput.targetVersion(), failureCallback);
       }
-      case REPORT_COMMITTED_OUTPUT -> {
-        infoLog(STEP_EXECUTE, "Resume task " + taskId + " - the file was imported already, reporting the committed output again.");
+      case RESEND_COMMITTED_OUTPUT -> {
+        infoLog(STEP_EXECUTE, "Resume task " + taskId + " - the file was imported already, resending the committed output "
+            + "through a task query, so that the regular callback finalizes the task.");
 
-        return getQueryBuilder().buildReportTaskOutputQuery(taskId, XyzSerializable.serialize(stored),
+        return getQueryBuilder().buildResendCommittedOutputQuery(taskId, XyzSerializable.serialize(stored),
             new LambdaStepRequest().withStep(this).serialize(), getwOwnLambdaArn().toString(), getwOwnLambdaArn().getRegion());
       }
       default -> {

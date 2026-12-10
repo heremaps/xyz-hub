@@ -279,8 +279,8 @@ class ImportQueryBuilderTest {
   }
 
   @Test
-  void reportsACommittedTaskOutputWithoutStoringItAgain() {
-    SQLQuery query = importQueryBuilder().buildReportTaskOutputQuery(3, "{\"type\":\"ImportOutput\"}", "{}", "lambda", "region");
+  void resendsACommittedTaskOutputWithoutStoringItAgain() {
+    SQLQuery query = importQueryBuilder().buildResendCommittedOutputQuery(3, "{\"type\":\"ImportOutput\"}", "{}", "lambda", "region");
 
     assertEquals(3, query.getNamedParameters().get("taskId"));
     String text = query.substitute().text();
