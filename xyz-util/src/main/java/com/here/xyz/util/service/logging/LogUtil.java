@@ -39,10 +39,13 @@ import com.here.xyz.models.hub.jwt.JWTPayload;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServerResponse;
 import io.vertx.core.http.impl.Http2ServerResponse;
+import io.vertx.core.http.impl.HttpServerRequestInternal;
+import io.vertx.core.impl.ContextInternal;
 import io.vertx.ext.web.RoutingContext;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -97,11 +100,13 @@ public class LogUtil {
     buf.append(response.getStatusMessage());
     buf.append('\n');
 
-    appendHeaders(response.headers(), buf);
+    appendHeaders(response.headers(), buf, getMarker(context), () -> isOnEventLoopOfRequest(context));
     return buf.toString().trim();
   }
 
-  static void appendHeaders(Iterable<Map.Entry<String, String>> headers, StringBuilder buf) {
+  //Iterable instead of MultiMap, so a test can provide a failing iterator
+  static void appendHeaders(Iterable<Map.Entry<String, String>> headers, StringBuilder buf, Marker marker,
+      Supplier<Boolean> onEventLoopOfRequest) {
     try {
       for (Map.Entry<String, String> header : headers) {
         if (!skipLoggingHeaders.contains(header.getKey())) {
@@ -117,7 +122,24 @@ public class LogUtil {
       The headers of a response can be changed while they are iterated here (Vert.x' HeadersMultiMap then fails with a
       NullPointerException). The response was sent already, so logging it must not fail and turn it into an error.
        */
+      logger.warn(marker, "The response headers could not be read (thread: {}, on the event loop of the request: {}).",
+          Thread.currentThread().getName(), onEventLoopOfRequest.get(), e);
       buf.append("(Headers could not be read: ").append(e).append(")\n");
+    }
+  }
+
+  /**
+   * Diagnostic for DS-2922, remove it once the cause is fixed. Uses the Vert.x internals HttpServerRequestInternal and ContextInternal.
+   *
+   * @return Whether the current thread is the event loop of the request's connection, null if that is not known
+   */
+  private static Boolean isOnEventLoopOfRequest(RoutingContext context) {
+    try {
+      return context.request() instanceof HttpServerRequestInternal request && request.context() instanceof ContextInternal requestContext
+          ? requestContext.nettyEventLoop().inEventLoop() : null;
+    }
+    catch (RuntimeException e) {
+      return null;
     }
   }
 

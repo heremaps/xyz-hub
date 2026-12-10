@@ -71,7 +71,7 @@ public class LogUtilTest {
   @Test
   public void headersAreAppended() {
     StringBuilder buf = new StringBuilder();
-    appendHeaders(MultiMap.caseInsensitiveMultiMap().add("Stream-Id", "abc").add("X-Forwarded-For", "1.2.3.4"), buf);
+    appendHeaders(MultiMap.caseInsensitiveMultiMap().add("Stream-Id", "abc").add("X-Forwarded-For", "1.2.3.4"), buf, null, () -> null);
     assertEquals("Stream-Id : abc\n", buf.toString());
   }
 
@@ -97,7 +97,7 @@ public class LogUtilTest {
     };
 
     StringBuilder buf = new StringBuilder();
-    appendHeaders(failingHeaders, buf);
+    appendHeaders(failingHeaders, buf, null, () -> null);
     assertTrue(buf.toString().startsWith("Stream-Id : abc\n(Headers could not be read: java.lang.NullPointerException"), buf.toString());
   }
 }
