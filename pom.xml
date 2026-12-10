@@ -342,6 +342,12 @@
         <version>4.1.140.Final</version>
         <classifier>linux-x86_64</classifier>
       </dependency>
+      <!-- The AWS SDK brings an older netty-codec that Maven would pick over the one of vertx-version, e.g. in xyz-iceberg-connector -->
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-codec</artifactId>
+        <version>4.1.140.Final</version>
+      </dependency>
 
       <!-- Jackson -->
       <!--
