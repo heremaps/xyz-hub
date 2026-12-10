@@ -43,7 +43,9 @@ import com.here.xyz.jobs.steps.inputs.Input;
 import com.here.xyz.jobs.steps.inputs.InputsFromJob;
 import com.here.xyz.jobs.steps.inputs.InputsFromS3;
 import com.here.xyz.jobs.steps.inputs.InputsFromS3.BucketAccessDeniedException;
+import com.here.xyz.jobs.steps.inputs.InputsFromS3.IncompleteLocationException;
 import com.here.xyz.jobs.steps.inputs.InputsFromS3.NoInputsFoundException;
+import com.here.xyz.jobs.steps.inputs.InputsFromS3.ReservedBucketException;
 import com.here.xyz.jobs.steps.inputs.ModelBasedInput;
 import com.here.xyz.jobs.steps.inputs.UploadUrl;
 import com.here.xyz.jobs.steps.outputs.Output;
@@ -112,6 +114,10 @@ public class JobApi extends JobApiBase {
     final Throwable rootCause = rootCause(error);
     final Map<String, Object> errorDetails = Map.of("jobId", jobId);
 
+    Throwable locationError = normalizeInputLocationError(error, errorDetails);
+    if (locationError != null)
+      return locationError;
+
     if (isBucketAccessDenied(error))
       return new DetailedHttpException("E319011", null, errorDetails, error);
 
@@ -153,9 +159,25 @@ public class JobApi extends JobApiBase {
   }
 
   protected Throwable normalizeInputRegistrationError(Throwable error, String jobId) {
+    Throwable locationError = normalizeInputLocationError(error, Map.of("jobId", jobId));
+    if (locationError != null)
+      return locationError;
     if (isBucketAccessDenied(error))
       return new DetailedHttpException("E319011", null, Map.of("jobId", jobId), error);
     return error;
+  }
+
+  /**
+   * @return the error response for an S3 location that may not be listed for the job's owner, or null if the error is a different one
+   */
+  private static Throwable normalizeInputLocationError(Throwable error, Map<String, Object> errorDetails) {
+    IncompleteLocationException incompleteLocation = findCause(error, IncompleteLocationException.class);
+    if (incompleteLocation != null)
+      return new DetailedHttpException("E319013", null, errorDetails, incompleteLocation);
+    ReservedBucketException reservedBucket = findCause(error, ReservedBucketException.class);
+    if (reservedBucket != null)
+      return new DetailedHttpException("E319014", null, errorDetails, reservedBucket);
+    return null;
   }
 
   private static Map<String, String> placeholdersFor(Throwable error) {
@@ -173,8 +195,9 @@ public class JobApi extends JobApiBase {
       return Future.failedFuture("Only inputs of type " + InputsFromS3.class.getSimpleName() + " are supported as inline inputs.");
 
     /*
-    Check the bucket access and that the prefix is not empty with a single request per input set, so that a denied access is still answered
-    with E319011 and an empty prefix with E319012. Otherwise, the job would wait in state NOT_READY for inputs that never get registered.
+    Check the location, the bucket access and that the prefix is not empty with a single request per input set, so that an incomplete
+    location is still answered with E319013, a reserved bucket with E319014, a denied access with E319011 and a prefix without files with
+    E319012. Otherwise, the job would wait in state NOT_READY for inputs that never get registered.
      */
     return Future.all(job.getInputs().values().stream()
             .map(input -> Core.vertx.executeBlocking(() -> {
