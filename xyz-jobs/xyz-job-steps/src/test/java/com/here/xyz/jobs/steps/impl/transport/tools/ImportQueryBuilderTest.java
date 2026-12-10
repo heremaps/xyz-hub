@@ -21,12 +21,16 @@ package com.here.xyz.jobs.steps.impl.transport.tools;
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.DEFAULT;
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.EXTENSION;
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.SUPER;
+import static com.here.xyz.events.UpdateStrategy.DEFAULT_UPDATE_STRATEGY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.here.xyz.events.UpdateStrategy;
+import com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format;
+import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.ImportInput;
 import com.here.xyz.models.hub.Space;
 import com.here.xyz.util.db.SQLQuery;
 import com.here.xyz.util.db.pg.FeatureWriterQueryBuilder.FeatureWriterQueryContextBuilder;
@@ -222,5 +226,69 @@ class ImportQueryBuilderTest {
     assertEquals("EXTENSION", query.getNamedParameters().get("spaceContext"));
     assertTrue(queryBuilder.buildNextVersionQuery("extension_table")
         .substitute().text().contains("\"extension_table_version_seq\""));
+  }
+
+  @Test
+  void passesSchemaAndStepIdInTheContextOfTheImportTaskQueries() {
+    ImportQueryBuilder queryBuilder = importQueryBuilder();
+    ImportInput input = new ImportInput("bucket", "key", "region", 10, 2);
+
+    List<SQLQuery> queries = List.of(
+        //Into an empty layer (insert trigger, replace_target_contents = false) and into the temporary table of the task
+        queryBuilder.buildImportTaskQuery(Format.GEOJSON, 1, input, "{}", "lambda", "region", false, "PERFORM 1;"),
+        queryBuilder.buildImportTaskQuery(Format.GEOJSON, 1, input, "{}", "lambda", "region", true, "PERFORM 1;"),
+        queryBuilder.buildImportFromTmpTableTaskQuery(1, 1, "owner", 2, false, DEFAULT_UPDATE_STRATEGY, "{}", "lambda", "region",
+            "PERFORM 1;"),
+        queryBuilder.buildExpressImportFromTmpTableTaskQuery(1, 1, "owner", 2, true, "{}", "lambda", "region", "PERFORM 1;"));
+
+    //store_committed_output() in transport.sql resolves the job table of the step from them
+    for (SQLQuery query : queries) {
+      assertEquals("xyz", query.getContext().get("schema"), query.text());
+      assertEquals("step", query.getContext().get("stepId"), query.text());
+    }
+  }
+
+  @Test
+  void createsTheTaskTableWithACommittedOutputColumn() {
+    assertTrue(importQueryBuilder().buildTaskTableStatement().substitute().text().contains("committed_output JSONB"));
+  }
+
+  @Test
+  void restoresTheTaskOutputFromTheCommittedOutputOnRetryAndResume() {
+    ImportQueryBuilder queryBuilder = importQueryBuilder();
+
+    String resume = queryBuilder.buildResetTaskItemWhichAreNotFinalizedStatement().substitute().text();
+    String retry = queryBuilder.buildResetTaskForRetryStatement(1).substitute().text();
+
+    assertTrue(resume.contains("task_output = CASE WHEN committed_output IS NULL THEN NULL"), resume);
+    assertTrue(retry.contains("task_output = CASE WHEN finalized THEN task_output ELSE CASE WHEN committed_output IS NULL"), retry);
+  }
+
+  @Test
+  void keepsTheTaskOutputOnRetryAndResumeOfStepsWithoutCommittedOutput() {
+    TaskedSpaceBasedQueryBuilder queryBuilder = new TaskedSpaceBasedQueryBuilder(new Space().withVersionsToKeep(10), DEFAULT,
+        "step", "xyz", "t", null);
+
+    String resume = queryBuilder.buildResetTaskItemWhichAreNotFinalizedStatement().substitute().text();
+    String retry = queryBuilder.buildResetTaskForRetryStatement(1).substitute().text();
+
+    assertFalse(resume.contains("committed_output"), resume);
+    assertFalse(resume.contains("task_output"), resume);
+    assertFalse(retry.contains("committed_output"), retry);
+    assertFalse(retry.contains("task_output"), retry);
+  }
+
+  @Test
+  void reportsACommittedTaskOutputWithoutStoringItAgain() {
+    SQLQuery query = importQueryBuilder().buildReportTaskOutputQuery(3, "{\"type\":\"ImportOutput\"}", "{}", "lambda", "region");
+
+    assertEquals(3, query.getNamedParameters().get("taskId"));
+    String text = query.substitute().text();
+    assertTrue(text.contains("report_task_progress"), text);
+    assertFalse(text.contains("store_committed_output"), text);
+  }
+
+  private static ImportQueryBuilder importQueryBuilder() {
+    return new ImportQueryBuilder(new Space().withVersionsToKeep(10), DEFAULT, "step", "xyz", "target_table", null, 37);
   }
 }

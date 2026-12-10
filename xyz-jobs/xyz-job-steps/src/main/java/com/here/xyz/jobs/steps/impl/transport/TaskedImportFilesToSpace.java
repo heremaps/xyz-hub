@@ -669,7 +669,8 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
    * Adds how the features were written: An import into an empty layer inserts all rows. Otherwise, the batches report what they have
    * written, the rest is unchanged. The counts stay null if the batches of a task did not report all of its rows (e.g., some ran
    * with a previous version).
-   * NOTE: If a batch has written, but its report got lost, a resume writes it again and counts it as updated. This is not detected.
+   * NOTE: If a batch has written, but its report got lost, a retry or resume does not write it again: it restores the task output
+   * committed with the batch, which contains its counts already (see store_committed_output() in transport.sql).
    * NOTE: #useFeatureWriter() can not tell the kind of import anymore, as the target has changed by now.
    */
   static FeatureStatistics withWrittenFeatures(FeatureStatistics statistics, List<ImportOutput> taskOutputs) {
