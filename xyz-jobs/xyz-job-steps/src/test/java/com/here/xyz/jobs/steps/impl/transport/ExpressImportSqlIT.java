@@ -45,6 +45,7 @@ class ExpressImportSqlIT extends StepTestBase {
   private String schema;
   private Connection connection;
   private Statement statement;
+  private String originalSearchPath;
 
   /**
    * Installs the express import SQL into a schema of its own for every test.
@@ -62,6 +63,10 @@ class ExpressImportSqlIT extends StepTestBase {
     schema = "express_import_sql_" + Long.toUnsignedString(System.nanoTime());
     connection = getTestDatabaseConnection();
     statement = connection.createStatement();
+    try (ResultSet rs = statement.executeQuery("SHOW search_path")) {
+      rs.next();
+      originalSearchPath = rs.getString(1);
+    }
     statement.execute("CREATE EXTENSION IF NOT EXISTS postgis");
     statement.execute("CREATE SCHEMA " + schema);
     statement.execute("SET search_path TO " + schema + ", public");
@@ -77,8 +82,16 @@ class ExpressImportSqlIT extends StepTestBase {
       statement.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
     }
     finally {
-      statement.close();
-      connection.close();
+      try {
+        //The connection goes back to the pool of StepTestBase, which the next test class of the fork reuses: it must not keep the
+        //search_path of this test, which lacks the script schemas
+        if (originalSearchPath != null)
+          statement.execute("SET search_path TO " + originalSearchPath);
+      }
+      finally {
+        statement.close();
+        connection.close();
+      }
     }
   }
 

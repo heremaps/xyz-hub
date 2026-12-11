@@ -42,6 +42,7 @@ public class TaskedSpaceBasedQueryBuilder extends DatabaseStepQueryBuilder {
             	task_id SERIAL,
             	task_input JSONB,
             	task_output JSONB,
+            	committed_output JSONB,
             	started BOOLEAN DEFAULT false,
             	finalized BOOLEAN DEFAULT false,
             	unknown_query_state_occurrences INTEGER DEFAULT 0,
@@ -95,15 +96,31 @@ public class TaskedSpaceBasedQueryBuilder extends DatabaseStepQueryBuilder {
     return new SQLQuery("COALESCE(task_output->'taskOutput', '{}'::JSONB) || COALESCE((#{taskUpdate}::JSONB)->'taskOutput', '{}'::JSONB)");
   }
 
+  /**
+   * Whether the task functions of the step store their progress in the column {@code committed_output} of the task
+   * table, in the same transaction as the data they write (writer-side steps, see store_committed_output() in transport.sql).
+   * If so, a retry or resume of a task restores its {@code task_output} from {@code committed_output}, so that it
+   * starts from the committed state rather than from a progress which may be missing or ahead of the data.
+   */
+  protected boolean usesCommittedOutput() {
+    return false;
+  }
+
+  private String buildCommittedTaskOutputFragment() {
+    return "CASE WHEN committed_output IS NULL THEN NULL ELSE jsonb_build_object('type', 'SpaceBasedTaskUpdate', "
+        + "'taskId', task_id, 'taskOutput', committed_output) END";
+  }
+
   public SQLQuery buildResetTaskItemWhichAreNotFinalizedStatement() {
     return new SQLQuery("""
             UPDATE ${schema}.${table} t
                 SET started = false,
-                updated_at = now()
+                updated_at = now()${{restoreTaskOutput}}
                 WHERE started = true AND finalized = false;
         """)
             .withVariable("schema", schema)
-            .withVariable("table", getTemporaryJobTableName(stepId));
+            .withVariable("table", getTemporaryJobTableName(stepId))
+            .withQueryFragment("restoreTaskOutput", usesCommittedOutput() ? ", task_output = " + buildCommittedTaskOutputFragment() : "");
   }
 
   public SQLQuery buildRetrieveTaskOutputsQuery() {
@@ -217,12 +234,14 @@ public class TaskedSpaceBasedQueryBuilder extends DatabaseStepQueryBuilder {
                 UPDATE ${schema}.${table}
                    SET unknown_query_state_occurrences = 0,
                        updated_at = now(),
-                       retry_attempts = retry_attempts + 1
+                       retry_attempts = retry_attempts + 1${{restoreTaskOutput}}
                  WHERE task_id = #{taskId}
                  RETURNING task_id, task_input, retry_attempts;
             """)
             .withVariable("schema", schema)
             .withVariable("table", getTemporaryJobTableName())
+            .withQueryFragment("restoreTaskOutput", usesCommittedOutput()
+                ? ", task_output = CASE WHEN finalized THEN task_output ELSE " + buildCommittedTaskOutputFragment() + " END" : "")
             .withNamedParameter("taskId", taskId);
   }
 

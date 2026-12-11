@@ -144,7 +144,7 @@ END;
 $BODY$;
 
 -- ####################################################################################################################
--- Retry helpers (shared between execute_import_from_s3 / execute_export_to_s3 / report_task_progress) ---
+-- Retry helpers (shared between execute_import_from_s3 / execute_export_to_s3 / send_task_progress) ---
 
 /**
  * is_retryable_s3_error(state TEXT, message TEXT)
@@ -914,11 +914,71 @@ END;
 $$ LANGUAGE plpgsql VOLATILE;
 
 /**
+ * Function: send_task_progress
+ *
+ * Purpose:
+ *   Sends a progress report built by report_task_progress() to the step Lambda.
+ *   It runs in the thread asyncify() starts after the COMMIT of the task transaction (see report_task_progress()).
+ *
+ * Arguments:
+ *   - lambda_function_arn (TEXT): ARN of the Lambda function to invoke.
+ *   - lambda_region (TEXT): AWS region of the Lambda function.
+ *   - request_body (JSON): The UPDATE_CALLBACK request built by report_task_progress().
+ *
+ * Behavior:
+ *   - Invokes the Lambda function asynchronously ('Event') with the request body.
+ *   - Retries transient Invoke API failures (see is_retryable_lambda_error()) with exponential backoff:
+ *     1 s, 2 s, 4 s, 8 s, 16 s. Afterwards the error is raised (see wait_before_retry()).
+ *     A retried call may lead to a duplicate UPDATE_CALLBACK, if the failed request reached Lambda nevertheless.
+ *     That is fine, as the step ignores duplicate task updates (Lambda delivers async events at least once anyway).
+ *   - An exhausted retry raises in the follow-up thread, after the task transaction committed. No failure callback
+ *     is sent then. The state check of the step finds the task query not running any longer and retries the task,
+ *     which starts from the committed progress of the task.
+ *
+ * Returns:
+ *   - VOID
+ */
+CREATE OR REPLACE FUNCTION send_task_progress(
+    lambda_function_arn TEXT,
+    lambda_region TEXT,
+    request_body JSON
+)
+RETURNS VOID
+    LANGUAGE 'plpgsql'
+    VOLATILE
+AS $BODY$
+DECLARE
+    max_attempts CONSTANT INT := 5;
+    attempts INT := 0;
+    error_detail TEXT;
+BEGIN
+    LOOP
+        BEGIN
+            PERFORM aws_lambda.invoke(aws_commons.create_lambda_function_arn(lambda_function_arn, lambda_region),
+                request_body, 'Event');
+            RETURN;
+
+            EXCEPTION WHEN OTHERS THEN
+                IF NOT is_retryable_lambda_error(SQLSTATE, SQLERRM) THEN
+                    RAISE;
+                END IF;
+
+                GET STACKED DIAGNOSTICS error_detail = PG_EXCEPTION_DETAIL;
+                -- Raises once max_attempts is reached, otherwise exponential backoff: 1 s, 2 s, 4 s, 8 s, 16 s
+                PERFORM wait_before_retry(format('Progress report of task %s', request_body->'processUpdate'->>'taskId'),
+                    SQLSTATE, SQLERRM, error_detail, attempts, max_attempts, 1000, 16000);
+        END;
+
+        attempts := attempts + 1;
+    END LOOP;
+END
+$BODY$;
+
+/**
  * Function: report_task_progress
  *
  * Purpose:
- *   Reports the progress of a specific task by invoking the report_progress function,
- *   which triggers an AWS Lambda function with a payload containing task update information.
+ *   Reports the progress of a specific task to the step Lambda, but only after the task transaction committed.
  *
  * Arguments:
  *   - lambda_function_arn (TEXT): ARN of the Lambda function to invoke.
@@ -928,12 +988,18 @@ $$ LANGUAGE plpgsql VOLATILE;
  *   - task_output (JSONB): Output data of the task.
  *
  * Behavior:
- *   - Invokes the Lambda function asynchronously ('Event') with a JSON object containing
- *     type 'SpaceBasedTaskUpdate', the task ID, and the task output.
- *   - Retries transient Invoke API failures (see is_retryable_lambda_error()) with exponential backoff:
- *     1 s, 2 s, 4 s, 8 s, 16 s. Afterwards the error is raised (see wait_before_retry()).
- *     A retried call may lead to a duplicate UPDATE_CALLBACK, if the failed request reached Lambda nevertheless.
- *     That is fine, as the step ignores duplicate task updates (Lambda delivers async events at least once anyway).
+ *   - Builds a JSON request with type 'SpaceBasedTaskUpdate', the task ID and the task output and registers
+ *     SELECT send_task_progress(...) with asyncify(query, true). asyncify() keeps it in xyz.next_thread, and
+ *     _create_asyncify_query_block() (ext.sql) starts it in a new thread after its COMMIT, the same mechanism as
+ *     DatabaseBasedStep.deferAfterCommit(). send_task_progress() invokes the Lambda function.
+ *   - Nothing is sent if the transaction or an enclosing EXCEPTION block rolls back, or if the backend is
+ *     terminated before the COMMIT. A sent progress therefore always belongs to committed work.
+ *   - The follow-up thread carries the labels of the task query, so a cancel of the step kills it as well and the
+ *     state check of the step sees the task as running until the report was sent.
+ *   - Only one deferred query can be registered per asyncify thread, a later registration replaces the earlier one.
+ *     So a task query must call report_task_progress exactly once, as the last work of its transaction.
+ *   - It stores nothing. The writer-side imports store the same task output as the committed progress of the task
+ *     right before, in the same transaction (see store_committed_output()).
  *
  * Returns:
  *   - VOID
@@ -950,9 +1016,6 @@ RETURNS VOID
     VOLATILE
 AS $BODY$
 DECLARE
-    max_attempts CONSTANT INT := 5;
-    attempts INT := 0;
-    error_detail TEXT;
     request_body JSON := json_build_object(
         'type','UPDATE_CALLBACK',
         'step', step_payload,
@@ -963,25 +1026,65 @@ DECLARE
         )
     );
 BEGIN
-    LOOP
-        BEGIN
-            PERFORM aws_lambda.invoke(aws_commons.create_lambda_function_arn(lambda_function_arn, lambda_region),
-                request_body, 'Event');
-            RETURN;
+    PERFORM asyncify(format('SELECT send_task_progress(%L, %L, %L::JSON)',
+        lambda_function_arn, lambda_region, request_body::TEXT), true);
+END
+$BODY$;
 
-            EXCEPTION WHEN OTHERS THEN
-                IF NOT is_retryable_lambda_error(SQLSTATE, SQLERRM) THEN
-                    RAISE;
-                END IF;
-
-                GET STACKED DIAGNOSTICS error_detail = PG_EXCEPTION_DETAIL;
-                -- Raises once max_attempts is reached, otherwise exponential backoff: 1 s, 2 s, 4 s, 8 s, 16 s
-                PERFORM wait_before_retry(format('Progress report of task %s', task_id), SQLSTATE, SQLERRM,
-                    error_detail, attempts, max_attempts, 1000, 16000);
-        END;
-
-        attempts := attempts + 1;
-    END LOOP;
+/**
+ * Function: store_committed_output
+ *
+ * Purpose:
+ *   Stores the output of a task of a writer-side import as the committed progress of the task (column committed_output
+ *   of the job table of the step), in the same transaction as the data of the task. Retry and resume of the step
+ *   restore task_output from it, so they start from the committed state.
+ *
+ * Arguments:
+ *   - task_id (INT): Identifier of the task.
+ *   - task_output (JSONB): Output data of the task, the same that is reported with report_task_progress() afterwards.
+ *
+ * Behavior:
+ *   - The job table is resolved from the query context (schema, stepId) of the task query.
+ *   - task_output is merged into committed_output, like the step merges a reported task output into task_output (see
+ *     ImportQueryBuilder.buildTaskOutputMergeExpression()): its properties replace the stored ones, except for the counts
+ *     in written, which are summed up. Every batch commits once, so each batch is counted once. The counts are only added
+ *     for a greater endI: a batch stored again with the same endI (two queries of the task wrote the same batch) keeps the
+ *     counts, like the step rejects its repeated report.
+ *   - The update is skipped for finalized tasks and if the new progress.endI is lower than the stored one (a missing
+ *     endI counts as -1), so the committed progress never moves backwards.
+ *
+ * Returns:
+ *   - VOID
+ */
+CREATE OR REPLACE FUNCTION store_committed_output(
+    task_id INT,
+    task_output JSONB
+)
+RETURNS VOID
+    LANGUAGE 'plpgsql'
+    VOLATILE
+AS $BODY$
+BEGIN
+    EXECUTE format($fmt$UPDATE %s t SET committed_output = (COALESCE(t.committed_output, '{}'::JSONB) || $1) || CASE
+            WHEN $1 -> 'written' IS NULL THEN '{}'::JSONB
+            --The same endI again (two queries of the task wrote the same batch): keep the counts, count the batch once
+            WHEN COALESCE(($1 #>> '{progress,endI}')::BIGINT, -1) <= COALESCE((t.committed_output #>> '{progress,endI}')::BIGINT, -1)
+                THEN CASE WHEN t.committed_output ? 'written' THEN jsonb_build_object('written', t.committed_output -> 'written')
+                    ELSE '{}'::JSONB END
+            ELSE jsonb_build_object('written', jsonb_build_object(
+                'inserted', COALESCE((t.committed_output #>> '{written,inserted}')::BIGINT, 0)
+                          + COALESCE(($1 #>> '{written,inserted}')::BIGINT, 0),
+                'updated', COALESCE((t.committed_output #>> '{written,updated}')::BIGINT, 0)
+                          + COALESCE(($1 #>> '{written,updated}')::BIGINT, 0),
+                'deleted', COALESCE((t.committed_output #>> '{written,deleted}')::BIGINT, 0)
+                          + COALESCE(($1 #>> '{written,deleted}')::BIGINT, 0),
+                'rows', COALESCE((t.committed_output #>> '{written,rows}')::BIGINT, 0)
+                          + COALESCE(($1 #>> '{written,rows}')::BIGINT, 0)
+            ))
+        END
+        WHERE t.task_id = $2 AND t.finalized = false
+        AND COALESCE(($1 #>> '{progress,endI}')::BIGINT, -1) >= COALESCE((t.committed_output #>> '{progress,endI}')::BIGINT, -1)$fmt$,
+        get_table_reference(context()->>'schema', context()->>'stepId', 'JOB_TABLE')) USING task_output, task_id;
 END
 $BODY$;
 
@@ -1099,7 +1202,8 @@ $BODY$;
  *
  * Behavior:
  *   - Executes the import using execute_import_from_s3.
- *   - Reports import statistics and file size to Lambda via report_task_progress.
+ *   - Stores import statistics and file size as the committed progress of the task (store_committed_output) in the same
+ *     transaction as the import and reports them to Lambda via report_task_progress, which sends them after the COMMIT.
  *   - On error, executes the failure callback.
  *
  * Returns:
@@ -1130,6 +1234,7 @@ BEGIN
 	$wrappedinner$
 	DECLARE
         import_statistics TEXT;
+        task_output JSONB;
 
         task_id INT := $wrappedouter$||task_id||$wrappedouter$::INT;
         schema TEXT := '$wrappedouter$||schema||$wrappedouter$'::TEXT;
@@ -1158,17 +1263,19 @@ BEGIN
             s3_region
         ) INTO import_statistics;
 
+        task_output := jsonb_build_object(
+                'importStatistics', import_statistics,
+                'fileBytes', file_bytes,
+		        'targetVersion', target_version,
+                'type', 'ImportOutput'
+            );
+        PERFORM store_committed_output(task_id, task_output);
 		PERFORM report_task_progress(
 			 lambda_function_arn,
 			 lambda_region,
 			 step_payload,
 			 task_id,
-		     jsonb_build_object(
-                'importStatistics', import_statistics,
-                'fileBytes', file_bytes,
-		        'targetVersion', target_version,
-                'type', 'ImportOutput'
-            )
+		     task_output
 		);
 
 		EXCEPTION
@@ -1686,6 +1793,8 @@ $BODY$;
 /**
  * Executes one default-import range through the PostgreSQL express writer and
  * reports progress using the existing tasked-import callback protocol.
+ * The progress is stored as the committed progress of the task (see store_committed_output()) in the same transaction
+ * as the batch and sent to the step Lambda after the COMMIT (see report_task_progress()).
  */
 --super_bound_version was added; drop the old signature so a reused versioned schema does not keep a stale overload
 DROP FUNCTION IF EXISTS perform_express_import_from_tmp_table_task(INT, REGCLASS, REGCLASS, REGCLASS, TEXT, BIGINT, NUMERIC, TEXT, BIGINT, BOOLEAN, JSON, TEXT, TEXT, TEXT);
@@ -1719,6 +1828,7 @@ BEGIN
         batch_result RECORD;
         blank_rows BIGINT;
         last_i BIGINT;
+        task_output JSONB;
         task_id INT := $wrappedouter$||task_id||$wrappedouter$::INT;
         source_tbl REGCLASS := to_regclass('$wrappedouter$||source_tbl::TEXT||$wrappedouter$');
         target_tbl REGCLASS := to_regclass('$wrappedouter$||target_tbl::TEXT||$wrappedouter$');
@@ -1757,35 +1867,33 @@ BEGIN
         END IF;
 
         IF batch_result.finished AND blank_rows > 0 THEN
-            PERFORM report_task_progress(lambda_function_arn, lambda_region, step_payload, task_id,
-                jsonb_build_object(
+            task_output := jsonb_build_object(
                     'progress', jsonb_build_object('type', 'ImportOutput$ImportProgress', 'tmpTableLoaded', false,
                         'startI', range_start, 'endI', last_i),
                     'expressImport', true,
                     'written', jsonb_build_object('inserted', 0, 'updated', 0, 'deleted', 0, 'rows', blank_rows),
                     'targetVersion', current_version,
-                    'type', 'ImportOutput'));
+                    'type', 'ImportOutput');
+            PERFORM store_committed_output(task_id, task_output);
+            PERFORM report_task_progress(lambda_function_arn, lambda_region, step_payload, task_id, task_output);
         ELSIF batch_result.finished THEN
-            PERFORM report_task_progress(
-                lambda_function_arn,
-                lambda_region,
-                step_payload,
-                task_id,
-                jsonb_build_object(
+            task_output := jsonb_build_object(
                     'progress', jsonb_build_object(
                         'type', 'ImportOutput$ImportProgress',
                         'tmpTableLoaded', true
                     ),
                     'type', 'ImportOutput'
-                )
-            );
-        ELSE
+                );
+            PERFORM store_committed_output(task_id, task_output);
             PERFORM report_task_progress(
                 lambda_function_arn,
                 lambda_region,
                 step_payload,
                 task_id,
-                jsonb_build_object(
+                task_output
+            );
+        ELSE
+            task_output := jsonb_build_object(
                     'progress', jsonb_build_object(
                         'type', 'ImportOutput$ImportProgress',
                         'tmpTableLoaded', false,
@@ -1808,7 +1916,14 @@ BEGIN
                         AND batch_result.pulled_bytes > (target_mb * 1024 * 1024)::BIGINT,
                     'targetVersion', current_version,
                     'type', 'ImportOutput'
-                )
+                );
+            PERFORM store_committed_output(task_id, task_output);
+            PERFORM report_task_progress(
+                lambda_function_arn,
+                lambda_region,
+                step_payload,
+                task_id,
+                task_output
             );
         END IF;
     EXCEPTION
@@ -1838,6 +1953,8 @@ $BODY$;
  *     (no count limit if max_features is NULL). The batch is always a contiguous range of i, so a task resumes at the
  *     reported endI + 1.
  *   - Expects source rows to contain one GeoJSON Feature per jsondata entry.
+ *   - The progress is stored as the committed progress of the task (see store_committed_output()) in the same transaction
+ *     as the batch and sent to the step Lambda after the COMMIT (see report_task_progress()).
  */
 CREATE OR REPLACE FUNCTION perform_import_from_tmp_table_task(
         task_id INT,
@@ -1877,6 +1994,7 @@ BEGIN
         first_available_bytes BIGINT := NULL;
         first_available_id TEXT := NULL;
         import_statistics TEXT;
+        task_output JSONB;
 
         task_id INT := $wrappedouter$||task_id||$wrappedouter$::INT;
         source_tbl REGCLASS := '$wrappedouter$||coalesce(source_tbl::TEXT, $v$null$v$)||$wrappedouter$'::REGCLASS;
@@ -1971,27 +2089,30 @@ BEGIN
             EXECUTE format('SELECT count(*), max(i) FROM %s WHERE i >= %s', source_tbl, range_start)
                 INTO pulled_count, selected_range_end;
             IF pulled_count > 0 THEN
-                PERFORM report_task_progress(lambda_function_arn, lambda_region, step_payload, task_id,
-                    jsonb_build_object(
+                task_output := jsonb_build_object(
                         'progress', jsonb_build_object('type', 'ImportOutput$ImportProgress', 'tmpTableLoaded', false,
                             'startI', range_start, 'endI', selected_range_end),
                         'written', jsonb_build_object('inserted', 0, 'updated', 0, 'deleted', 0, 'rows', pulled_count),
                         'targetVersion', currentVersion,
-                        'type', 'ImportOutput'));
+                        'type', 'ImportOutput');
+                PERFORM store_committed_output(task_id, task_output);
+                PERFORM report_task_progress(lambda_function_arn, lambda_region, step_payload, task_id, task_output);
                 RETURN;
             END IF;
-            PERFORM report_task_progress(
-                 lambda_function_arn,
-                 lambda_region,
-                 step_payload,
-                 task_id,
-                 jsonb_build_object(
+            task_output := jsonb_build_object(
                     'progress', jsonb_build_object(
                         'type', 'ImportOutput$ImportProgress',
                         'tmpTableLoaded', true
                     ),
                     'type', 'ImportOutput'
-                )
+                );
+            PERFORM store_committed_output(task_id, task_output);
+            PERFORM report_task_progress(
+                 lambda_function_arn,
+                 lambda_region,
+                 step_payload,
+                 task_id,
+                 task_output
             );
             RETURN;
         END IF;
@@ -2018,12 +2139,7 @@ BEGIN
                 )::jsonb
         INTO write_result;
 
-		PERFORM report_task_progress(
-			 lambda_function_arn,
-			 lambda_region,
-			 step_payload,
-			 task_id,
-		     jsonb_build_object(
+        task_output := jsonb_build_object(
                 'progress', jsonb_build_object(
                     'type', 'ImportOutput$ImportProgress',
                     'tmpTableLoaded', false,
@@ -2039,7 +2155,14 @@ BEGIN
                     'updated', (write_result->>'updatedCount')::BIGINT,
                     'deleted', (write_result->>'deletedCount')::BIGINT,
                     'rows', selected_range_end - range_start + 1
-                )) ELSE '{}'::JSONB END
+                )) ELSE '{}'::JSONB END;
+        PERFORM store_committed_output(task_id, task_output);
+		PERFORM report_task_progress(
+			 lambda_function_arn,
+			 lambda_region,
+			 step_payload,
+			 task_id,
+		     task_output
 		);
 
 		EXCEPTION

@@ -72,7 +72,7 @@ public class ImportQueryBuilder extends TaskedSpaceBasedQueryBuilder {
 
   /**
    * Sums up the {@code written} of the batches. A batch is counted once, as {@link #buildTaskOutputUpdateCondition()} rejects
-   * duplicate updates.
+   * duplicate updates. store_committed_output() in transport.sql sums up the committed output the same way.
    */
   @Override
   protected SQLQuery buildTaskOutputMergeExpression() {
@@ -92,6 +92,11 @@ public class ImportQueryBuilder extends TaskedSpaceBasedQueryBuilder {
         END
         """)
         .withQueryFragment("defaultMerge", super.buildTaskOutputMergeExpression());
+  }
+
+  @Override
+  protected boolean usesCommittedOutput() {
+    return true;
   }
 
   public SQLQuery buildNextVersionQuery(String versionTable){
@@ -129,6 +134,25 @@ public class ImportQueryBuilder extends TaskedSpaceBasedQueryBuilder {
             .withNamedParameter("lambdaFunctionArn", lambdaArn)
             .withNamedParameter("lambdaRegion", ownLambdaRegion)
             .withQueryFragment("failureCallback", failureCallback);
+  }
+
+  /**
+   * Builds a task query which only resends the given, already committed task output, without writing any data.
+   * It is used for a task whose work was committed, but whose progress report got lost. The output goes through a task
+   * query and its regular progress callback on purpose: the step then finalizes the task in onAsyncUpdate() like any other
+   * task, instead of needing a second way to finalize tasks and start the next ones.
+   */
+  public SQLQuery buildResendCommittedOutputQuery(int taskId, String serializedTaskOutput, String serializedImportStep,
+                                                  String lambdaArn, String ownLambdaRegion) {
+    return new SQLQuery("SELECT report_task_progress(#{lambdaFunctionArn}, #{lambdaRegion}, #{stepPayload}::JSON->'step', "
+            + "#{taskId}, #{taskOutput}::JSONB)")
+            .withContext(getQueryContext())
+            .withAsync(true)
+            .withNamedParameter("lambdaFunctionArn", lambdaArn)
+            .withNamedParameter("lambdaRegion", ownLambdaRegion)
+            .withNamedParameter("stepPayload", serializedImportStep)
+            .withNamedParameter("taskId", taskId)
+            .withNamedParameter("taskOutput", serializedTaskOutput);
   }
 
   public SQLQuery buildCreateImportTriggerForEmptyLayers(String targetAuthor, long targetSpaceVersion, boolean retainMetadata){

@@ -37,6 +37,7 @@ import static com.here.xyz.util.web.XyzWebClient.WebClientException;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonView;
+import com.here.xyz.XyzSerializable;
 import com.here.xyz.events.ContextAwareEvent;
 import com.here.xyz.events.UpdateStrategy;
 import com.here.xyz.jobs.steps.Config;
@@ -555,34 +556,76 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
     }
   }
 
+  /**
+   * The decision which work a task query starts with, based on the output stored for the task.
+   * <p>
+   * A retry or resume of the task restores the stored output from the progress which was committed together with the data
+   * (see {@link com.here.xyz.jobs.steps.impl.transport.tools.ImportQueryBuilder}), so a stored output always describes
+   * committed work, even if its progress report got lost:
+   * <ul>
+   *   <li>No stored output: the file was not imported yet, import it ({@link Kind#IMPORT_FILE}).</li>
+   *   <li>FeatureWriter import: phase 1 (S3 into the temporary table) is committed, continue phase 2 after the last committed
+   *   batch ({@link Kind#IMPORT_BATCH}).</li>
+   *   <li>Import into an empty layer: the file was imported already, only resend the committed output, so that the task gets
+   *   finalized ({@link Kind#RESEND_COMMITTED_OUTPUT}). Importing the file again is not idempotent. The output is resent through
+   *   a task query (and not handled directly here), so that the regular progress callback finalizes the task: that keeps
+   *   {@code onAsyncUpdate()} the only place which finalizes tasks and starts the next ones.</li>
+   * </ul>
+   *
+   * @param kind The work to start with
+   * @param rangeStart The first i of the temporary table to import (only relevant for {@link Kind#IMPORT_BATCH})
+   */
+  record TaskStart(TaskStart.Kind kind, long rangeStart) {
+    enum Kind {
+      IMPORT_FILE, IMPORT_BATCH, RESEND_COMMITTED_OUTPUT
+    }
+
+    static TaskStart of(boolean useFeatureWriter, ImportOutput storedOutput) {
+      if (storedOutput == null)
+        return new TaskStart(Kind.IMPORT_FILE, 1);
+      if (useFeatureWriter)
+        return new TaskStart(Kind.IMPORT_BATCH, storedOutput.progress() != null && storedOutput.progress().endI() > 0
+            ? storedOutput.progress().endI() + 1 : 1);
+      return new TaskStart(Kind.RESEND_COMMITTED_OUTPUT, 1);
+    }
+  }
+
   @Override
   protected SQLQuery buildTaskQuery(Integer taskId, ImportInput taskInput, String failureCallback)
           throws WebClientException {
 
-    //Resume support for non-empty (FeatureWriter) imports: if we already have a previous task output,
-    //the S3 -> tmp-table import (phase 1) was at least started. Skip phase 1 and resume phase 2
-    //(batched import from tmp table) starting from the last reported endI + 1.
-    if (useFeatureWriter()) {
-      try {
-        ImportOutput previous = loadTaskOutput(taskId);
-        if (previous != null) {
-          long resumeStartI = previous.progress() != null && previous.progress().endI() > 0
-                  ? previous.progress().endI() + 1 : 1;
-          infoLog(STEP_EXECUTE, "Resume task " + taskId + " - skipping phase 1, " +
-                  "starting phase 2 at startI=" + resumeStartI + " with targetVersion "+taskInput.targetVersion());
-
-          return buildImportFromTmpTableTaskQuery(taskId, resumeStartI, taskInput.targetVersion(), failureCallback);
-        }
-      } catch (SQLException | TooManyResourcesClaimed e) {
-        //Resume detection failed -> fall back to normal phase 1 start
-        errorLog(STEP_EXECUTE, e, "Resume detection failed for task " + taskId + " - falling back to fresh start. " + e.getMessage());
-        throw new StepException("Resume detection failed for task " + taskId + " - falling back to fresh start. " + e.getMessage(), e);
-      }
+    //Resume support: if the task already has a (committed) task output, phase 1 or the import into the empty layer was
+    //committed already, see TaskStart
+    ImportOutput stored;
+    try {
+      stored = loadTaskOutput(taskId);
+    }
+    catch (SQLException | TooManyResourcesClaimed e) {
+      errorLog(STEP_EXECUTE, e, "Resume detection failed for task " + taskId + " - falling back to fresh start. " + e.getMessage());
+      throw new StepException("Resume detection failed for task " + taskId + " - falling back to fresh start. " + e.getMessage(), e);
     }
 
-    return getQueryBuilder().buildImportTaskQuery(format, taskId, taskInput, new LambdaStepRequest().withStep(this).serialize(),
-                    getwOwnLambdaArn().toString(), getwOwnLambdaArn().getRegion(),
-                    useFeatureWriter(), failureCallback);
+    TaskStart start = TaskStart.of(useFeatureWriter(), stored);
+    switch (start.kind()) {
+      case IMPORT_BATCH -> {
+        infoLog(STEP_EXECUTE, "Resume task " + taskId + " - skipping phase 1, " +
+                "starting phase 2 at startI=" + start.rangeStart() + " with targetVersion "+taskInput.targetVersion());
+
+        return buildImportFromTmpTableTaskQuery(taskId, start.rangeStart(), taskInput.targetVersion(), failureCallback);
+      }
+      case RESEND_COMMITTED_OUTPUT -> {
+        infoLog(STEP_EXECUTE, "Resume task " + taskId + " - the file was imported already, resending the committed output "
+            + "through a task query, so that the regular callback finalizes the task.");
+
+        return getQueryBuilder().buildResendCommittedOutputQuery(taskId, XyzSerializable.serialize(stored),
+            new LambdaStepRequest().withStep(this).serialize(), getwOwnLambdaArn().toString(), getwOwnLambdaArn().getRegion());
+      }
+      default -> {
+        return getQueryBuilder().buildImportTaskQuery(format, taskId, taskInput, new LambdaStepRequest().withStep(this).serialize(),
+                        getwOwnLambdaArn().toString(), getwOwnLambdaArn().getRegion(),
+                        useFeatureWriter(), failureCallback);
+      }
+    }
   }
 
   private SQLQuery buildImportFromTmpTableTaskQuery(int taskId, long rangeStart, long targetVersion, String failureCallback)
@@ -669,7 +712,8 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
    * Adds how the features were written: An import into an empty layer inserts all rows. Otherwise, the batches report what they have
    * written, the rest is unchanged. The counts stay null if the batches of a task did not report all of its rows (e.g., some ran
    * with a previous version).
-   * NOTE: If a batch has written, but its report got lost, a resume writes it again and counts it as updated. This is not detected.
+   * NOTE: If a batch has written, but its report got lost, a retry or resume does not write it again: it restores the task output
+   * committed with the batch, which contains its counts already (see store_committed_output() in transport.sql).
    * NOTE: #useFeatureWriter() can not tell the kind of import anymore, as the target has changed by now.
    */
   static FeatureStatistics withWrittenFeatures(FeatureStatistics statistics, List<ImportOutput> taskOutputs) {
