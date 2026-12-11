@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017-2024 HERE Europe B.V.
+ * Copyright (C) 2017-2026 HERE Europe B.V.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -42,6 +42,9 @@ import io.vertx.core.json.JsonObject;
 import io.vertx.core.json.jackson.DatabindCodec;
 import io.vertx.ext.web.RoutingContext;
 import io.vertx.ext.web.openapi.router.RouterBuilder;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.util.regex.Pattern;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -50,6 +53,11 @@ import org.apache.logging.log4j.Marker;
 public class SubscriptionApi extends SpaceBasedApi {
   private static final Logger logger = LogManager.getLogger();
   private static final String JOB_TARGET_PREFIX = "job:";
+  private static final String SQS_TARGET_PREFIX = "sqs:";
+  private static final Pattern HTTP_TARGET_PREFIX = Pattern.compile("^https?://", Pattern.CASE_INSENSITIVE);
+  //Queue names have up to 80 characters, including the suffix ".fifo" of FIFO queues
+  private static final Pattern SQS_QUEUE_ARN = Pattern.compile(
+      "^arn:aws[a-z-]*:sqs:[a-z]{2}(-[a-z]+)+-\\d+:\\d{12}:(?=[A-Za-z0-9_.-]{1,80}$)[A-Za-z0-9_-]+(\\.fifo)?$");
 
   public SubscriptionApi(RouterBuilder rb) {
     rb.getRoute("getSubscriptions").setDoValidation(false).addHandler(this::getSubscriptions);
@@ -174,6 +182,8 @@ public class SubscriptionApi extends SpaceBasedApi {
     if (subscription.getDestination() == null)
       throw new HttpException(BAD_REQUEST, "Validation failed. The property 'destination' cannot be empty.");
 
+    validateDestinationFormat(subscription.getDestination());
+
     if (subscription.getConfig() == null || subscription.getConfig().getType() == null)
       throw new HttpException(BAD_REQUEST, "Validation failed. The property config 'type' cannot be empty.");
 
@@ -200,6 +210,34 @@ public class SubscriptionApi extends SpaceBasedApi {
       } catch (ValidationException e) {
         throw new HttpException(BAD_REQUEST, "Validation failed. Invalid spatial filter: " + e.getMessage());
       }
+    }
+  }
+
+  /**
+   * Validates the format of destinations that point to a generic notification target: an Amazon SQS queue
+   * ({@code sqs:{queueArn}}) or an HTTP endpoint ({@code http://...} or {@code https://...}) that receives the notifications as POST
+   * requests. Other destinations are not checked here.
+   */
+  static void validateDestinationFormat(String destination) throws HttpException {
+    if (destination.startsWith(SQS_TARGET_PREFIX)) {
+      if (!SQS_QUEUE_ARN.matcher(destination.substring(SQS_TARGET_PREFIX.length())).matches())
+        throw new HttpException(BAD_REQUEST, "Validation failed. The destination '" + destination
+            + "' is not a valid SQS queue ARN, expected sqs:arn:{partition}:sqs:{region}:{accountId}:{queueName}.");
+    }
+    else if (HTTP_TARGET_PREFIX.matcher(destination).lookingAt()) {
+      URI uri;
+      try {
+        uri = new URI(destination);
+      }
+      catch (URISyntaxException e) {
+        throw new HttpException(BAD_REQUEST, "Validation failed. The destination '" + destination + "' is not a valid URL.");
+      }
+      if (StringUtils.isEmpty(uri.getHost()))
+        throw new HttpException(BAD_REQUEST, "Validation failed. The destination URL '" + destination + "' has no host.");
+      if (uri.getRawUserInfo() != null)
+        throw new HttpException(BAD_REQUEST, "Validation failed. The destination URL must not contain user information.");
+      if (uri.getRawFragment() != null)
+        throw new HttpException(BAD_REQUEST, "Validation failed. The destination URL must not contain a fragment.");
     }
   }
 

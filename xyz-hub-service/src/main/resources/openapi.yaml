@@ -3806,6 +3806,10 @@ components:
         destination:
           description: >-
             The destination for the subscribed notification.
+            `sqs:{queueArn}` refers to an Amazon SQS queue and must contain a valid queue ARN.
+            `http://...` or `https://...` refers to an HTTP endpoint receiving the notifications as POST requests
+            and must be an absolute URL with a host, without user information or fragment.
+            Implementations may restrict which destinations they support.
           type: string
         config:
           $ref: '#/components/schemas/SubscriptionConfig'
