@@ -82,5 +82,19 @@
     "status": 400,
     "cause": "There is no object with content below ${s3Uri}.",
     "action": "Please, check the bucket and the prefix of the provided inputs, or upload the input files before creating the job"
+  },
+  {
+    "title": "The S3 location of the inputs is incomplete.",
+    "code": "E319013",
+    "status": 400,
+    "cause": "Inputs from S3 need a bucket and a non-empty prefix.",
+    "action": "Please, provide the bucket and the prefix below which the input files are stored"
+  },
+  {
+    "title": "The provided bucket can not be used for inputs.",
+    "code": "E319014",
+    "status": 403,
+    "cause": "The bucket is reserved for the service.",
+    "action": "Please, upload the input files to the job or provide them from a bucket of your own"
   }
 ]

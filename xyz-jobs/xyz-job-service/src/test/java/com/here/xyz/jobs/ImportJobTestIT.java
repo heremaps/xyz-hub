@@ -18,6 +18,8 @@
  */
 package com.here.xyz.jobs;
 
+import static com.here.xyz.util.Random.randomAlpha;
+
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.here.xyz.XyzSerializable;
 import com.here.xyz.jobs.datasets.DatasetDescription;
@@ -36,6 +38,7 @@ import com.here.xyz.models.hub.Space.ConnectorRef;
 import io.vertx.core.json.JsonObject;
 import java.util.HashMap;
 import java.util.stream.Collectors;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
@@ -50,6 +53,12 @@ import java.util.Map;
  */
 @Disabled
 public class ImportJobTestIT extends JobTest {
+  /**
+   * The bucket of the inputs provided with InputsFromS3. It must not be the bucket of the service (JOBS_S3_BUCKET), which is rejected as
+   * an input location. It is created by the localstack setup scripts.
+   */
+  private static final String INPUT_BUCKET = "test-input-bucket";
+  private final String inputPrefix = getClass().getSimpleName() + "_" + randomAlpha(5) + "/";
   private FeatureCollection setupFeatures;
 
   @BeforeEach
@@ -62,6 +71,11 @@ public class ImportJobTestIT extends JobTest {
     ), false);
     setupFeatures = createKnownFeatures("setup", 10);
     putFeatureCollectionToSpace(SPACE_ID, setupFeatures);
+  }
+
+  @AfterEach
+  public void cleanUpInputFiles() {
+    cleanS3Files(INPUT_BUCKET, inputPrefix);
   }
 
   @Test
@@ -91,7 +105,7 @@ public class ImportJobTestIT extends JobTest {
   @Test
   public void testImportWithReferencedS3Files() throws Exception {
     FeatureCollection importFeatures = createKnownFeatures("import", 5);
-    uploadFileToS3("s3_input_test/file.json", S3ContentType.APPLICATION_JSON,
+    uploadFileToS3(INPUT_BUCKET, inputPrefix + "file.json", S3ContentType.APPLICATION_JSON,
             toGeoJsonLines(importFeatures), false);
 
     Job importJob = buildImportJob(new Files<>().withInputSettings(
@@ -103,7 +117,7 @@ public class ImportJobTestIT extends JobTest {
     JsonObject jobPayload = new JsonObject(XyzSerializable.serialize(importJob))
             .put("inputs", new JsonObject()
                     .put("inputs", new JsonObject(XyzSerializable.serialize(
-                            new InputsFromS3().withBucket("test-bucket").withPrefix("s3_input_test/")))));
+                            new InputsFromS3().withBucket(INPUT_BUCKET).withPrefix(inputPrefix)))));
 
     createJob(jobPayload);
 
@@ -117,7 +131,7 @@ public class ImportJobTestIT extends JobTest {
   @Test
   public void testImportWithReferencedS3Files2() throws Exception {
     FeatureCollection importFeatures = createKnownFeatures("import", 5);
-    uploadFileToS3("s3_input_test/file.json", S3ContentType.APPLICATION_JSON,
+    uploadFileToS3(INPUT_BUCKET, inputPrefix + "file.json", S3ContentType.APPLICATION_JSON,
             toGeoJsonLines(importFeatures), false);
 
     Job importJob = buildImportJob(
@@ -128,7 +142,7 @@ public class ImportJobTestIT extends JobTest {
 
     createJob(importJob);
 
-    addS3InputToJob(importJob.getId(), "test-bucket", "s3_input_test/");
+    addS3InputToJob(importJob.getId(), INPUT_BUCKET, inputPrefix);
 
     startJob(importJob.getId());
     pollJobStatus(importJob.getId());
