@@ -37,8 +37,9 @@ import com.here.xyz.util.db.SQLQuery;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
-import java.util.regex.Matcher;
 import java.util.stream.Stream;
 
 public class GetFeaturesByBBoxClustered<E extends GetFeaturesByBBoxEvent, R extends XyzResponse> extends GetFeaturesByBBox<E, R> {
@@ -311,17 +312,37 @@ public class GetFeaturesByBBoxClustered<E extends GetFeaturesByBBoxEvent, R exte
   private static final String QUAD = "quadbin";
 
   /**
-   * @deprecated Please do not use this method for any new purposes.
-   * NOTE: This method works only if the query has no other parameter types than STRING.
-   * @param query
-   * @return
+   * Builds the filter condition which is part of the statement that {@link #generateQuadbinClusteringSQL} hands over (as text) to
+   * xyz_count_estimation(), which EXPLAINs it.
+   * The values of the filter must not become part of that SQL text. Instead, they are bound as parameters of the outer query and are
+   * quoted by the database ({@code quote_nullable}) while the EXPLAINed statement is concatenated. That way, a value can contain any
+   * character without changing the structure of the statement.
+   * Only the static parts of the filter get their quotes doubled, as they are part of a string literal of the outer query.
+   *
+   * @param propertiesQuery The filter condition having placeholders (?) for all keys and values
+   * @return A fragment to be placed inside of a string literal, which has its parameters as named parameters
    */
-  @Deprecated
-  private static String substituteCompletely(SQLQuery query) {
-    String sql = query.substitute().text();
-    for (Object param : query.parameters())
-      sql = sql.replaceFirst("\\?", Matcher.quoteReplacement("'" + param + "'"));
-    return sql;
+  private static SQLQuery buildCountEstimationFilter(SQLQuery propertiesQuery) {
+    SQLQuery filter = propertiesQuery.substitute();
+    String[] staticParts = filter.text().split("\\?", -1);
+    List<Object> values = filter.parameters();
+
+    if (staticParts.length != values.size() + 1)
+      throw new IllegalStateException("The count estimation filter has " + (staticParts.length - 1) + " placeholders for "
+          + values.size() + " parameters.");
+
+    StringBuilder estimationFilter = new StringBuilder();
+    Map<String, Object> namedParameters = new HashMap<>();
+    for (int i = 0; i < staticParts.length; i++) {
+      estimationFilter.append(staticParts[i].replace("'", "''"));
+      if (i < values.size()) {
+        String parameterName = "estimationFilterValue" + i;
+        estimationFilter.append("', quote_nullable(#{").append(parameterName).append("}::TEXT), '");
+        namedParameters.put(parameterName, String.valueOf(values.get(i)));
+      }
+    }
+
+    return new SQLQuery(estimationFilter.toString()).withNamedParameters(namedParameters);
   }
 
 
@@ -342,6 +363,7 @@ public class GetFeaturesByBBoxClustered<E extends GetFeaturesByBBoxEvent, R exte
         bboxSql = DhString.format( DhString.format("ST_MakeEnvelope(%%.%1$df,%%.%1$df,%%.%1$df,%%.%1$df, 4326)", 14 /*GEOMETRY_DECIMAL_DIGITS*/), bbox.minLon(), bbox.minLat(), bbox.maxLon(), bbox.maxLat() ),
         coveringQksSql = ( !isTileRequest ? DhString.format("select xyz_qk_lrc2qk(rowy,colx,level) as qk from xyz_qk_envelope2lrc( %s, %d)", bboxSql, effectiveLevel)
             :" SELECT unnest(xyz_qk_child_calculation('"+(tile.asQuadkey() == null ? 0 :tile.asQuadkey())+"',"+resolution+",null)) as qk" );
+    SQLQuery countEstimationFilter = null;
     if( clippedOnBbox )
       resultQkGeo = DhString.format("ST_Intersection(%s,%s)", resultQkGeo, bboxSql);
 
@@ -368,15 +390,17 @@ public class GetFeaturesByBBoxClustered<E extends GetFeaturesByBBoxEvent, R exte
                   "      'select 1 from ${schema}.${headTable}"+
                   "       WHERE ST_Intersects(geo, xyz_qk_qk2bbox(''',qk,''')) "+
                   " AND "+
-                  substituteCompletely(generatePropertiesQuery(event)).replaceAll("'","''")+
+                  "${{countEstimationFilter}}"+
                   "')) as inner_cond_est_cnt ) ";
+          SQLQuery propertiesQuery = generatePropertiesQuery(event);
+          countEstimationFilter = buildCountEstimationFilter(propertiesQuery != null ? propertiesQuery : new SQLQuery("TRUE"));
         }
         else
           pureEstimation = _pureEstimation;
         break;
     }
 
-    return new SQLQuery(
+    SQLQuery query = new SQLQuery(
         /*cte begin*/
         "with  "+
             "tblinfo as "+
@@ -431,6 +455,11 @@ public class GetFeaturesByBBoxClustered<E extends GetFeaturesByBBoxEvent, R exte
         .withVariable(SCHEMA, getSchema())
         .withVariable("headTable", getDefaultTable((E) event) + HEAD_TABLE_SUFFIX)
         .withQueryFragment("propertiesQuery", event.getPropertiesQuery() != null ? generatePropertiesQuery(event) : new SQLQuery("TRUE"));
+
+    if (countEstimationFilter != null)
+      query.setQueryFragment("countEstimationFilter", countEstimationFilter);
+
+    return query;
   }
 
   //------------------------- Hexbin / H3 related -------------------------

@@ -19,12 +19,22 @@
 
 package com.here.xyz.psql.query;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.here.xyz.events.GetFeaturesByBBoxEvent;
+import com.here.xyz.events.PropertiesQuery;
+import com.here.xyz.events.PropertyQuery;
+import com.here.xyz.events.PropertyQuery.QueryOperation;
+import com.here.xyz.events.PropertyQueryList;
+import com.here.xyz.events.SearchForFeaturesEvent;
 import com.here.xyz.models.geojson.coordinates.BBox;
+import com.here.xyz.util.db.SQLQuery;
+import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -95,5 +105,126 @@ class GetFeaturesByBBoxClusteredTest {
     String expected = "xyz_h3_buffered_bbox(179.00000000000000, 0.00000000000000, 180.00000000000000, 2.00000000000000, "
         + "2.5 * h3_ext.h3_get_hexagon_edge_length_avg(5, 'm'))";
     assertTrue(sql.contains(expected), expected + " missing in: " + sql);
+  }
+
+  private static GetFeaturesByBBoxEvent quadbinEvent(String countMode, String propertiesQuery) {
+    Map<String, Object> params = new HashMap<>();
+    if (countMode != null)
+      params.put("countmode", countMode);
+    GetFeaturesByBBoxEvent event = event(params);
+    event.setClusteringType("quadbin");
+    if (propertiesQuery != null)
+      event.setPropertiesQuery(PropertiesQuery.fromString(propertiesQuery, "", false));
+    return event;
+  }
+
+  private static SQLQuery quadbinQuery(GetFeaturesByBBoxEvent event) throws Exception {
+    GetFeaturesByBBoxClustered<GetFeaturesByBBoxEvent, ?> queryRunner = new GetFeaturesByBBoxClustered<>(event) {
+      @Override
+      protected String getSchema() {
+        return "public";
+      }
+
+      @Override
+      protected void checkCanSearchFor(SearchForFeaturesEvent event) {
+        //The index check needs a database, the integration tests cover it
+      }
+    };
+    return queryRunner.buildQuery(event).substitute();
+  }
+
+  private static int count(String text, String part) {
+    int count = 0;
+    for (int i = text.indexOf(part); i != -1; i = text.indexOf(part, i + part.length()))
+      count++;
+    return count;
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"estimated", "mixed"})
+  void quadbinEstimatesTheFilteredCount(String countMode) throws Exception {
+    assertTrue(quadbinQuery(quadbinEvent(countMode, "f.id=a")).text().contains("xyz_count_estimation("));
+  }
+
+  @Test
+  void quadbinWithoutCountModeIsMixed() throws Exception {
+    assertTrue(quadbinQuery(quadbinEvent(null, "f.id=a")).text().contains("xyz_count_estimation("));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"real", "bool"})
+  void quadbinWithRealCountsDoesNotEstimate(String countMode) throws Exception {
+    assertFalse(quadbinQuery(quadbinEvent(countMode, "f.id=a")).text().contains("xyz_count_estimation("));
+  }
+
+  @Test
+  void quadbinWithoutFilterUsesTheTableEstimation() throws Exception {
+    assertFalse(quadbinQuery(quadbinEvent("estimated", null)).text().contains("xyz_count_estimation("));
+  }
+
+  /**
+   * Builds a filter whose key and value did not pass the sanitizing of {@link PropertyQuery}, which strips quotes and brackets from all
+   * keys and values of a request. The connector must not rely on it when it builds SQL.
+   */
+  private static GetFeaturesByBBoxEvent quadbinEventWithRawFilter(String key, Object value) throws Exception {
+    PropertyQuery propertyQuery = new PropertyQuery().withOperation(QueryOperation.EQUALS);
+    setField(propertyQuery, "key", key);
+    setField(propertyQuery, "values", new ArrayList<>(List.of(value)));
+    PropertyQueryList conjunctions = new PropertyQueryList();
+    conjunctions.add(propertyQuery);
+    PropertiesQuery propertiesQuery = new PropertiesQuery();
+    propertiesQuery.add(conjunctions);
+
+    GetFeaturesByBBoxEvent event = quadbinEvent("estimated", null);
+    event.setPropertiesQuery(propertiesQuery);
+    return event;
+  }
+
+  private static void setField(Object target, String fieldName, Object value) throws Exception {
+    Field field = target.getClass().getDeclaredField(fieldName);
+    field.setAccessible(true);
+    field.set(target, value);
+  }
+
+  private static String withoutLabels(String sql) {
+    return sql.replaceAll("/\\*labels\\(.*?\\)\\*/ ", "");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "x'::TEXT) OR require('SELECT 1') IS NULL --",
+      "x'||(select 1)||'",
+      "a?b",
+      "a\\'b",
+      "$a$b"})
+  void quadbinEstimationBindsFilterValues(String value) throws Exception {
+    SQLQuery query = quadbinQuery(quadbinEventWithRawFilter("id", value));
+    String text = query.text();
+
+    //The request value must never become part of the SQL text, only a bound parameter
+    assertFalse(text.contains("require("), text);
+    assertFalse(text.contains("(select 1)"), text);
+    assertFalse(text.contains("$a$b"), text);
+    assertTrue(query.parameters().contains(value), "The raw value must be bound unchanged: " + query.parameters());
+
+    //The estimation quotes its one bound value on the server. The real count paths of the outer query bind it directly.
+    assertEquals(1, count(text, "quote_nullable("), text);
+    //Every placeholder has a parameter, also if the value contains a question mark
+    assertEquals(count(text, "?"), query.parameters().size(), text);
+  }
+
+  @Test
+  void quadbinEstimationBindsKeySegments() throws Exception {
+    SQLQuery query = quadbinQuery(quadbinEventWithRawFilter("properties.a'b", 1));
+    assertFalse(query.text().contains("a'b"), query.text());
+    assertFalse(query.text().contains("a''b"), query.text());
+    assertTrue(query.parameters().contains("a'b"), String.valueOf(query.parameters()));
+  }
+
+  @Test
+  void quadbinEstimationKeepsTheStructureOfBenignFilters() throws Exception {
+    String benign = withoutLabels(quadbinQuery(quadbinEventWithRawFilter("properties.type", "type1")).text()),
+        hostile = withoutLabels(quadbinQuery(quadbinEventWithRawFilter("properties.type", "ty'pe1')--")).text());
+    assertEquals(benign, hostile);
   }
 }

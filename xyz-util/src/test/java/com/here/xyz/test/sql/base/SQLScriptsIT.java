@@ -143,6 +143,80 @@ public class SQLScriptsIT extends SQLITBase {
     }
   }
 
+  private static void installCommonScripts(DataSourceProvider dsp) throws Exception {
+    Script.loadScripts(new ScriptResourcePath("/sql", "hub", "common"), dsp, "1.0.1").stream()
+        .filter(script -> "common.sql".equals(script.getScriptName()))
+        .forEach(script -> script.install());
+  }
+
+  private static boolean tableExists(DataSourceProvider dsp, String tableName) throws SQLException {
+    return new SQLQuery("SELECT to_regclass(#{tableName}) IS NOT NULL")
+        .withNamedParameter("tableName", tableName)
+        .run(dsp, rs -> rs.next() && rs.getBoolean(1));
+  }
+
+  @Test
+  public void requireIsNotImmutable() throws Exception {
+    try (DataSourceProvider dsp = getDataSourceProvider()) {
+      installCommonScripts(dsp);
+      String volatility = new SQLQuery("""
+          SELECT p.provolatile FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE p.proname = 'require' AND n.nspname = 'hub.common'
+          """).run(dsp, rs -> rs.next() ? rs.getString(1) : null);
+      assertEquals("require() must be VOLATILE, so that the planner never evaluates it", "v", volatility);
+    }
+  }
+
+  @Test
+  public void requireRejectsModuleNamesWhichAreNotIdentifiers() throws Exception {
+    String canary = "require_canary_" + System.nanoTime();
+    try (DataSourceProvider dsp = getDataSourceProvider()) {
+      installCommonScripts(dsp);
+
+      for (String moduleName : new String[]{
+          "x(); CREATE TABLE " + canary + "(a int); --",
+          "jsonpath_rfc9535(); CREATE TABLE " + canary + "(a int); --",
+          "x() UNION SELECT pg_sleep(5) --",
+          "a-b",
+          "1abc",
+          "a".repeat(64)}) {
+        long start = System.nanoTime();
+        assertThrows(SQLException.class, () -> new SQLQuery("SELECT \"hub.common\".require(#{moduleName})")
+            .withNamedParameter("moduleName", moduleName)
+            .run(dsp, rs -> null));
+        assertTrue("The rejection must not run any SQL: " + moduleName, (System.nanoTime() - start) / 1_000_000 < 3_000);
+        assertTrue("No statement of the module name may have been executed: " + moduleName, !tableExists(dsp, canary));
+      }
+    }
+    finally {
+      try (DataSourceProvider dsp = getDataSourceProvider()) {
+        new SQLQuery("DROP TABLE IF EXISTS ${canary}").withVariable("canary", canary).write(dsp);
+      }
+    }
+  }
+
+  @Test
+  public void explainOfRequireDoesNotExecuteTheModuleName() throws Exception {
+    String canary = "require_canary_" + System.nanoTime();
+    try (DataSourceProvider dsp = getDataSourceProvider()) {
+      installCommonScripts(dsp);
+      //Neither the planning of this statement nor its execution may run the injected statement
+      try {
+        new SQLQuery("EXPLAIN SELECT \"hub.common\".require('jsonpath_rfc9535(); CREATE TABLE " + canary + "(a int); --')")
+            .run(dsp, rs -> null);
+      }
+      catch (SQLException ignored) {
+        //The invalid name is rejected, which is fine
+      }
+      assertTrue("The statement inside of the module name must not run while planning", !tableExists(dsp, canary));
+    }
+    finally {
+      try (DataSourceProvider dsp = getDataSourceProvider()) {
+        new SQLQuery("DROP TABLE IF EXISTS ${canary}").withVariable("canary", canary).write(dsp);
+      }
+    }
+  }
+
   @Test
   public void useInstalledJsLib() throws Exception {
     try (DataSourceProvider dsp = getDataSourceProvider()) {

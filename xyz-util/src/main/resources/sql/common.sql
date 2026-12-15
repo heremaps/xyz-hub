@@ -282,6 +282,10 @@ RETURNS void AS $body$
     if (!name || typeof name !== "string")
       continue;
 
+    //The name becomes part of a SQL statement below. Only plain identifiers are accepted, everything else is rejected before any SQL is built.
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(name))
+      plv8.elog(ERROR, "Invalid module name");
+
     if (!globalThis[name]) {
       plv8.elog(NOTICE, `Loading module: ${name}`);
       try {
@@ -297,5 +301,6 @@ RETURNS void AS $body$
     }
   }
 $body$
-LANGUAGE plv8 IMMUTABLE
+--NOTE: Must not be IMMUTABLE, as the planner would evaluate calls with constant arguments (even in EXPLAIN) and run SQL while planning
+LANGUAGE plv8 VOLATILE
 PARALLEL UNSAFE;
