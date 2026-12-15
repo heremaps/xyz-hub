@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017-2025 HERE Europe B.V.
+ * Copyright (C) 2017-2026 HERE Europe B.V.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -27,9 +27,11 @@ import static io.netty.handler.codec.http.HttpResponseStatus.FORBIDDEN;
 import com.here.xyz.events.GetFeaturesByBBoxEvent;
 import com.here.xyz.events.GetFeaturesByGeometryEvent;
 import com.here.xyz.hub.connectors.models.Space;
+import com.here.xyz.hub.rest.FeatureApi;
 import com.here.xyz.hub.task.FeatureTask;
 import com.here.xyz.hub.task.FeatureTask.ConditionalOperation;
 import com.here.xyz.hub.task.FeatureTask.GeometryQuery;
+import com.here.xyz.hub.task.ModifyOp;
 import com.here.xyz.hub.task.TaskPipeline.Callback;
 import com.here.xyz.models.hub.jwt.ActionMatrix;
 import com.here.xyz.models.hub.jwt.AttributeMap;
@@ -110,21 +112,42 @@ public class FeatureAuthorization extends Authorization {
     }
 
     final ActionMatrix tokenRights = getXyzHubMatrix(getJWT(task.context));
-    final XyzHubActionMatrix requestRights = new XyzHubActionMatrix();
-
-    //READ
-    if (!requestRights.containsKey(XyzHubActionMatrix.READ_FEATURES) && task.modifyOp.isRead())
-      requestRights.readFeatures(XyzHubAttributeMap.forValues(task.space.getOwner(), task.space.getId(), task.space.getPackages()));
-    //CREATE
-    else if (!requestRights.containsKey(XyzHubActionMatrix.CREATE_FEATURES) && task.modifyOp.isCreate())
-      requestRights.createFeatures(XyzHubAttributeMap.forValues(task.space.getOwner(), task.space.getId(), task.space.getPackages()));
-    //UPDATE
-    else if (!requestRights.containsKey(UPDATE_FEATURES) && task.modifyOp.isUpdate())
-      requestRights.updateFeatures(XyzHubAttributeMap.forValues(task.space.getOwner(), task.space.getId(), task.space.getPackages()));
-    //DELETE
-    else if (!requestRights.containsKey(DELETE_FEATURES) && task.modifyOp.isDelete())
-      requestRights.deleteFeatures(XyzHubAttributeMap.forValues(task.space.getOwner(), task.space.getId(), task.space.getPackages()));
+    final XyzHubActionMatrix requestRights = conditionalOpRights(task.space, task.modifyOp, FeatureApi.eraseContent(task.context));
 
     evaluateRights(requestRights, tokenRights, task, callback);
+  }
+
+  /**
+   * Builds the rights that a conditional operation requires on its space.
+   * A request with eraseContent removes all features of the space but has no entries, so the rights derived from the entries
+   * would be empty. It requires the right to delete the features of the space instead.
+   *
+   * @param space The space of the operation
+   * @param modifyOp The operation with the entries of the request
+   * @param eraseContent Whether the request erases the whole content of the space
+   * @return The required rights
+   */
+  static XyzHubActionMatrix conditionalOpRights(Space space, ModifyOp<?, ?> modifyOp, boolean eraseContent) {
+    final XyzHubActionMatrix requestRights = new XyzHubActionMatrix();
+    final XyzHubAttributeMap spaceAttributes = XyzHubAttributeMap.forValues(space.getOwner(), space.getId(), space.getPackages());
+
+    //READ
+    if (!requestRights.containsKey(XyzHubActionMatrix.READ_FEATURES) && modifyOp.isRead())
+      requestRights.readFeatures(spaceAttributes);
+    //CREATE
+    else if (!requestRights.containsKey(XyzHubActionMatrix.CREATE_FEATURES) && modifyOp.isCreate())
+      requestRights.createFeatures(spaceAttributes);
+    //UPDATE
+    else if (!requestRights.containsKey(UPDATE_FEATURES) && modifyOp.isUpdate())
+      requestRights.updateFeatures(spaceAttributes);
+    //DELETE
+    else if (!requestRights.containsKey(DELETE_FEATURES) && modifyOp.isDelete())
+      requestRights.deleteFeatures(spaceAttributes);
+
+    //ERASE CONTENT
+    if (eraseContent && !requestRights.containsKey(DELETE_FEATURES))
+      requestRights.deleteFeatures(spaceAttributes);
+
+    return requestRights;
   }
 }
