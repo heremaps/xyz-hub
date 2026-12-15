@@ -22,6 +22,7 @@ package com.here.xyz.hub.connectors;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.here.xyz.hub.Config;
 import com.here.xyz.hub.Service;
@@ -89,7 +90,17 @@ class HttpClientDnsTest {
 
     server4 = await(createServer("v4").listen(0, "127.0.0.1"));
     port = server4.actualPort();
-    server6 = await(createServer("v6").listen(port, "::1"));
+    try {
+      server6 = await(createServer("v6").listen(port, "::1"));
+    }
+    catch (Exception e) {
+      //No IPv6 loopback, e.g. in a container without IPv6: the tests that switch to ::1 are skipped
+      server6 = null;
+    }
+  }
+
+  private static void assumeIpv6() {
+    assumeTrue(server6 != null, "No IPv6 loopback address available");
   }
 
   @AfterAll
@@ -179,6 +190,7 @@ class HttpClientDnsTest {
 
   @Test
   void httpClientResolvesEveryNewConnection() throws Exception {
+    assumeIpv6();
     HttpClient client = createHttpClient(2);
 
     assertEquals("v4", await(get(client, "/", true)));
@@ -190,6 +202,7 @@ class HttpClientDnsTest {
 
   @Test
   void webClientResolvesEveryNewConnection() throws Exception {
+    assumeIpv6();
     WebClient client = createWebClient();
 
     assertEquals("v4", await(get(client, "/")));
@@ -201,6 +214,7 @@ class HttpClientDnsTest {
 
   @Test
   void connectionsOfOnePoolPointToDifferentAddresses() throws Exception {
+    assumeIpv6();
     HttpClient client = createHttpClient(2);
 
     //Keep the first connection open while the host name points to another address
