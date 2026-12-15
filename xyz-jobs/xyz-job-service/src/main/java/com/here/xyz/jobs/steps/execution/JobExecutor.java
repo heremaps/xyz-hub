@@ -46,11 +46,11 @@ import com.here.xyz.jobs.steps.resources.ResourcesRegistry;
 import com.here.xyz.util.service.Core;
 import com.here.xyz.util.service.Initializable;
 import io.vertx.core.Future;
-import io.vertx.core.impl.ConcurrentHashSet;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -79,7 +79,7 @@ public abstract class JobExecutor implements Initializable {
   private static final long CANCELLATION_TIMEOUT = 10 * 60 * 1_000; //10 min
   private static final long CANCELLATION_CHECK_RERUN_PERIOD = 10_000; //10 sec
   private static final long JOB_START_TIMEOUT = 60_000;
-  private static Set<Predicate<Job>> singleJobAllowedPolicies = new ConcurrentHashSet<>();
+  private static Set<Predicate<Job>> singleJobAllowedPolicies = ConcurrentHashMap.newKeySet();
 
   public record SchedulerState(
           SchedulerRuntimeState state,

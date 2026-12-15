@@ -78,7 +78,7 @@ public abstract class AbstractHttpServerVerticle extends BaseHttpServerVerticle 
             errorMessage = Service.configuration.UPLOAD_LIMIT_REACHED_MESSAGE + limitSizeMessage + limit;
         }
 
-        if (limit > 0 && context.getBody() != null && context.getBody().length() > limit) {
+        if (limit > 0 && context.body().buffer() != null && context.body().buffer().length() > limit) {
           sendErrorResponse(context, new HttpException(status, errorMessage + limitSizeMessage + limit));
           return;
         }

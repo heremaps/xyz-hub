@@ -21,7 +21,6 @@ package com.here.xyz.jobs.service;
 
 import com.here.xyz.util.service.AbstractRouterBuilder;
 import com.here.xyz.util.service.BaseHttpServerVerticle;
-import io.vertx.core.CompositeFuture;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.ext.web.Router;
@@ -46,14 +45,14 @@ public class JobRESTVerticle extends BaseHttpServerVerticle {
         final List<String> routeBuilderClassList = Arrays.asList(Config.instance.ROUTER_BUILDER_CLASS_NAMES.split(","));
 
         final Router mainRouter = Router.router(vertx);
-        List<Future> routeFutures = routeBuilderClassList.stream().map(r -> {
+        List<Future<?>> routeFutures = routeBuilderClassList.stream().<Future<?>>map(r -> {
             try {
                 Class<?> cls = Class.forName(r);
                 AbstractRouterBuilder rb = (AbstractRouterBuilder) cls.newInstance();
                 return rb.buildRoutes(vertx)
                     .compose(router -> {
                         super.addDefaultHandlers(router); //TODO: Why calling the super method and not the one below?
-                        mainRouter.mountSubRouter("/", router);
+                        mainRouter.route("/*").subRouter(router);
                         return Future.succeededFuture();
                     });
             } catch (Exception e) {
@@ -62,7 +61,7 @@ public class JobRESTVerticle extends BaseHttpServerVerticle {
             }
         }).collect(Collectors.toList());
 
-        CompositeFuture.all(routeFutures).onSuccess(done -> {
+        Future.all(routeFutures).onSuccess(done -> {
             addDefaultHandlers(mainRouter);
             createHttpServer(Config.instance.HTTP_PORT, mainRouter)
                 .onSuccess(none -> startPromise.complete())

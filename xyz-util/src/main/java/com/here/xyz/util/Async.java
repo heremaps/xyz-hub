@@ -45,15 +45,7 @@ public class Async {
   }
 
   public <R> Future<R> run(ThrowingSupplier<R> task) {
-    return exec().executeBlocking(
-        promise -> {
-          try {
-            promise.complete(task.supply());
-          }
-          catch (Exception e) {
-            promise.fail(e);
-          }
-        }, false);
+    return exec().executeBlocking(task::supply, false);
   }
 
   @FunctionalInterface

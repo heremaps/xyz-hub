@@ -128,6 +128,7 @@ import io.vertx.core.json.Json;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.RoutingContext;
+import io.vertx.ext.web.impl.RoutingContextInternal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -1199,7 +1200,9 @@ public class FeatureTaskHandler {
       throw new HttpException(BAD_REQUEST, "Cannot read input JSON string.");
     }
     finally {
-      context.setBody(null);
+      //Vert.x 5 only keeps setBody on the internal RoutingContextInternal, which every router context implements
+      if (context instanceof RoutingContextInternal internal)
+        internal.setBody(null);
       context.data().remove("requestParameters");
       context.data().remove("parsedParameters");
     }
@@ -1977,7 +1980,7 @@ public class FeatureTaskHandler {
       marker = task.getMarker();
       space = task.space;
       jwt = task.getJwt();
-      cookies = task.context.request().cookieMap();
+      cookies = task.context.request().cookies().stream().collect(Collectors.toMap(Cookie::getName, c -> c));
       headers = task.context.request().headers();
       queryParams = task.context.request().params();
       if (keepTask)

@@ -37,7 +37,6 @@ import com.here.xyz.hub.util.SpaceTableResolver;
 import com.here.xyz.responses.StorageStatistics;
 import com.here.xyz.responses.StorageStatistics.SpaceByteSizes;
 import com.here.xyz.util.service.Core;
-import io.vertx.core.CompositeFuture;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import java.util.ArrayList;
@@ -68,7 +67,7 @@ public class StorageStatisticsProvider {
             .compose(spacesByStorage -> {
               //Resolve the physical table name of every space once, so the connector does not have to derive it
               Map<String, String> spaceIdToTableName = resolveTableNames(spaces);
-              return CompositeFuture.all(spacesByStorage
+              return Future.all(spacesByStorage
                   .entrySet()
                   .stream()
                   .map(e -> fetchFromStorage(marker, e.getKey(), e.getValue(), spaceIdToTableName))
@@ -131,10 +130,10 @@ public class StorageStatisticsProvider {
 
   private static Future<Map<String, List<String>>> sortByStorage(List<Space> spaces) {
     //That operation could take longer, so do it asynchronously
-    return Core.vertx.executeBlocking(p -> sortByStorageSync(spaces, p));
+    return Core.vertx.executeBlocking(() -> sortByStorageSync(spaces), true);
   }
 
-  private static void sortByStorageSync(List<Space> spaces, Promise<Map<String, List<String>>> p) {
+  private static Map<String, List<String>> sortByStorageSync(List<Space> spaces) {
     Map<String, List<String>> spacesByStorage = new HashMap<>();
     spaces.forEach(space -> {
       final String storageId = space.getStorage().getId();
@@ -142,7 +141,7 @@ public class StorageStatisticsProvider {
         spacesByStorage.put(storageId, new LinkedList<>());
       spacesByStorage.get(storageId).add(space.getId());
     });
-    p.complete(spacesByStorage);
+    return spacesByStorage;
   }
 
 
@@ -161,7 +160,7 @@ public class StorageStatisticsProvider {
     int targetSize = spaceIds.size() > MAX_CONCURRENT_REQUEST_COUNT * MAX_SPACE_BATCH_SIZE
             ? (int) Math.ceil((double) spaceIds.size() / MAX_CONCURRENT_REQUEST_COUNT) : MAX_SPACE_BATCH_SIZE;
 
-    return CompositeFuture.all(Lists.partition(spaceIds, targetSize)
+    return Future.all(Lists.partition(spaceIds, targetSize)
             .stream()
             .map(batchSpaceIds -> fetchFromStorageInBatches(marker, storage, batchSpaceIds, spaceIdToTableName))
             .collect(Collectors.toList()))

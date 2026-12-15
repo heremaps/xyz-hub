@@ -19,6 +19,8 @@
 
 package com.here.xyz.hub.cache;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import com.here.xyz.hub.Service;
 import com.here.xyz.util.service.Core;
 import io.vertx.core.Future;
@@ -73,13 +75,22 @@ public class RedisCacheClient implements CacheClient {
     return instance;
   }
 
+  //Vert.x 4 sent a null argument as the bulk string "null", Vert.x 5 rejects it
+  private static String nullSafe(String arg) {
+    return arg == null ? "null" : arg;
+  }
+
+  private static byte[] nullSafe(byte[] arg) {
+    return arg == null ? "null".getBytes(UTF_8) : arg;
+  }
+
   protected Redis getClient() {
     return redis.get();
   }
 
   @Override
   public Future<byte[]> get(String key) {
-    Request req = Request.cmd(Command.GET).arg(key);
+    Request req = Request.cmd(Command.GET).arg(nullSafe(key));
     return getClient().send(req)
         .compose(response -> Future.succeededFuture(response == null ? null : response.toBytes()), t -> {
           logger.warn("Error when trying to read key " + key + " from redis cache", t);
@@ -96,13 +107,13 @@ public class RedisCacheClient implements CacheClient {
    * Completes only after Redis acknowledges the write. Use this when a subsequent read depends on the write.
    */
   public Future<Void> setAsync(String key, byte[] value, long ttl) {
-    Request req = Request.cmd(Command.SET).arg(key).arg(value).arg("EX").arg(ttl);
+    Request req = Request.cmd(Command.SET).arg(nullSafe(key)).arg(nullSafe(value)).arg("EX").arg(ttl);
     return getClient().send(req).mapEmpty();
   }
 
   @Override
   public void remove(String key) {
-    Request req = Request.cmd(Command.DEL).arg(key);
+    Request req = Request.cmd(Command.DEL).arg(nullSafe(key));
     getClient().send(req).onComplete(ar -> {
       //DEL command was executed. Nothing to do here.
       if (ar.failed()) {
@@ -125,7 +136,7 @@ public class RedisCacheClient implements CacheClient {
    * @return true in case the lock was successfully acquired. False otherwise.
    */
   public boolean acquireLock(String key, long ttl) {
-    Request req = Request.cmd(Command.SET).arg(key).arg(RND).arg("NX").arg("EX").arg(ttl);
+    Request req = Request.cmd(Command.SET).arg(nullSafe(key)).arg(RND).arg("NX").arg("EX").arg(ttl);
     CompletableFuture<Boolean> f = new CompletableFuture<>();
     getClient().send(req).onComplete(ar -> {
       if (ar.failed()) {
@@ -151,7 +162,7 @@ public class RedisCacheClient implements CacheClient {
    */
   public void releaseLock(String key) {
     final String luaScript = "if redis.call(\"get\",KEYS[1]) == ARGV[1] then return redis.call(\"del\",KEYS[1]) else return 0 end";
-    Request req = Request.cmd(Command.EVAL).arg(luaScript).arg(1).arg(key).arg(RND);
+    Request req = Request.cmd(Command.EVAL).arg(luaScript).arg(1).arg(nullSafe(key)).arg(RND);
     getClient().send(req).onComplete(ar -> {
       if (ar.failed()) {
         logger.warn("Error releasing lock for key {}.", key, ar.cause());

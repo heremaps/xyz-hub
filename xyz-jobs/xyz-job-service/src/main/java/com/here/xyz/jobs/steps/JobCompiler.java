@@ -28,16 +28,16 @@ import com.here.xyz.jobs.steps.compiler.SpaceCopy;
 import com.here.xyz.jobs.steps.compiler.maintenance.RunSpaceMaintenance;
 import com.here.xyz.util.Async;
 import io.vertx.core.Future;
-import io.vertx.core.impl.ConcurrentHashSet;
 import java.lang.reflect.InvocationTargetException;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 public class JobCompiler {
 
-  private static Set<Class<? extends JobCompilationInterceptor>> interceptors = new ConcurrentHashSet<>();
+  private static Set<Class<? extends JobCompilationInterceptor>> interceptors = ConcurrentHashMap.newKeySet();
   private static final Async ASYNC = new Async(10, JobCompiler.class);
 
   static {

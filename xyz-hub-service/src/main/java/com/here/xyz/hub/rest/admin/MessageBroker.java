@@ -98,7 +98,7 @@ public interface MessageBroker {
               .timeout(29_000)
               .putHeader("content-type", "application/json; charset=" + Charset.defaultCharset().name())
               .putHeader("Authorization", "Bearer " + Service.configuration.ADMIN_MESSAGE_JWT)
-              .sendBuffer(Buffer.buffer(jsonMessage), ar -> {
+              .sendBuffer(Buffer.buffer(jsonMessage)).onComplete(ar -> {
                 if (ar.failed()) {
                   if (ar.cause() == ConnectionBase.CLOSED_EXCEPTION && finalTryCount <= 1) {
                     logger.warn("Closed connection. Retrying to sent message to remote cluster. URLs:" + remoteUrl);

@@ -35,11 +35,14 @@ import com.here.xyz.hub.rest.TagApi;
 import com.here.xyz.hub.rest.health.HealthApi;
 import com.here.xyz.hub.task.FeatureTask;
 import com.here.xyz.hub.task.Task;
+import com.here.xyz.util.openapi.MediaTypeRegistries;
+import com.here.xyz.util.openapi.OpenApiContracts;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.MultiMap;
 import io.vertx.core.Promise;
+import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpServerResponse;
 import io.vertx.ext.auth.PubSecKeyOptions;
 import io.vertx.ext.auth.jwt.JWTAuthOptions;
@@ -112,7 +115,7 @@ public class XYZHubRESTVerticle extends AbstractHttpServerVerticle {
 
   @Override
   public void start(Promise<Void> startPromise) throws Exception {
-    OpenAPIContract.from(vertx, CONTRACT_LOCATION)
+    createContract(vertx, CONTRACT_LOCATION)
         .compose(this::buildRoutes)
         .onSuccess(none -> startPromise.complete())
         .onFailure(throwable -> {
@@ -121,16 +124,22 @@ public class XYZHubRESTVerticle extends AbstractHttpServerVerticle {
         });
   }
 
+  /**
+   * Loads the contract the router is built from: with the Hub's media types and without the security requirements (the Hub
+   * authenticates with its own jwtHandler). The published contract (CONTRACT_API) is not affected.
+   */
+  static Future<OpenAPIContract> createContract(Vertx vertx, String contractPath) {
+    return OpenApiContracts.readWithoutSecurityRequirements(vertx, contractPath)
+        .compose(contract -> OpenAPIContract.builder(vertx).setContract(contract).mediaTypeRegistry(MediaTypeRegistries.hub()).build());
+  }
+
   private Future<Void> buildRoutes(OpenAPIContract contract) {
 
     try {
       RouterBuilder rb = RouterBuilder.create(vertx, contract);
 
       final AuthenticationHandler jwtHandler = createJWTHandler();
-      for (OpenAPIRoute route : rb.getRoutes()) {
-        route.addHandler(createBodyHandler());
-        route.addHandler(jwtHandler);
-      }
+      addRouteHandlers(rb, jwtHandler);
 
       FeatureApi featureApi = new FeatureApi(rb);
       new FeatureQueryApi(rb);
@@ -197,12 +206,11 @@ public class XYZHubRESTVerticle extends AbstractHttpServerVerticle {
       //Add default handlers
       addDefaultHandlers(router);
 
-      vertx.sharedData().<String, Hashtable<String, Object>>getAsyncMap(Service.SHARED_DATA, sharedDataResult -> {
-        sharedDataResult.result().get(Service.SHARED_DATA, hashtableResult -> {
-          final Hashtable<String, Object> sharedData = hashtableResult.result();
+      vertx.sharedData().<String, Hashtable<String, Object>>getAsyncMap(Service.SHARED_DATA).onSuccess(sharedDataMap -> {
+        sharedDataMap.get(Service.SHARED_DATA).onSuccess(sharedData -> {
           final Router globalRouter = (Router) sharedData.get(Service.GLOBAL_ROUTER);
 
-          globalRouter.mountSubRouter("/", router);
+          globalRouter.route("/*").subRouter(router);
           //Default NotFound handler
           globalRouter.route().last().handler(createNotFoundHandler());
 
@@ -228,6 +236,15 @@ public class XYZHubRESTVerticle extends AbstractHttpServerVerticle {
     }
 
     return Future.succeededFuture();
+  }
+
+  static void addRouteHandlers(RouterBuilder rb, AuthenticationHandler jwtHandler) {
+    for (OpenAPIRoute route : rb.getRoutes()) {
+      //The Hub authenticates with its own jwtHandler, the router must not require handlers for the contract's security schemes
+      route.setDoSecurity(false);
+      route.addHandler(createBodyHandler());
+      route.addHandler(jwtHandler);
+    }
   }
 
   private static void routerFailure(Throwable t) {

@@ -44,7 +44,6 @@ import io.vertx.core.AsyncResult;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
-import io.vertx.core.impl.ConcurrentHashSet;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.Collections;
@@ -90,7 +89,7 @@ public abstract class RemoteFunctionClient {
   /**
    * All instances that were created and are active.
    */
-  private static final Set<RemoteFunctionClient> clientInstances = new ConcurrentHashSet<>();
+  private static final Set<RemoteFunctionClient> clientInstances = ConcurrentHashMap.newKeySet();
   private static final LongAdder globalMinConnectionSum = new LongAdder();
   private static final LongAdder globalMaxConnectionSum = new LongAdder();
 //  private static AtomicLong lastSizeAdjustment;

@@ -38,9 +38,9 @@ import com.google.common.base.Strings;
 import com.here.xyz.models.hub.jwt.JWTPayload;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServerResponse;
-import io.vertx.core.http.impl.Http2ServerResponse;
-import io.vertx.core.http.impl.HttpServerRequestInternal;
-import io.vertx.core.impl.ContextInternal;
+import io.vertx.core.http.HttpVersion;
+import io.vertx.core.internal.ContextInternal;
+import io.vertx.core.internal.http.HttpServerRequestInternal;
 import io.vertx.ext.web.RoutingContext;
 import java.util.Collections;
 import java.util.List;
@@ -93,7 +93,7 @@ public class LogUtil {
   public static String responseToLogEntry(RoutingContext context) {
     HttpServerResponse response = context.response();
     StringBuilder buf = new StringBuilder();
-    String httpProto = response instanceof Http2ServerResponse ? "HTTP/2" : "HTTP";
+    String httpProto = context.request().version() == HttpVersion.HTTP_2 ? "HTTP/2" : "HTTP";
     buf.append(httpProto + " Response: \n");
     buf.append(response.getStatusCode());
     buf.append(' ');
@@ -135,8 +135,11 @@ public class LogUtil {
    */
   private static Boolean isOnEventLoopOfRequest(RoutingContext context) {
     try {
-      return context.request() instanceof HttpServerRequestInternal request && request.context() instanceof ContextInternal requestContext
-          ? requestContext.nettyEventLoop().inEventLoop() : null;
+      if (!(context.request() instanceof HttpServerRequestInternal request))
+        return null;
+      //Vert.x 5: HttpServerRequestInternal.context() returns ContextInternal, so only null has to be excluded
+      ContextInternal requestContext = request.context();
+      return requestContext != null ? requestContext.nettyEventLoop().inEventLoop() : null;
     }
     catch (RuntimeException e) {
       return null;
@@ -157,7 +160,7 @@ public class LogUtil {
     accessLog.reqInfo.origin = context.request().getHeader(ORIGIN);
 
     if (POST.equals(method) || PUT.equals(method) || PATCH.equals(method))
-      accessLog.reqInfo.size = context.getBody() == null ? 0 : context.getBody().length();
+      accessLog.reqInfo.size = context.body().buffer() == null ? 0 : context.body().buffer().length();
 
     accessLog.clientInfo.ip = getIp(context);
     accessLog.clientInfo.remoteAddress = context.request().connection().remoteAddress().toString();
