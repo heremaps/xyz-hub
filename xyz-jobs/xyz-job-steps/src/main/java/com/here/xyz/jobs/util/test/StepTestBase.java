@@ -434,6 +434,10 @@ public class StepTestBase {
     SQLQuery.join(dropQueries, ";").write(getDataSourceProvider());
   }
 
+  protected void cleanS3Files(String bucket, String s3Prefix) {
+    S3Client.getInstance(bucket).deleteFolder(s3Prefix).join();
+  }
+
   protected void cleanS3Files(String s3Prefix) {
     s3Client.deleteFolder(s3Prefix).join();
   }
@@ -553,6 +557,13 @@ public class StepTestBase {
 
   protected void uploadFileToS3(String s3Key, S3ContentType contentType, byte[] data, boolean gzip) throws IOException {
     s3Client.putObject(s3Key, contentType.value, data, gzip);
+  }
+
+  /**
+   * Uploads a file to another bucket than the one of the service, e.g. to provide it as a job input with InputsFromS3.
+   */
+  protected void uploadFileToS3(String bucket, String s3Key, S3ContentType contentType, byte[] data, boolean gzip) throws IOException {
+    S3Client.getInstance(bucket).putObject(s3Key, contentType.value, data, gzip);
   }
 
   public void uploadOutputFile(String jobId, String stepId, String outputSetName, byte[] bytes, S3ContentType contentType) throws IOException {

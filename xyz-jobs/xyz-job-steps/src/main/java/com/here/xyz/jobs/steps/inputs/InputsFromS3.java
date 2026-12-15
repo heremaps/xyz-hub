@@ -19,12 +19,16 @@
 
 package com.here.xyz.jobs.steps.inputs;
 
+import com.here.xyz.jobs.steps.Config;
 import com.here.xyz.jobs.util.S3Client;
 import com.here.xyz.util.pagination.Page;
 import com.here.xyz.util.service.aws.s3.S3ObjectSummary;
 import com.here.xyz.util.service.aws.s3.S3Uri;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 
 public class InputsFromS3 extends Input<InputsFromS3> {
@@ -60,6 +64,7 @@ public class InputsFromS3 extends Input<InputsFromS3> {
   }
 
   public void dereference(String forJob, String setName) {
+    checkLocation();
     //First load the inputs from the (foreign) bucket
     List<Input> inputs = mapAccessDenied(() -> loadInputsInParallel(getBucket(), getPrefix()));
     inputs.forEach(input -> input.setS3Bucket(getBucket()));
@@ -71,14 +76,39 @@ public class InputsFromS3 extends Input<InputsFromS3> {
    * Lists at most one object below the prefix to check whether the service may list the bucket at all and whether the prefix contains
    * any input. In contrast to {@link #dereference(String, String)}, this takes a single S3 request, independent of the number of objects.
    *
+   * @throws IncompleteLocationException if the bucket or the prefix is missing
+   * @throws ReservedBucketException if the bucket is one the service uses itself
    * @throws BucketAccessDeniedException if the bucket policy does not grant the service the access
    * @throws NoInputsFoundException if there is no object with content below the prefix
    */
   public void checkAccessAndPresence() {
+    checkLocation();
     Page<S3ObjectSummary> firstObject = mapAccessDenied(() -> S3Client.getInstance(getBucket()).scanFolder(getPrefix(), null, 1));
     //Empty objects (e.g., the marker of a folder created in the S3 console) are no inputs, see Input#loadAndTransformAllInputs
     if (firstObject.getNextPageToken() == null && firstObject.getItems().stream().allMatch(S3ObjectSummary::isEmpty))
       throw new NoInputsFoundException(new S3Uri(getBucket(), getPrefix()));
+  }
+
+  /**
+   * Checks that the location may be listed on behalf of the job's owner. The service lists the bucket with its own credentials, so a
+   * bucket the service uses itself would expose the files of all jobs, and an empty prefix would list the whole bucket.
+   *
+   * @throws IncompleteLocationException if the bucket or the prefix is missing
+   * @throws ReservedBucketException if the bucket is one the service uses itself
+   */
+  public void checkLocation() {
+    if (getBucket() == null || getBucket().isBlank() || getPrefix() == null || getPrefix().isBlank())
+      throw new IncompleteLocationException();
+    if (reservedBuckets().contains(getBucket()))
+      throw new ReservedBucketException(getBucket());
+  }
+
+  private static Set<String> reservedBuckets() {
+    if (Config.instance == null)
+      return Set.of();
+    return Stream.of(Config.instance.JOBS_S3_BUCKET, Config.instance.REFERENCES_BUCKET)
+        .filter(bucket -> bucket != null && !bucket.isBlank())
+        .collect(Collectors.toSet());
   }
 
   private <R> R mapAccessDenied(Supplier<R> bucketAccess) {
@@ -89,6 +119,24 @@ public class InputsFromS3 extends Input<InputsFromS3> {
       if (e.statusCode() == 403)
         throw new BucketAccessDeniedException(new S3Uri(getBucket(), getPrefix()), e);
       throw e;
+    }
+  }
+
+  /**
+   * Thrown if the bucket or the prefix of the inputs is missing.
+   */
+  public static class IncompleteLocationException extends RuntimeException {
+    public IncompleteLocationException() {
+      super("Inputs from S3 need a bucket and a non-empty prefix.");
+    }
+  }
+
+  /**
+   * Thrown if the provided bucket is one the service uses itself, e.g. for the inputs and outputs of all jobs.
+   */
+  public static class ReservedBucketException extends RuntimeException {
+    public ReservedBucketException(String bucket) {
+      super("The bucket \"" + bucket + "\" is reserved for the service and can not be used for inputs.");
     }
   }
 
