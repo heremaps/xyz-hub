@@ -15,7 +15,46 @@ permissions:
   contents: read
 
 jobs:
+  #Builds the jars once for all slices of module-tests. The workspace jars are the ones the docker images and the
+  #local lambda are made of, the SNAPSHOTs in ~/.m2 are what the tests of a slice resolve the other modules from,
+  #because they run with -pl and without -am. The build command is the one each slice used to run itself.
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: maven
+      - name: Build the service jars
+        run: mvn clean install -DskipTests=true
+      #Paths of the fat jars: xyz-util/src/main/resources/docker/Dockerfile and Dockerfile-job-service (COPY) and
+      #deployLocalLambda.sh (relative to its own target folder). They keep their path relative to the workspace
+      - name: Upload the workspace jars
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-jars
+          path: |
+            xyz-hub-service/target/xyz-hub-service.jar
+            xyz-jobs/xyz-job-service/target/xyz-job-service-fat.jar
+            xyz-jobs/xyz-job-steps/target/xyz-job-steps-fat.jar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: Upload the installed SNAPSHOTs
+        uses: actions/upload-artifact@v4
+        with:
+          name: m2-xyz-snapshots
+          path: ~/.m2/repository/com/here/xyz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
   module-tests:
+    needs: build
     name: test (${{ matrix.name }})
     runs-on: ubuntu-latest
     strategy:
@@ -45,7 +84,7 @@ jobs:
       - name: Add hosts to /etc/hosts
         run: |
           sudo echo "127.0.0.1 dynamodb postgres.local postgres postgres.replica" | sudo tee -a /etc/hosts
-      #The postgres image is built in the background while Maven builds the jars, with its layers in the GitHub Actions
+      #The postgres image is built in the background while the jars are downloaded, with its layers in the GitHub Actions
       #cache, so a run only rebuilds the layers from the first changed line of the Dockerfile on. Only the hub slice
       #of master writes the cache, so the slices don't race for it and other branches don't fill the cache quota. Pull
       #requests and other branches read the cache of master. A failed cache export only warns.
@@ -87,8 +126,16 @@ jobs:
               > "$RUNNER_TEMP/postgres-build.log" 2>&1
             echo $? > "$RUNNER_TEMP/postgres-build.status.tmp"
             mv "$RUNNER_TEMP/postgres-build.status.tmp" "$RUNNER_TEMP/postgres-build.status" ) > /dev/null 2>&1 &
-      - name: Build the service jars
-        run: mvn clean install -DskipTests=true
+      - name: Download the workspace jars
+        uses: actions/download-artifact@v4
+        with:
+          name: workspace-jars
+          path: .
+      - name: Download the installed SNAPSHOTs
+        uses: actions/download-artifact@v4
+        with:
+          name: m2-xyz-snapshots
+          path: ~/.m2/repository/com/here/xyz
       #Waits up to 15 minutes and prints the build log in any case, also when the build hangs
       - name: Wait for the postgres image
         run: |
@@ -130,8 +177,9 @@ jobs:
   test:
     name: test
     if: always()
-    needs: module-tests
+    needs: [build, module-tests]
     runs-on: ubuntu-latest
     steps:
       - name: Fail unless every slice succeeded
-        run: '[ "${{ needs.module-tests.result }}" = "success" ]'
+        #A failed build skips every slice, so the build result is checked on its own
+        run: '[ "${{ needs.build.result }}" = "success" ] && [ "${{ needs.module-tests.result }}" = "success" ]'
