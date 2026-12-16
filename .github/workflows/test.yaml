@@ -88,7 +88,7 @@ jobs:
             echo $? > "$RUNNER_TEMP/postgres-build.status.tmp"
             mv "$RUNNER_TEMP/postgres-build.status.tmp" "$RUNNER_TEMP/postgres-build.status" ) > /dev/null 2>&1 &
       - name: Build the service jars
-        run: mvn clean install -DskipTests=true
+        run: mvn clean install -DskipTests=true -T 1C -pl '!xyz-hub-test'
       #Waits up to 15 minutes and prints the build log in any case, also when the build hangs
       - name: Wait for the postgres image
         run: |
