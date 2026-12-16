@@ -71,8 +71,9 @@ class HttpClientDnsTest {
 
   private static File hostsFile;
   private static Vertx vertx;
-  private static HttpServer server4;
-  private static HttpServer server6;
+  private static HttpServer server1;
+  private static HttpServer server2;
+  private static String secondAddress;
   private static int port;
   private static final AtomicInteger openConnections = new AtomicInteger();
   private static final AtomicInteger maxOpenConnections = new AtomicInteger();
@@ -88,19 +89,24 @@ class HttpClientDnsTest {
         .setHostsPath(hostsFile.getAbsolutePath())
         .setHostsRefreshPeriod(HOSTS_REFRESH_PERIOD)));
 
-    server4 = await(createServer("v4").listen(0, "127.0.0.1"));
-    port = server4.actualPort();
-    try {
-      server6 = await(createServer("v6").listen(port, "::1"));
-    }
-    catch (Exception e) {
-      //No IPv6 loopback, e.g. in a container without IPv6: the tests that switch to ::1 are skipped
-      server6 = null;
+    server1 = await(createServer("first").listen(0, "127.0.0.1"));
+    port = server1.actualPort();
+    //The second loopback address: 127.0.0.2 where the whole 127/8 is loopback (Linux), else ::1 (e.g. macOS). An IPv4 address
+    //also works where the resolver only asks for A records (no IPv6 on a non-loopback interface, as on CI runners)
+    for (String address : List.of("127.0.0.2", "::1")) {
+      try {
+        server2 = await(createServer("second").listen(port, address));
+        secondAddress = address;
+        break;
+      }
+      catch (Exception e) {
+        //Not available here, try the next one
+      }
     }
   }
 
-  private static void assumeIpv6() {
-    assumeTrue(server6 != null, "No IPv6 loopback address available");
+  private static void assumeSecondAddress() {
+    assumeTrue(server2 != null, "No second loopback address available");
   }
 
   @AfterAll
@@ -190,41 +196,41 @@ class HttpClientDnsTest {
 
   @Test
   void httpClientResolvesEveryNewConnection() throws Exception {
-    assumeIpv6();
+    assumeSecondAddress();
     HttpClient client = createHttpClient(2);
 
-    assertEquals("v4", await(get(client, "/", true)));
+    assertEquals("first", await(get(client, "/", true)));
     awaitCondition(() -> openConnections.get() == 0);
 
-    mapHostTo("::1");
-    assertEquals("v6", await(get(client, "/", true)));
+    mapHostTo(secondAddress);
+    assertEquals("second", await(get(client, "/", true)));
   }
 
   @Test
   void webClientResolvesEveryNewConnection() throws Exception {
-    assumeIpv6();
+    assumeSecondAddress();
     WebClient client = createWebClient();
 
-    assertEquals("v4", await(get(client, "/")));
+    assertEquals("first", await(get(client, "/")));
     awaitCondition(() -> openConnections.get() == 0);
 
-    mapHostTo("::1");
-    assertEquals("v6", await(get(client, "/")));
+    mapHostTo(secondAddress);
+    assertEquals("second", await(get(client, "/")));
   }
 
   @Test
   void connectionsOfOnePoolPointToDifferentAddresses() throws Exception {
-    assumeIpv6();
+    assumeSecondAddress();
     HttpClient client = createHttpClient(2);
 
     //Keep the first connection open while the host name points to another address
     Future<String> first = get(client, "/slow", false);
     awaitCondition(() -> openConnections.get() == 1);
-    mapHostTo("::1");
+    mapHostTo(secondAddress);
     Future<String> second = get(client, "/slow", false);
 
-    assertEquals("v4", await(first));
-    assertEquals("v6", await(second));
+    assertEquals("first", await(first));
+    assertEquals("second", await(second));
     assertEquals(2, maxOpenConnections.get());
   }
 
@@ -236,7 +242,7 @@ class HttpClientDnsTest {
     for (int i = 0; i < 4; i++)
       responses.add(get(client, "/slow", false));
     for (Future<String> response : responses)
-      assertEquals("v4", await(response));
+      assertEquals("first", await(response));
 
     assertEquals(2, maxOpenConnections.get(), "concurrent server connections");
   }

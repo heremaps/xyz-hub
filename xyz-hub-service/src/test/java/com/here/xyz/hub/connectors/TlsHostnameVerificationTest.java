@@ -23,6 +23,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.here.xyz.hub.Config;
 import io.vertx.core.Future;
@@ -160,12 +161,18 @@ class TlsHostnameVerificationTest {
 
       ExecutionException e = assertThrows(ExecutionException.class, () -> await(get(client, "127.0.0.1")));
       SSLHandshakeException handshakeException = assertInstanceOf(SSLHandshakeException.class, e.getCause());
-      List<String> chain = new ArrayList<>();
-      for (Throwable t = handshakeException; t != null; t = t.getCause())
-        chain.add(t.getClass().getName() + ": " + t.getMessage());
-      assertEquals(List.of("javax.net.ssl.SSLHandshakeException: Failed to create SSL connection",
-          "javax.net.ssl.SSLHandshakeException: No subject alternative names present",
-          "java.security.cert.CertificateException: No subject alternative names present"), chain);
+      List<String> types = new ArrayList<>();
+      List<String> messages = new ArrayList<>();
+      for (Throwable t = handshakeException; t != null; t = t.getCause()) {
+        types.add(t.getClass().getName());
+        messages.add(t.getMessage());
+      }
+      assertEquals(List.of("javax.net.ssl.SSLHandshakeException", "javax.net.ssl.SSLHandshakeException",
+          "java.security.cert.CertificateException"), types);
+      assertEquals("Failed to create SSL connection", messages.get(0));
+      //Newer JDK 17 updates prefix the alert, e.g. "(certificate_unknown) No subject alternative names present"
+      assertTrue(messages.get(1).endsWith("No subject alternative names present"), messages.get(1));
+      assertEquals("No subject alternative names present", messages.get(2));
     }
     finally {
       await(client.close());
