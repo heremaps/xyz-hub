@@ -20,3 +20,5 @@
 #
 
 awslocal s3api create-bucket --bucket test-bucket --create-bucket-configuration LocationConstraint=eu-west-1
+#A bucket that is not used by the service itself, for tests that provide job inputs from a foreign bucket (InputsFromS3)
+awslocal s3api create-bucket --bucket test-input-bucket --create-bucket-configuration LocationConstraint=eu-west-1

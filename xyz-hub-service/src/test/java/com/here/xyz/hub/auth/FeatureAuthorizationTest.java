@@ -1,0 +1,82 @@
+/*
+ * Copyright (C) 2017-2026 HERE Europe B.V.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * License-Filename: LICENSE
+ */
+
+package com.here.xyz.hub.auth;
+
+import static com.here.xyz.hub.auth.XyzHubActionMatrix.DELETE_FEATURES;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.here.xyz.hub.connectors.models.Space;
+import com.here.xyz.hub.task.ModifyFeatureOp;
+import com.here.xyz.models.hub.jwt.AttributeMap;
+import java.util.List;
+import org.junit.jupiter.api.Test;
+
+public class FeatureAuthorizationTest {
+
+  private static final String OWNER = "owner-1";
+  private static final String OTHER_OWNER = "owner-2";
+
+  @Test
+  public void eraseContentRequiresTheRightToDeleteFeatures() {
+    XyzHubActionMatrix requestRights = FeatureAuthorization.conditionalOpRights(space(), emptyOp(), true);
+
+    assertEquals(List.of(DELETE_FEATURES), List.copyOf(requestRights.keySet()));
+    assertEquals(1, requestRights.get(DELETE_FEATURES).size());
+  }
+
+  @Test
+  public void eraseContentIsDeniedWithoutTheRightToDeleteFeatures() {
+    XyzHubActionMatrix tokenRights = new XyzHubActionMatrix()
+        .readFeatures(new AttributeMap().withValue(XyzHubAttributeMap.OWNER, OWNER))
+        .createFeatures(new AttributeMap().withValue(XyzHubAttributeMap.OWNER, OWNER))
+        .updateFeatures(new AttributeMap().withValue(XyzHubAttributeMap.OWNER, OWNER));
+
+    assertFalse(tokenRights.matches(FeatureAuthorization.conditionalOpRights(space(), emptyOp(), true)));
+  }
+
+  @Test
+  public void eraseContentIsDeniedWithTheRightToDeleteFeaturesOfAnotherOwner() {
+    XyzHubActionMatrix tokenRights = new XyzHubActionMatrix().deleteFeatures(new AttributeMap().withValue(XyzHubAttributeMap.OWNER, OTHER_OWNER));
+
+    assertFalse(tokenRights.matches(FeatureAuthorization.conditionalOpRights(space(), emptyOp(), true)));
+  }
+
+  @Test
+  public void eraseContentIsAllowedWithTheRightToDeleteFeaturesOfTheSpace() {
+    XyzHubActionMatrix ownerRights = new XyzHubActionMatrix().deleteFeatures(new AttributeMap().withValue(XyzHubAttributeMap.OWNER, OWNER));
+    XyzHubActionMatrix spaceRights = new XyzHubActionMatrix().deleteFeatures(new AttributeMap().withValue(XyzHubAttributeMap.SPACE, "space-1"));
+
+    assertTrue(ownerRights.matches(FeatureAuthorization.conditionalOpRights(space(), emptyOp(), true)));
+    assertTrue(spaceRights.matches(FeatureAuthorization.conditionalOpRights(space(), emptyOp(), true)));
+  }
+
+  private static Space space() {
+    Space space = new Space();
+    space.setId("space-1");
+    space.setOwner(OWNER);
+    return space;
+  }
+
+  private static ModifyFeatureOp emptyOp() {
+    return new ModifyFeatureOp(List.of(), false);
+  }
+}
