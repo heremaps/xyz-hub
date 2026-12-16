@@ -27,8 +27,17 @@ jobs:
             modules: xyz-hub-test
           - name: job-steps
             modules: xyz-jobs/xyz-job-steps
+          #MaintainJobTestIT alone takes about 7 minutes of the module's 8, so it gets a slice of its own and the
+          #next slice runs every other test of the module. -Dtest and -Dit.test select the unit tests (surefire) and
+          #the integration tests (failsafe). A slice that excludes the class with '!' and the slice that names it
+          #cannot lose or duplicate a test. NONE matches no class, which keeps surefire from running anything else
+          #in the slice that only runs the integration test.
           - name: job-service
             modules: xyz-jobs/xyz-job-service
+            test-args: "-Dtest='!MaintainJobTestIT' -Dit.test='!MaintainJobTestIT'"
+          - name: job-service-maintain
+            modules: xyz-jobs/xyz-job-service
+            test-args: "-Dtest=NONE -Dit.test=MaintainJobTestIT -DfailIfNoSpecifiedTests=false -Dsurefire.failIfNoSpecifiedTests=false"
           #Everything the slices above do not claim, so a new module is covered without touching this list.
           #This includes the lazy space table ITs of xyz-util (profile lazy-space-table-its), which use the
           #postgres of the stack.
@@ -118,7 +127,7 @@ jobs:
       - name: Run tests
         working-directory: ./
         #The fat jars were already built and deployed by the steps above, no need to repackage them
-        run: mvn verify -DskipTests=false -Dshade.skip=true -pl '${{ matrix.modules }}'
+        run: mvn verify -DskipTests=false -Dshade.skip=true -pl '${{ matrix.modules }}' ${{ matrix.test-args }}
       #DIAGNOSTIC: investigating flaky job-steps failures; the xyz-hub container's own logs are not otherwise captured here.
       - name: Dump XYZ Hub container logs on failure
         if: failure()
