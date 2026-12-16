@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017-2023 HERE Europe B.V.
+ * Copyright (C) 2017-2026 HERE Europe B.V.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,6 +21,7 @@ package com.here.xyz.hub.rest;
 
 import static com.here.xyz.util.service.BaseHttpServerVerticle.HeaderValues.APPLICATION_JSON;
 import static io.netty.handler.codec.http.HttpResponseStatus.CREATED;
+import static io.netty.handler.codec.http.HttpResponseStatus.FORBIDDEN;
 import static io.netty.handler.codec.http.HttpResponseStatus.NOT_FOUND;
 import static io.netty.handler.codec.http.HttpResponseStatus.NO_CONTENT;
 import static io.netty.handler.codec.http.HttpResponseStatus.OK;
@@ -103,6 +104,50 @@ public class DeleteSpaceApiIT extends TestSpaceWithFeature {
 
     countFeatures(spaceName,0);
 
+  }
+
+  @Test
+  public void truncateSpaceOfAnotherOwner() {
+    addFeatures(spaceName);
+
+    //ACCESS_OWNER_2 may delete features only of the spaces of owner 2
+    given()
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2))
+        .when()
+        .delete("/spaces/" + spaceName + "/features?eraseContent=true")
+        .then()
+        .statusCode(FORBIDDEN.code());
+
+    countFeatures(spaceName, 252);
+  }
+
+  @Test
+  public void truncateSpaceWithoutRights() {
+    addFeatures(spaceName);
+
+    given()
+        .headers(getAuthHeaders(AuthProfile.NO_ACCESS))
+        .when()
+        .delete("/spaces/" + spaceName + "/features?eraseContent=true")
+        .then()
+        .statusCode(FORBIDDEN.code());
+
+    countFeatures(spaceName, 252);
+  }
+
+  @Test
+  public void truncateSpaceWithFeatureRightsOnly() {
+    addFeatures(spaceName);
+
+    //ACCESS_OWNER_1_WITH_FEATURES_ONLY has the right to delete the features of owner 1, but no right to manage spaces
+    given()
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_1_WITH_FEATURES_ONLY))
+        .when()
+        .delete("/spaces/" + spaceName + "/features?eraseContent=true")
+        .then()
+        .statusCode(NO_CONTENT.code());
+
+    countFeatures(spaceName, 0);
   }
 
   @Test
