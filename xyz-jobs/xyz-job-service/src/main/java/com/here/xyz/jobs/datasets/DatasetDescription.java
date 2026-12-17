@@ -107,9 +107,10 @@ public abstract class DatasetDescription implements Typed {
   /**
    * Replaces each version ref of this dataset by its pin in the specified record, and resolves and records the refs that are not
    * pinned yet.
-   * The job service calls it on a copy of the source before each compilation of a job whose compiler supports to be compiled again
-   * right before the start (see {@link com.here.xyz.jobs.steps.compiler.JobCompilationInterceptor#supportsReplan()}), so that all
-   * compilations of the job read the same versions.
+   * {@link com.here.xyz.jobs.steps.JobCompiler#compile(com.here.xyz.jobs.Job)} calls it on a copy of the source before each
+   * compilation of a job whose compiler supports to be compiled again right before the start (see
+   * {@link com.here.xyz.jobs.steps.compiler.JobCompilationInterceptor#supportsReplan()}), so that all compilations of the job read
+   * the same versions.
    * The default implementation has nothing to pin.
    *
    * @param pinRecord The pins of the job, to be filled with the pins of the refs that are not pinned yet
