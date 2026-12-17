@@ -503,6 +503,25 @@ public class DynamoJobConfigClient extends JobConfigClient {
     });
   }
 
+  @Override
+  public Future<Void> updatePendingReasonAndAccessPlan(Job job, PendingReason pendingReason) {
+    return dynamoClient.executeQueryAsync(() -> {
+      //The same attribute value as in the item that is written by storeJob()
+      final Object accessPlan = job.toMap(Static.class).get(ACCESS_PLAN);
+      final Map<String, Object> valueMap = new HashMap<>(Map.of(":pending", PENDING.toString(), ":reason", pendingReason.toMap()));
+      if (accessPlan != null)
+        valueMap.put(":accessPlan", accessPlan);
+      jobTable.updateItem(new UpdateItemSpec()
+          .withPrimaryKey("id", job.getId())
+          .withUpdateExpression("SET #status.#pendingReason = :reason"
+              + (accessPlan != null ? ", #accessPlan = :accessPlan" : " REMOVE #accessPlan"))
+          .withConditionExpression("#state = :pending")
+          .withNameMap(Map.of("#status", "status", "#pendingReason", "pendingReason", "#state", "state", "#accessPlan", ACCESS_PLAN))
+          .withValueMap(valueMap));
+      return null;
+    });
+  }
+
   /**
    * Persists a single step. With the split, step configs live in the step-config table, so this writes just the one step item (via
    * {@link StepConfigClient#storeStep}) instead of updating a nested path inside the job item; the "don't overwrite a final step" guard is
