@@ -369,7 +369,7 @@ $BODY$
 		IF tablesamplecnt IS NULL THEN
 			EXECUTE
 				format( 'select ST_Extent(geo) '
-					||' FROM "'||schema||'"."'||space_id||'" '
+					||' FROM '||quote_ident(schema)||'.'||quote_ident(space_id)||' '
 				) INTO bboxx;
 			RETURN bboxx;
 		ELSE
@@ -383,7 +383,7 @@ $BODY$
 		/** IF we are here we cant get information via ST_EstimatedExtent so we are using a sample of the data */
 		EXECUTE
 			format( 'select ST_Extent(geo) '
-				||' FROM '||schema||'."'||space_id||'" TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
+				||' FROM '||quote_ident(schema)||'.'||quote_ident(space_id)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
 			) INTO bboxx;
 
 		IF bboxx IS NULL THEN
@@ -433,7 +433,7 @@ $BODY$
 			BEGIN
 				/** Check if comment with the property-name is present */
 				select * into idx_property
-					from obj_description( (concat('"',av_idx_list.indexname,'"')::regclass ));
+					from obj_description( (format('%I', av_idx_list.indexname)::regclass ));
 
 				EXCEPTION WHEN OTHERS THEN
 					/** do nothing - This Index is not a property index! */
@@ -479,12 +479,12 @@ $BODY$
 			/** check which comments are missing */
 			SELECT indexname,
 				indexdef,
-				(SELECT obj_description(format('%s."%s"',schema, indexname)::regclass))
+				(SELECT obj_description(format('%I.%I',schema, indexname)::regclass))
 					from pg_indexes
 				WHERE 1=1
 					AND schemaname = schema
 					AND substring(indexname from char_length(indexname)-1) IN ('_a','_m')
-					AND (select obj_description(format('%s."%s"',schema,indexname)::regclass)) IS NULL
+					AND (select obj_description(format('%I.%I',schema,indexname)::regclass)) IS NULL
 					AND position(format('idx_%s',space_id) in indexname) > 0
 		LOOP
 			/** get Property path out from index definition */
@@ -515,7 +515,7 @@ $BODY$
 			IF comment_text IS NOT NULL THEN
 				RAISE NOTICE 'Add comment % to %',comment_text,space_id;
 
-				EXECUTE format('COMMENT ON INDEX %s."%s" IS ''%s''', schema, missing_idx_list.indexname, comment_text);
+				EXECUTE format('COMMENT ON INDEX %I.%I IS %L', schema, missing_idx_list.indexname, comment_text);
 			END IF;
 		END LOOP;
         END;
@@ -579,18 +579,18 @@ $BODY$
 
         IF propkey = 'f.geometry.type' THEN
             /** special handling for geometryType */
-            EXECUTE format('CREATE INDEX IF NOT EXISTS "%s" '
-                ||'ON %s."%s" '
+            EXECUTE format('CREATE INDEX IF NOT EXISTS %I '
+                ||'ON %I.%I '
                 ||' USING btree '
                 ||' (GeometryType(geo))', idx_name, schema, spaceid, idx_type);
         ELSE
-            EXECUTE format('CREATE INDEX IF NOT EXISTS "%s" '
-                ||'ON %s."%s" '
+            EXECUTE format('CREATE INDEX IF NOT EXISTS %I '
+                ||'ON %I.%I '
                 ||' USING %s '
                 ||'((%s->%s %s))', idx_name, schema, spaceid, idx_type, target_column, root_path, prop_path);
         END IF;
 
-		EXECUTE format('COMMENT ON INDEX %s."%s" '
+		EXECUTE format('COMMENT ON INDEX %I.%I '
 				||'IS %L',
 			schema, idx_name, 'p.name=' || xyz_index_get_plain_propkey(propkey));
 
@@ -766,7 +766,7 @@ $BODY$
 					'SELECT DISTINCT ON(propkey) * FROM (  '
 					|| '	SELECT propkey, '
 					|| '		(SELECT COALESCE(COUNT(*)::numeric::BIGINT , 0) as count '
-					|| '			FROM "'||schema||'"."'||spaceid||'" '
+					|| '			FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' '
 					|| '			WHERE jsondata#> xyz_property_path_to_array(''properties.''||propkey)  IS NOT NULL), '
 					|| '		true as searchable, '
 					|| '		(SELECT * from xyz_property_datatype('''||schema||''','''||spaceid||''', propkey, 1000)) as datatype '
@@ -781,18 +781,18 @@ $BODY$
 					|| '		(SELECT * from xyz_property_datatype('''||schema||''','''||spaceid||''',propkey,1000)) as datatype '
 					|| '			FROM( 	'
 					|| '				SELECT jsonb_object_keys(jsondata->''properties'') as propkey '
-					|| '				FROM "'||schema||'"."'||spaceid||'" '
+					|| '				FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' '
 					|| '		) A WHERE propkey!=''@ns:com:here:xyz'' '
 					|| '			GROUP BY propkey ORDER by propkey,count DESC '
 					|| ') C';
 		ELSE
-			SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = concat('"',$1, '"."', $2, '"')::regclass;
+			SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = format('%I.%I', $1, $2)::regclass;
 
 			RETURN QUERY EXECUTE
 				'SELECT DISTINCT ON(propkey) * FROM (  '
 				|| '	SELECT propkey, '
 				|| '		(SELECT TRUNC(((COUNT(*)/1000::real) * '||estimate_cnt||')::numeric, 0)::BIGINT as count '
-				|| '			FROM "'||schema||'"."'||spaceid||'" TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
+				|| '			FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
 				|| '			WHERE jsondata#> xyz_property_path_to_array(''properties.''||propkey)  IS NOT NULL), '
 				|| '		true as searchable, '
 				|| '		(SELECT * from xyz_property_datatype('''||schema||''','''||spaceid||''',propkey,'||tablesamplecnt||')) as datatype '
@@ -807,7 +807,7 @@ $BODY$
 				|| '		(SELECT * from xyz_property_datatype('''||schema||''','''||spaceid||''',propkey,'||tablesamplecnt||')) as datatype '
 				|| '			FROM( '
 				|| '				SELECT jsonb_object_keys(jsondata->''properties'') as propkey '
-				|| '				FROM "'||schema||'"."'||spaceid||'" TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
+				|| '				FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
 				|| '		) A WHERE propkey!=''@ns:com:here:xyz'' '
 				|| '			GROUP BY propkey ORDER by propkey,count DESC '
 				|| ') C';
@@ -877,7 +877,7 @@ $BODY$
 		IF min_table_count > 0 AND min_table_count > xyz_spaces.cnt THEN
 			RETURN;
 		ELSE
-			EXECUTE format('SELECT tablesize, geometrytypes, properties, tags, count, bbox from xyz_statistic_space(''%s'',''%s'', false)',schema , xyz_spaces.spaceid)
+			EXECUTE format('SELECT tablesize, geometrytypes, properties, tags, count, bbox from xyz_statistic_space(%L, %L, false)',schema , xyz_spaces.spaceid)
 				INTO tablesize, geometrytypes, properties, tags, count, bbox;
 			RETURN NEXT;
 		END IF;
@@ -925,7 +925,6 @@ $BODY$
 	DECLARE object_types text[];
 
 	BEGIN
-		propkey := replace(propkey, '''', '''''');
 
 		IF tablesamplecnt is not NULL THEN tablesample_expression := concat('TABLESAMPLE SYSTEM_ROWS(',tablesamplecnt,')');
 		END IF;
@@ -933,8 +932,8 @@ $BODY$
 		/** ignore: array, object, null */
 		EXECUTE format('SELECT array_agg(obj_type) FROM( '
 				||'SELECT DISTINCT jsonb_typeof((jsondata->''properties''->%L)::jsonb) as obj_type '
-				||'		from  %s."%s" %s '
-				||'	WHERE jsonb_typeof((jsondata->''properties''->''%s'')::jsonb) in (''string'', ''number'', ''boolean'')) B '
+				||'		from  %I.%I %s '
+				||'	WHERE jsonb_typeof((jsondata->''properties''->%L)::jsonb) in (''string'', ''number'', ''boolean'')) B '
 				, propkey, schema, spaceid, tablesample_expression, propkey)
 			INTO object_types;
 
@@ -948,7 +947,7 @@ $BODY$
 		FOR prop_values_distinct IN
 			EXECUTE FORMAT(
 				'SELECT count(*) as cnt, COALESCE((jsondata->''properties''->%L)::text,'''') as val '
-				|| ' from %s."%s" %s GROUP BY val ', propkey, schema, spaceid, tablesample_expression)
+				|| ' from %I.%I %s GROUP BY val ', propkey, schema, spaceid, tablesample_expression)
 		LOOP
 			/** count how often the current value exists */
 			jtype := object_types[1];
@@ -1000,12 +999,12 @@ $BODY$
 			FROM xyz_index_name_for_property(spaceid, propkey, source);
 
 		/** TODO: CREATE INDEX CONCURRENTLY - Use asyncify()! */
-		EXECUTE format('CREATE INDEX "%s" '
-				||'ON %s."%s" '
+		EXECUTE format('CREATE INDEX %I '
+				||'ON %I.%I '
 				||'((jsondata->''properties''->%L))',
 			idx_name, schema, spaceid, propkey);
 
-		EXECUTE format('COMMENT ON INDEX %s."%s" '
+		EXECUTE format('COMMENT ON INDEX %I.%I '
 				||'IS %L',
 			schema, idx_name, 'p.name=' || propkey);
 
@@ -1115,7 +1114,7 @@ $BODY$
 				COALESCE((idx_available ? 'updatedAt'), false) AS has_updatedAt,
 				s_id::text, table_cnt from (
 				SELECT relname as s_id,reltuples::bigint as table_cnt ,
-					(SELECT jsonb_agg(FORMAT('"%s"',idx_property)::jsonb) from (
+					(SELECT jsonb_agg(to_jsonb(idx_property)) from (
 						SELECT * from xyz_index_list_all_available(''||schema||'',relname)
 							WHERE idx_property IN ('createdAt','updatedAt') and src = 's'
 							order by idx_property
@@ -1251,11 +1250,11 @@ $BODY$
 				|| '	 (SELECT position(key in '''||idxlist||''') > 0) as searchable '
 				|| 'FROM( '
 				|| '	SELECT jsonb_object_keys(jsondata->''properties'') as key '
-				|| '		FROM "'||schema||'"."'||spaceid||'" '
+				|| '		FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' '
 				|| ' 	) a '
 				|| 'WHERE key!=''@ns:com:here:xyz'' GROUP BY key ORDER by count DESC, key';
 		ELSE
-			SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = concat('"',$1, '"."', $2, '"')::regclass;
+			SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = format('%I.%I', $1, $2)::regclass;
 
 			RETURN QUERY EXECUTE
 				'SELECT  key, '
@@ -1263,7 +1262,7 @@ $BODY$
 				|| '	 (SELECT position(key in '''||idxlist||''') > 0) as searchable '
 				|| 'FROM( '
 				|| '	SELECT jsonb_object_keys(jsondata->''properties'') as key '
-				|| '		FROM "'||schema||'"."'||spaceid||'" TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
+				|| '		FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
 				|| ' 	) a '
 				|| 'WHERE key!=''@ns:com:here:xyz'' GROUP BY key ORDER by count DESC, key ';
 		END IF;
@@ -1303,18 +1302,18 @@ $BODY$
 				|| '	 COUNT(tag)::numeric::INTEGER as count '
 				|| 'FROM( '
 				|| '	SELECT jsonb_array_elements(jsondata->''properties''->''@ns:com:here:xyz''->''tags'') as tag '
-				|| '		FROM "'||schema||'"."'||spaceid||'" '
+				|| '		FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' '
 				|| ' 	) a '
 				|| 'GROUP BY tag ORDER by count DESC, tag';
 		ELSE
-			SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = concat('"',$1, '"."', $2, '"')::regclass;
+			SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = format('%I.%I', $1, $2)::regclass;
 
 			RETURN QUERY EXECUTE
 				'SELECT  tag, '
 				|| '	 TRUNC(((COUNT(tag)/'||samplecnt||'::real)* '||estimate_cnt||')::numeric, 0)::INTEGER as count '
 				|| 'FROM( '
 				|| '	SELECT jsonb_array_elements(jsondata->''properties''->''@ns:com:here:xyz''->''tags'') as tag '
-				|| '		FROM "'||schema||'"."'||spaceid||'" TABLESAMPLE SYSTEM_ROWS('||samplecnt||') '
+				|| '		FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||samplecnt||') '
 				|| ' 	) a '
 				|| 'GROUP BY tag ORDER by count DESC, tag';
 		END IF;
@@ -1397,10 +1396,10 @@ $BODY$
 			||'	format(''{"value": %s, "estimated" : true}'', count)::jsonb as count,  '
 			||'	format(''{"value": "%s", "estimated" : true}'', bbox)::jsonb as bbox,  '
 			||'	prop->>''searchable'' as searchable  FROM ('
-			||'	SELECT pg_total_relation_size('''||schema||'."'||spaceid||'"'') AS tablesize, '
+			||'	SELECT pg_total_relation_size('||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||') AS tablesize, '
 			||'	(SELECT jsonb_agg(type) as geometryTypes from ('
 			||'		SELECT distinct xyz_geotype(geo) as type '
-			||'			FROM "'||schema||'"."'||spaceid||'" TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
+			||'			FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
 			||'		) geo_type '
 			||'	), '
 			||'	(select format(''{"searchable": "%s", "properties" : %s}'',searchable, COALESCE (properties,''[]''))::jsonb '
@@ -1430,7 +1429,7 @@ $BODY$
 			||'	reltuples AS count, '
 			||' (SELECT xyz_space_bbox('''||schema||''','''||spaceid||''', '||tablesamplecnt||')) AS bbox '
 			||'		FROM pg_class '
-			||'	WHERE oid='''||schema||'."'||spaceid||'"''::regclass) A';
+			||'	WHERE oid='||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||'::regclass) A';
         END;
 $BODY$
   LANGUAGE plpgsql VOLATILE;
@@ -1493,7 +1492,7 @@ $BODY$
 			RETURN;
 		END IF;
 
-		SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = ( select concat('"',$1, '"."', xyz_get_head_table(schema, spaceid), '"')::regclass);
+		SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = format('%I.%I', $1, xyz_get_head_table(schema, spaceid))::regclass;
 
 		IF estimate_cnt > big_space_threshold THEN
 			RETURN QUERY EXECUTE 'select * from xyz_statistic_xl_space('''||schema||''', ''' || xyz_get_head_table(schema, spaceid) || ''' , '||tablesamplecnt||')';
@@ -1614,10 +1613,10 @@ $BODY$
 			||'	format(''{"value": %s, "estimated" : false}'', count)::jsonb as count,  '
 			||'	format(''{"value": "%s", "estimated" : false}'', bbox)::jsonb as bbox,  '
 			||'	''ALL''::text AS searchable  FROM ('
-			||'		SELECT pg_total_relation_size('''||schema||'."'||spaceid||'"'') AS tablesize, '
+			||'		SELECT pg_total_relation_size('||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||') AS tablesize, '
 			||'		(SELECT jsonb_agg(type) as geometryTypes from ( '
 			||'			SELECT distinct xyz_geotype(geo) as type '
-			||'				FROM "'||schema||'"."'||spaceid||'" '
+			||'				FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' '
 			||'			) geo_type '
 			||'		),'
 			||'		(SELECT COALESCE(jsonb_agg(prop_stat), ''[]''::jsonb) as properties '
@@ -1630,10 +1629,10 @@ $BODY$
 			||'				select * FROM xyz_tag_statistic('''||schema||''','''||spaceid||''', null) '
 			||'			) as tag_stat '
 			||'		), '
-			||'		(SELECT count(*) FROM "'||schema||'"."'||spaceid||'" where operation not in (''H'',''J'',''D'') ) AS count, '
+			||'		(SELECT count(*) FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' where operation not in (''H'',''J'',''D'') ) AS count, '
 			||'		(SELECT xyz_space_bbox('''||schema||''','''||spaceid||''', null)) AS bbox '
 			||'			FROM pg_class '
-			||'		WHERE oid='''||schema||'."'||spaceid||'"''::regclass) A';
+			||'		WHERE oid='||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||'::regclass) A';
         END;
 $BODY$
   LANGUAGE plpgsql VOLATILE;
@@ -2269,11 +2268,11 @@ BEGIN
 
     -- Drop according partitions
     FOR partitionNo IN (minRangeMin / partitionSize)..((minVersion + 1) / partitionSize - 1) LOOP
-        EXECUTE 'DROP TABLE IF EXISTS "' || schema || '"."' || tableName || '_p' || partitionNo || '"';
+        EXECUTE format('DROP TABLE IF EXISTS %I.%I', schema, tableName || '_p' || partitionNo);
     END LOOP;
 
     -- Purge the remainder in the new oldest partition
-    EXECUTE 'DELETE FROM "' || schema || '"."' || tableName || '" WHERE next_version <= ' || minVersion;
+    EXECUTE format('DELETE FROM %I.%I WHERE next_version <= $1', schema, tableName) USING minVersion;
 END
 $BODY$
 LANGUAGE plpgsql VOLATILE;

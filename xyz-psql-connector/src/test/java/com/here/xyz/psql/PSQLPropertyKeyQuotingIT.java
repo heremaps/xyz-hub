@@ -115,6 +115,35 @@ class PSQLPropertyKeyQuotingIT extends PSQLAbstractIT {
     }
   }
 
+  /**
+   * Table names are identifiers: the statistics quote them, so a name with " and upper case letters works and can't end
+   * the identifier.
+   */
+  @Test
+  void statisticsOfATableWhoseNameNeedsQuoting() throws Exception {
+    String quotedTable = table + "_Is \"Quoted\"";
+    Map<String, Object> quotedParams = Map.of(TABLE_NAME, quotedTable);
+    invokeCreateTestSpace(defaultTestConnectorParams, new Space().withId(quotedTable), quotedParams);
+    try {
+      new SQLQuery("""
+          INSERT INTO ${schema}.${table} (id, version, next_version, operation, jsondata)
+          VALUES ('feature', 1, max_bigint(), 'I', '{"type": "Feature", "properties": {"plain": 1}}'::JSONB)
+          """)
+          .withVariable("schema", "public")
+          .withVariable("table", quotedTable)
+          .write(LAMBDA.dataSourceProvider);
+
+      StatisticsResponse statistics = statistics(quotedParams);
+
+      assertEquals(1L, statistics.getCount().getValue());
+      assertEquals("number", statistics.getProperties().getValue().stream()
+          .filter(p -> "plain".equals(p.getKey())).findFirst().map(PropertyStatistics::getDatatype).orElse(null));
+    }
+    finally {
+      invokeDeleteTestSpace(defaultTestConnectorParams, quotedTable, quotedParams);
+    }
+  }
+
   @Test
   void onDemandIndexOnKeyWithQuote() throws Exception {
     insertFeature("""
@@ -155,6 +184,10 @@ class PSQLPropertyKeyQuotingIT extends PSQLAbstractIT {
   }
 
   private StatisticsResponse statistics() throws Exception {
+    return statistics(params);
+  }
+
+  private StatisticsResponse statistics(Map<String, Object> params) throws Exception {
     GetStatistics query = new GetStatistics(new GetStatisticsEvent()
         .withSpace("logical-space")
         .withParams(params)
