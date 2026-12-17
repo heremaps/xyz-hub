@@ -20,6 +20,7 @@
 package com.here.xyz.jobs;
 
 import static com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT;
+import static com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL;
 import static com.here.xyz.jobs.RuntimeInfo.State.CANCELLED;
 import static com.here.xyz.jobs.RuntimeInfo.State.CANCELLING;
 import static com.here.xyz.jobs.RuntimeInfo.State.FAILED;
@@ -48,6 +49,7 @@ import com.here.xyz.jobs.config.JobConfigClient;
 import com.here.xyz.jobs.config.JobConfigClient.FilteredValues;
 import com.here.xyz.jobs.datasets.DatasetDescription;
 import com.here.xyz.jobs.datasets.Files;
+import com.here.xyz.jobs.datasets.PinRecord;
 import com.here.xyz.jobs.datasets.streams.DynamicStream;
 import com.here.xyz.jobs.processes.ProcessDescription;
 import com.here.xyz.jobs.retriever.JobInputsRetriever;
@@ -73,6 +75,7 @@ import com.here.xyz.jobs.steps.outputs.Output;
 import com.here.xyz.jobs.steps.resources.ExecutionResource;
 import com.here.xyz.jobs.steps.resources.Load;
 import com.here.xyz.jobs.steps.resources.ResourcesRegistry.StaticLoad;
+import com.here.xyz.models.hub.Ref;
 import com.here.xyz.util.Async;
 import com.here.xyz.util.pagination.Page;
 import com.here.xyz.util.pagination.PagedDataRetriever;
@@ -136,6 +139,14 @@ public class Job implements XyzSerializable {
    */
   @JsonView(Static.class)
   private AccessPlan accessPlan;
+  /**
+   * The versions that the source's refs were pinned to at the first compilation.
+   * Only jobs of compilers that support to be compiled again right before the start have one (see
+   * {@link com.here.xyz.jobs.steps.compiler.JobCompilationInterceptor#supportsReplan()}). An empty record is stored as well.
+   */
+  @JsonView(Static.class)
+  @JsonInclude(NON_NULL)
+  private PinRecord pinRecord;
   @JsonView(Static.class)
   private List<StaticLoad> calculatedResourceLoads;
   @JsonView({Internal.class, Static.class})
@@ -207,7 +218,7 @@ public class Job implements XyzSerializable {
     Set<String> replacedStepIds = getStatus().getState() == NOT_READY && getSteps() != null
         ? getSteps().stepStream().map(Step::getId).collect(Collectors.toSet())
         : Set.of();
-    return JobCompiler.getInstance().compile(this)
+    return compileSteps()
         .compose(stepGraph -> {
           setSteps(stepGraph);
           getStatus().setOverallStepCount((int) stepGraph.stepStream().count());
@@ -231,6 +242,33 @@ public class Job implements XyzSerializable {
             logger.info("{}: Job is not ready for submission yet. Not all pre-conditions are met.", getId());
             return store().onSuccess(v -> deleteReplacedSteps(replacedStepIds)).map(false);
           }
+        });
+  }
+
+  /**
+   * Compiles the steps of this job.
+   * If the compiler of the job supports to compile it again right before its start, the compilation runs against a copy of the
+   * source in which the version refs are pinned to the versions recorded in the job's pin record. The record is created at the first
+   * compilation, so a job that was compiled before without a record is never pinned later. After the compilation, the source holds
+   * the submitted refs again.
+   */
+  private Future<StepGraph> compileSteps() {
+    JobCompiler compiler = JobCompiler.getInstance();
+    if (pinRecord == null && (getSteps() != null || !compiler.supportsReplan(this)))
+      return compiler.compile(this);
+    PinRecord pins = pinRecord != null ? pinRecord : new PinRecord();
+    DatasetDescription submittedSource = getSource();
+    DatasetDescription pinnedSource = submittedSource == null ? null
+        : XyzSerializable.fromMap(submittedSource.toMap(Static.class), submittedSource.getClass());
+    return (pinnedSource == null ? Future.<Void>succeededFuture() : pinnedSource.pin(pins))
+        .compose(v -> {
+          pinRecord = pins;
+          setSource(pinnedSource);
+          return compiler.compile(this);
+        })
+        .transform(ar -> {
+          setSource(submittedSource);
+          return ar.succeeded() ? Future.succeededFuture(ar.result()) : Future.failedFuture(ar.cause());
         });
   }
 
@@ -1013,6 +1051,25 @@ public class Job implements XyzSerializable {
 
   private void setAccessPlan(AccessPlan accessPlan) {
     this.accessPlan = accessPlan;
+  }
+
+  @JsonView(Static.class)
+  public PinRecord getPinRecord() {
+    return pinRecord;
+  }
+
+  private void setPinRecord(PinRecord pinRecord) {
+    this.pinRecord = pinRecord;
+  }
+
+  /**
+   * @param key The resource key of a dataset of the source (e.g., the space ID)
+   * @param versionRef The version ref of the dataset as the compiler sees it, which is the pinned ref for jobs with a pin record
+   * @return The ref as it was submitted, or the specified ref if it was not pinned
+   */
+  public Ref getSubmittedVersionRef(String key, Ref versionRef) {
+    Ref submittedRef = pinRecord == null ? null : pinRecord.getSubmittedRef(key, versionRef);
+    return submittedRef != null ? submittedRef : versionRef;
   }
 
   public String getDescription() {

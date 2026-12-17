@@ -50,6 +50,32 @@ public class JobCompiler {
 
   public Future<StepGraph> compile(Job job) {
     //First identify the correct compilation interceptor
+    JobCompilationInterceptor interceptor = findInterceptor(job);
+
+    /*
+    NOTE:
+    It's necessary to run the compilation on an async pool,
+    because some compilation interceptors call step methods that might take some time to be evaluated.
+     */
+    return ASYNC.run(() -> interceptor.compile(job).enrich(job.getId()))
+        .map(graph -> {
+          //Pass the info to all steps whether they belong to a "pipeline-job" or not
+          graph.stepStream().forEach(step -> step.withPipeline(job.isPipeline()));
+          return graph;
+        });
+  }
+
+  /**
+   * @param job The job to be compiled
+   * @return Whether the compiler of the specified job supports to compile it again right before its first start
+   * @throws CompilationError If no compilation interceptor is responsible for the job
+   * @throws UnexpectedCompilerError If several compilation interceptors are responsible for the job
+   */
+  public boolean supportsReplan(Job job) {
+    return findInterceptor(job).supportsReplan();
+  }
+
+  private JobCompilationInterceptor findInterceptor(Job job) {
     List<JobCompilationInterceptor> interceptorCandidates = new LinkedList<>();
     List<CompilationError> errors = new LinkedList<>();
     for (Class<? extends JobCompilationInterceptor> interceptor : interceptors) {
@@ -73,17 +99,7 @@ public class JobCompiler {
           + "Multiple compilation interceptors were found: "
           + interceptorCandidates.stream().map(c -> c.getClass().getSimpleName()).collect(Collectors.joining(", ")));
 
-    /*
-    NOTE:
-    It's necessary to run the compilation on an async pool,
-    because some compilation interceptors call step methods that might take some time to be evaluated.
-     */
-    return ASYNC.run(() -> interceptorCandidates.get(0).compile(job).enrich(job.getId()))
-        .map(graph -> {
-          //Pass the info to all steps whether they belong to a "pipeline-job" or not
-          graph.stepStream().forEach(step -> step.withPipeline(job.isPipeline()));
-          return graph;
-        });
+    return interceptorCandidates.get(0);
   }
 
   public static JobCompiler getInstance() {
