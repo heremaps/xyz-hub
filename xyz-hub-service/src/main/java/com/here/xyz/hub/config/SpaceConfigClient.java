@@ -201,6 +201,11 @@ public abstract class SpaceConfigClient implements Initializable {
    * Sets {@code active} of a stored space to false in one conditional operation of the store. The operation touches no other
    * attribute of the space, also not {@code updatedAt}, and never creates a space, e.g. an extension that was deleted in parallel
    * to the deletion of its base.
+   * <p>
+   * Keeping {@code updatedAt} is not a change: the full store that this replaces also kept it, because it stored the loaded
+   * configuration with only {@code active} changed. {@code updatedAt} is set only when a space is created or modified through
+   * the Space API (see {@code SpaceTaskHandler}), and the deactivation of an extension is a side effect of deleting its base,
+   * not a modification of the extension.
    *
    * @param marker The log marker
    * @param spaceId The ID of the space
