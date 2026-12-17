@@ -22,6 +22,7 @@ package com.here.xyz.psql;
 import static com.here.xyz.models.hub.Space.TABLE_NAME;
 import static com.here.xyz.util.db.pg.IndexHelper.buildOnDemandIndexCreationQuery;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.here.xyz.events.GetStatisticsEvent;
@@ -80,6 +81,38 @@ class PSQLPropertyKeyQuotingIT extends PSQLAbstractIT {
     assertEquals("number", datatypes.get(KEY_WITH_QUOTE));
     assertEquals("string", datatypes.get(KEY_WITH_EXPRESSION));
     assertEquals("boolean", datatypes.get(KEY_WITH_BACKSLASH));
+  }
+
+  /**
+   * Keys with ', ; and a dollar quote whose expressions would have a side effect if they ran: nextval() advances a
+   * sequence even when the statement fails and its subtransaction is rolled back, so the sequence shows whether any of
+   * them was executed.
+   */
+  @Test
+  void statisticsDontExecuteSqlInKeys() throws Exception {
+    //Lower case letters, digits and underscores: the name needs no quoting, and has no dot, which would split the key
+    //into a path
+    String sequence = table + "_probe";
+    new SQLQuery("CREATE SEQUENCE " + sequence).write(LAMBDA.dataSourceProvider);
+    try {
+      String nextval = "nextval('" + sequence + "')";
+      List<String> keys = List.of(
+          "a'||(SELECT " + nextval + ")::text||'",
+          "b';SELECT " + nextval + ";--",
+          "c'||$x$'||(SELECT " + nextval + ")::text||'$x$||'");
+      insertFeature("{\"type\": \"Feature\", \"properties\": {"
+          + keys.stream().map(key -> "\"" + key + "\": 1").collect(Collectors.joining(", ")) + "}}");
+
+      Map<String, String> datatypes = statistics().getProperties().getValue().stream()
+          .collect(Collectors.toMap(PropertyStatistics::getKey, PropertyStatistics::getDatatype));
+
+      assertFalse(Boolean.parseBoolean(selectText("SELECT is_called::text FROM " + sequence)),
+          "A property key was executed as SQL");
+      keys.forEach(key -> assertEquals("number", datatypes.get(key), "Datatypes: " + datatypes));
+    }
+    finally {
+      new SQLQuery("DROP SEQUENCE IF EXISTS " + sequence).write(LAMBDA.dataSourceProvider);
+    }
   }
 
   @Test
