@@ -47,6 +47,7 @@ import com.here.xyz.models.geojson.implementation.FeatureCollection;
 import com.here.xyz.models.geojson.implementation.LineString;
 import com.here.xyz.models.geojson.implementation.Point;
 import io.restassured.response.ValidatableResponse;
+import io.restassured.specification.RequestSpecification;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.After;
@@ -55,6 +56,7 @@ import org.junit.BeforeClass;
 import org.junit.FixMethodOrder;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
+import java.util.List;
 import org.junit.runners.MethodSorters;
 
 @FixMethodOrder(MethodSorters.NAME_ASCENDING)
@@ -524,6 +526,53 @@ public class UpdateFeatureApiIT extends TestSpaceWithFeature {
         .statusCode(OK.code())
         .body("properties.patched", equalTo(true))
         .body("properties.name", equalTo(STORED_NAME));
+  }
+
+  @Test
+  public void writesWithoutRightsAreForbiddenWhetherOrNotTheFeatureExists() {
+    //PUT, POST and DELETE get the same 403 for an existing and a missing feature, without any stored content
+    for (String featureId : List.of("Q2838923", "doesNotExist")) {
+      String feature = "{\"type\": \"Feature\", \"id\": \"" + featureId + "\", \"properties\": {\"x\": 1}}";
+      for (ValidatableResponse response : List.of(
+          write(AuthProfile.NO_ACCESS, feature).put(getSpacesPath() + "/" + DEFAULT_SPACE_ID + "/features/" + featureId).then(),
+          write(AuthProfile.NO_ACCESS, "{\"type\": \"FeatureCollection\", \"features\": [" + feature + "]}")
+              .post(getSpacesPath() + "/" + DEFAULT_SPACE_ID + "/features").then(),
+          write(AuthProfile.NO_ACCESS, null).delete(getSpacesPath() + "/" + DEFAULT_SPACE_ID + "/features/" + featureId).then(),
+          write(AuthProfile.ACCESS_OWNER_2, null).delete(getSpacesPath() + "/" + DEFAULT_SPACE_ID + "/features/" + featureId).then()))
+        response.statusCode(FORBIDDEN.code()).body(not(containsString(STORED_NAME)));
+    }
+  }
+
+  @Test
+  public void writesNeedARightTheirStrategiesAllow() {
+    //ACCESS_OWNER_1_READ_FEATURES_ONLY may read the space, but neither update nor delete: PATCH and DELETE of a missing
+    //feature get 403 before anything is loaded, not 404
+    for (String featureId : List.of("Q2838923", "doesNotExist")) {
+      patchWithInvalidGeometry(AuthProfile.ACCESS_OWNER_1_READ_FEATURES_ONLY, featureId)
+          .statusCode(FORBIDDEN.code())
+          .body(not(containsString(STORED_NAME)));
+      write(AuthProfile.ACCESS_OWNER_1_READ_FEATURES_ONLY, null)
+          .delete(getSpacesPath() + "/" + DEFAULT_SPACE_ID + "/features/" + featureId)
+          .then()
+          .statusCode(FORBIDDEN.code());
+    }
+    //Reading still works
+    given()
+        .accept(APPLICATION_GEO_JSON)
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_1_READ_FEATURES_ONLY))
+        .when()
+        .get(getSpacesPath() + "/" + DEFAULT_SPACE_ID + "/features/Q2838923")
+        .then()
+        .statusCode(OK.code())
+        .body("properties.name", equalTo(STORED_NAME));
+  }
+
+  private RequestSpecification write(AuthProfile profile, String body) {
+    RequestSpecification request = given()
+        .accept(APPLICATION_GEO_JSON)
+        .contentType(APPLICATION_GEO_JSON)
+        .headers(getAuthHeaders(profile));
+    return (body == null ? request : request.body(body)).when();
   }
 
   private ValidatableResponse patchWithInvalidGeometry(AuthProfile profile, String featureId) {
