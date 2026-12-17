@@ -37,6 +37,7 @@ import com.here.xyz.jobs.PendingReason;
 import com.here.xyz.jobs.RuntimeInfo.State;
 import com.here.xyz.jobs.config.JobConfigClient;
 import com.here.xyz.jobs.service.Config;
+import com.here.xyz.jobs.steps.JobCompiler.CompilationError;
 import com.here.xyz.jobs.steps.Step;
 import com.here.xyz.jobs.steps.StepGraph;
 import com.here.xyz.jobs.steps.claims.AccessPlan;
@@ -48,6 +49,8 @@ import com.here.xyz.util.service.Initializable;
 import io.vertx.core.Future;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -115,6 +118,29 @@ public abstract class JobExecutor implements Initializable {
     return instance;
   }
 
+  /**
+   * Starts (or resumes) the execution of a PENDING job, if it may be executed now. Otherwise, the job stays PENDING and the reason
+   * is recorded in its status.
+   * <p>
+   * A job that was not started yet and whose compiler supports a replan (see {@link Job#isReplannable()}) is compiled again right
+   * before its start, in this order:
+   * <ol>
+   *   <li>Check whether the job may be executed with its current access plan and loads. If not, it stays PENDING.</li>
+   *   <li>Compile, prepare and validate a copy of the stored job against its pinned source versions, see {@link Job#replan()}.</li>
+   *   <li>Fuse the new step graph with the graphs of existing jobs, without storing it.</li>
+   *   <li>Check again with the new access plan and loads. If the job has to wait now, it stays PENDING with its old step graph and
+   *   nothing of the replan is stored.</li>
+   *   <li>Switch the job to RUNNING with a conditional write, then store the replanned job and delete its old steps, then start
+   *   the execution. If the new graph has no steps to execute, the job is switched to SUCCEEDED instead and then stored.</li>
+   * </ol>
+   * The replanned job is stored only after the conditional switch from PENDING, so a concurrent start of the same job (e.g., by
+   * another node) stores nothing of its replan.
+   * A {@link CompilationError} of the replan fails the job, a transient error (see {@link TransientErrors}) keeps it PENDING, so that
+   * the next check of the pending jobs repeats the replan.
+   *
+   * @param job The PENDING job
+   * @param formerExecutionId The ID of the execution to be resumed, null to start a new execution
+   */
   public final Future<Void> startExecution(Job job, String formerExecutionId) {
     if (isSchedulingPaused()) {
       logger.info("[{}] Scheduler is paused. Job remains in PENDING and will not be started.", job.getId());
@@ -124,37 +150,26 @@ public abstract class JobExecutor implements Initializable {
     //The state of the job as it is stored, until this call stores the RUNNING state
     AtomicReference<State> storedState = new AtomicReference<>(PENDING);
     //TODO: Care about concurrency between nodes when it comes to resource-load calculation within this thread
-    return Future.succeededFuture()
-        .compose(v -> formerExecutionId == null ? reuseExistingJobIfPossible(job) : Future.succeededFuture())
-        .compose(v -> needsExecution(job))
-        .compose(executionNeeded -> executionNeeded ? mayExecute(job) : Future.succeededFuture(false))
-        .compose(shouldExecute -> {
-          if (!shouldExecute)
-            /*
-            Two different cases:
-            1. The job is complete already because all its steps are re-using old steps. In that case, the job is succeeded already.
-            2. The job may currently not be executed because of short resources.
-              It remains in PENDING state and will be checked later again if it may be executed.
-             */
-            return Future.succeededFuture();
+    Future<Void> start = formerExecutionId == null && job.isReplannable()
+        ? startWithReplan(job, storedState)
+        : Future.succeededFuture()
+            .compose(v -> formerExecutionId == null ? reuseExistingJobIfPossible(job) : Future.succeededFuture())
+            .compose(v -> needsExecution(job))
+            .compose(executionNeeded -> executionNeeded ? mayExecute(job) : Future.succeededFuture(false))
+            .compose(shouldExecute -> {
+              if (!shouldExecute)
+                /*
+                Two different cases:
+                1. The job is complete already because all its steps are re-using old steps. In that case, the job is succeeded already.
+                2. The job may currently not be executed because of short resources.
+                  It remains in PENDING state and will be checked later again if it may be executed.
+                 */
+                return Future.succeededFuture();
 
-          //Update the job status atomically to RUNNING to make sure no other node will try to start it.
-          job.getStatus()
-              .withState(RUNNING)
-              .withPendingReason(null)
-              .withInitialEndTimeEstimation(Core.currentTimeMillis()
-                  + job.getSteps().stepStream().mapToInt(step -> step.getEstimatedExecutionSeconds()).sum() * 1_000);
+              return switchToRunningAndExecute(job, formerExecutionId, storedState, null);
+            });
 
-          //TODO: Update / invalidate the reserved unit maps?
-          return job.storeStatus(PENDING)
-              .compose(v -> {
-                storedState.set(RUNNING);
-                return (job.isPipeline() ? setStepsRunning(job) : Future.<Void>succeededFuture())
-                    .compose(v2 -> formerExecutionId != null ? resume(job, formerExecutionId) : execute(job))
-                    //Execution was started successfully, store the execution ID.
-                    .compose(executionId -> job.withExecutionId(executionId).store());
-              }, t -> JobConfigClient.isStateConflict(t) ? reloadStatusOfConcurrentlyChangedJob(job) : Future.failedFuture(t));
-        })
+    return start
         .onFailure(e -> {
           //E.g.: Resource got deleted during lifetime of job!
           logger.error("Error starting execution of job '{}'", job.getId(), e);
@@ -167,6 +182,149 @@ public abstract class JobExecutor implements Initializable {
               .onFailure(t -> logger.warn("[{}] Could not store the FAILED state of the job. Was its state changed concurrently?",
                   job.getId(), t));
         });
+  }
+
+  /**
+   * Switches the job atomically to RUNNING to make sure no other node will try to start it, and starts (or resumes) its execution.
+   * If the job was replanned, the replanned job is stored right after the switch, before the state machine starts, because the
+   * status updates of the steps look the steps up in the stored job.
+   *
+   * @param replacedStepIds The IDs of the steps before the replan, null if the job was not replanned
+   */
+  private Future<Void> switchToRunningAndExecute(Job job, String formerExecutionId, AtomicReference<State> storedState,
+      Set<String> replacedStepIds) {
+    //Update the job status atomically to RUNNING to make sure no other node will try to start it.
+    job.getStatus()
+        .withState(RUNNING)
+        .withPendingReason(null)
+        .withInitialEndTimeEstimation(Core.currentTimeMillis()
+            + job.getSteps().stepStream().mapToInt(step -> step.getEstimatedExecutionSeconds()).sum() * 1_000);
+
+    //TODO: Update / invalidate the reserved unit maps?
+    return job.storeStatus(PENDING)
+        .compose(v -> {
+          storedState.set(RUNNING);
+          return (replacedStepIds != null ? job.storeReplanned(replacedStepIds) : Future.<Void>succeededFuture())
+              .compose(v1 -> job.isPipeline() ? setStepsRunning(job) : Future.<Void>succeededFuture())
+              .compose(v2 -> formerExecutionId != null ? resume(job, formerExecutionId) : execute(job))
+              //Execution was started successfully, store the execution ID.
+              .compose(executionId -> job.withExecutionId(executionId).store());
+        }, t -> JobConfigClient.isStateConflict(t) ? reloadStatusOfConcurrentlyChangedJob(job) : Future.failedFuture(t));
+  }
+
+  /**
+   * Starts a job that is compiled again right before its first start, see {@link #startExecution(Job, String)}.
+   */
+  private Future<Void> startWithReplan(Job job, AtomicReference<State> storedState) {
+    return Future.succeededFuture()
+        //Check with the current plan first, if the job has to wait, nothing changes
+        .compose(v -> mayExecute(job))
+        .compose(mayStart -> mayStart ? replanAndCheck(job) : Future.<Job>succeededFuture())
+        .compose(replanned -> replanned == null ? Future.<Void>succeededFuture() : startReplanned(job, replanned, storedState));
+  }
+
+  /**
+   * Replans the job, fuses the new step graph with the graphs of existing jobs and checks whether the job may be executed with the new
+   * plan. Nothing is stored, except the reason why the job has to wait.
+   *
+   * @return The replanned copy of the job, or null if the job stays PENDING (it has to wait with the new plan, or the replan failed
+   *  with a transient error) or was failed (the replan failed with a compilation error)
+   */
+  private Future<Job> replanAndCheck(Job job) {
+    return Future.succeededFuture()
+        .compose(v -> job.replan())
+        .compose(replanned -> findFusedGraph(replanned).map(fusedGraph -> fusedGraph == null ? replanned : replanned.withSteps(fusedGraph)))
+        .compose(replanned -> !hasStepsToExecute(replanned) ? Future.succeededFuture(replanned)
+            : mayExecute(replanned).map(mayStart -> {
+              if (mayStart)
+                return replanned;
+              //The reason was recorded at the replanned copy
+              job.getStatus().setPendingReason(replanned.getStatus().getPendingReason());
+              return null;
+            }))
+        .recover(t -> handleReplanFailure(job, t));
+  }
+
+  /**
+   * Handles an error of the replan stage (compile, prepare, validate, fusion or the check with the new plan).
+   *
+   * @return A succeeded future with null if the job stays PENDING (transient error) or was failed (compilation error),
+   *  otherwise the failed future, so the job is failed like for any other error during its start
+   */
+  private static Future<Job> handleReplanFailure(Job job, Throwable t) {
+    if (TransientErrors.isTransient(t)) {
+      logger.warn("[{}] Job stays PENDING, because compiling it again right before its start failed with an error that is expected "
+          + "to go away. It is tried again at the next check of the pending jobs.", job.getId(), t);
+      return Future.succeededFuture();
+    }
+
+    CompilationError compilationError = findCompilationError(t);
+    if (compilationError == null)
+      return Future.failedFuture(t);
+
+    logger.error("[{}] The job could not be compiled again right before its start.", job.getId(), t);
+    job.getStatus()
+        .withState(FAILED)
+        .withErrorMessage("The job could not be compiled again right before its start.")
+        .withErrorCause(compilationError.getMessage());
+    return job.storeStatus(PENDING)
+        .transform(ar -> {
+          if (ar.failed())
+            logger.warn("[{}] Could not store the FAILED state of the job. Was its state changed concurrently?", job.getId(),
+                ar.cause());
+          return Future.succeededFuture();
+        });
+  }
+
+  private static CompilationError findCompilationError(Throwable t) {
+    Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (Throwable current = t; current != null && visited.add(current); current = current.getCause())
+      if (current instanceof CompilationError compilationError)
+        return compilationError;
+    return null;
+  }
+
+  /**
+   * Takes over the replan into the job and starts it. If the new graph has no steps to execute, the job succeeds without execution.
+   */
+  private Future<Void> startReplanned(Job job, Job replanned, AtomicReference<State> storedState) {
+    Set<String> replacedStepIds = job.getSteps().stepStream().map(Step::getId).collect(Collectors.toSet());
+    int previousStepCount = job.getStatus().getOverallStepCount();
+    job.adoptReplan(replanned);
+    job.recountSucceededSteps();
+    logger.info("[{}] Compiled the job again right before its start. Steps before: {}, steps now: {}", job.getId(), previousStepCount,
+        job.getStatus().getOverallStepCount());
+    return hasStepsToExecute(job)
+        ? switchToRunningAndExecute(job, null, storedState, replacedStepIds)
+        : finishWithoutExecution(job, replacedStepIds);
+  }
+
+  /**
+   * @return Whether the job has steps that did not succeed yet
+   */
+  private static boolean hasStepsToExecute(Job job) {
+    long succeededSteps = job.getSteps().stepStream().filter(step -> step.getStatus().getState() == SUCCEEDED).count();
+    return succeededSteps < job.getStatus().getOverallStepCount();
+  }
+
+  /**
+   * Switches a replanned job without steps to execute atomically to SUCCEEDED, then stores the replanned job and deletes its old steps.
+   */
+  private static Future<Void> finishWithoutExecution(Job job, Set<String> replacedStepIds) {
+    logger.info("[{}] The replanned job has no steps to execute. It succeeds without execution.", job.getId());
+    job.getStatus().setState(SUCCEEDED);
+    return job.storeStatus(PENDING)
+        .compose(v -> job.storeReplanned(replacedStepIds)
+            .recover(t -> {
+              logger.error("[{}] Could not store the replanned job after it succeeded without execution.", job.getId(), t);
+              return Future.succeededFuture();
+            }),
+            t -> {
+              if (JobConfigClient.isStateConflict(t))
+                return reloadStatusOfConcurrentlyChangedJob(job);
+              logger.error("[{}] Could not store the SUCCEEDED state of the replanned job. It stays PENDING.", job.getId(), t);
+              return Future.succeededFuture();
+            });
   }
 
   /**
@@ -723,6 +881,18 @@ public abstract class JobExecutor implements Initializable {
    * @return An empty future (NOTE: If the job's graph was adjusted / shrunk, it will be also stored)
    */
   private Future<Void> reuseExistingJobIfPossible(Job job) {
+    return findFusedGraph(job)
+        .compose(fusedGraph -> fusedGraph == null ? Future.succeededFuture() : job.withSteps(fusedGraph).store());
+  }
+
+  /**
+   * Fuses the step graph of the provided job with the graph of the completed job that already performed the largest part of its tasks.
+   * The fused graph is not set at the job and nothing is stored.
+   *
+   * @param job The new job that is about to be started
+   * @return The fused graph, or null if no existing job can be re-used
+   */
+  private Future<StepGraph> findFusedGraph(Job job) {
     logger.info("[{}] Checking for reusable existing jobs ...", job.getId());
     if (job.getResourceKeys().isEmpty() || job.getSteps().stepStream().anyMatch(step -> step instanceof DelegateStep))
       return Future.succeededFuture();
@@ -737,8 +907,7 @@ public abstract class JobExecutor implements Initializable {
               .max(comparingLong(candidateGraph -> candidateGraph.stepStream()
                   .filter(step -> step instanceof DelegateStep).count())) //Take the candidate with the largest matching subgraph
               .orElse(null));
-        })
-        .compose(fusedGraph -> fusedGraph == null ? Future.succeededFuture() : job.withSteps(fusedGraph).store());
+        });
   }
 
   //TODO: Remove the following workaround once S3 reference-counting was fixed

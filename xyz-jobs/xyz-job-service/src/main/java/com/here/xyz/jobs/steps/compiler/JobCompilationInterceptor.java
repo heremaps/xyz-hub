@@ -76,6 +76,12 @@ public interface JobCompilationInterceptor {
    * While {@link #compile(Job)} runs for such a job, {@link Job#getSource()} holds the pinned refs. The refs as they were submitted
    * can be retrieved with {@link Job#getSubmittedVersionRef(String, com.here.xyz.models.hub.Ref)} or {@link Job#getPinRecord()}.
    *
+   * The replan compiles and prepares a copy of the stored job, so it sees only data that is stored with the job.
+   * {@link Job#isReplan()} is true on that copy and {@link com.here.xyz.jobs.steps.Step#isReplan()} on its newly compiled steps.
+   * A {@link CompilationError} of the replan fails the job. A
+   * {@link com.here.xyz.jobs.steps.JobCompiler.TransientCompilationError} (and also an HTTP 5xx or 429 response of the Hub, timeouts,
+   * socket errors and AWS throttling) keeps the job PENDING, and the replan is repeated by the next check of the pending jobs.
+   *
    * @return Whether jobs of this compiler may be compiled again right before their first start
    */
   default boolean supportsReplan() {
