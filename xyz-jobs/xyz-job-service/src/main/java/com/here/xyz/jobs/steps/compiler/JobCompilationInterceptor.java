@@ -61,4 +61,24 @@ public interface JobCompilationInterceptor {
    * @return The {@link StepGraph} describing the flow of steps for the specified job
    */
   CompilationStepGraph compile(Job job);
+
+  /**
+   * Opts in to be compiled again right before the first start of the job, against the source versions that were pinned when the job
+   * was submitted (see {@link com.here.xyz.jobs.datasets.PinRecord}).
+   * Only jobs of compilers that return <code>true</code> get their source versions pinned.
+   *
+   * An implementation that returns <code>true</code> must meet these conditions:
+   * - Compiling has no side effects.
+   * - The compilation depends only on the job description and the current state of the resources.
+   * - It bypasses caches that can hold a state from before.
+   * - It does not rely on data that is not stored with the job.
+   *
+   * While {@link #compile(Job)} runs for such a job, {@link Job#getSource()} holds the pinned refs. The refs as they were submitted
+   * can be retrieved with {@link Job#getSubmittedVersionRef(String, com.here.xyz.models.hub.Ref)} or {@link Job#getPinRecord()}.
+   *
+   * @return Whether jobs of this compiler may be compiled again right before their first start
+   */
+  default boolean supportsReplan() {
+    return false;
+  }
 }
