@@ -135,7 +135,8 @@ public class Job implements XyzSerializable {
   /**
    * The claims of this job on its resources, computed at submit from the declarations of its steps and datasets.
    * It is null if the job has no plan (e.g., because one of its steps does not declare its claims).
-   * It is not changed after submit.
+   * It is not changed after submit, unless the job is compiled again right before its first start, see
+   * {@link com.here.xyz.jobs.steps.execution.JobExecutor#startExecution(Job, String)}.
    */
   @JsonView(Static.class)
   private AccessPlan accessPlan;
@@ -310,7 +311,8 @@ public class Job implements XyzSerializable {
    * This job instance is not changed and nothing is stored, see {@link #adoptReplan(Job)} and {@link #storeReplanned(Set)}.
    *
    * @return The replanned copy of this job, with its non-final steps in state PENDING. The future fails if the new steps are not
-   *  ready for the execution, unless the job is a pipeline, which is started without being ready like at its submission.
+   *  ready for the execution. Like at the submission, the readiness of a pipeline is not checked, and as there, a step that is not
+   *  ready fails the start, because it can not be switched from NOT_READY to PENDING.
    */
   public Future<Job> replan() {
     Job copy = XyzSerializable.fromMap(toMap(Static.class), Job.class);
@@ -805,6 +807,24 @@ public class Job implements XyzSerializable {
   public Future<Void> storeStatusWithAccessPlan(State expectedPreviousState) {
     logger.info("[{}] Store Job-Status with the access plan: {}", getId(), getStatus().getState());
     return JobConfigClient.getInstance().updateStatusAndAccessPlan(this, expectedPreviousState);
+  }
+
+  /**
+   * Stores why this PENDING job has to wait, together with the access plan of its replanned copy, in one write that is conditional on
+   * the stored state being PENDING. The step graph and the resource loads are not stored, so they stay the ones before the replan.
+   * If the write succeeds, this job instance takes over the reason and the access plan.
+   *
+   * @param replanned The copy of this job returned by {@link #replan()}
+   * @param pendingReason Why the replanned job has to wait
+   * @return A future which fails if the write failed, e.g., because the stored state is not PENDING anymore (see
+   *  {@link JobConfigClient#isStateConflict(Throwable)})
+   */
+  public Future<Void> storePendingReasonWithAccessPlan(Job replanned, PendingReason pendingReason) {
+    return JobConfigClient.getInstance().updatePendingReasonAndAccessPlan(replanned, pendingReason)
+        .onSuccess(v -> {
+          getStatus().setPendingReason(pendingReason);
+          setAccessPlan(replanned.getAccessPlan());
+        });
   }
 
   public Future<Void> storeUpdatedStep(Step<?> step) {

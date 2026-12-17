@@ -46,6 +46,7 @@ import com.here.xyz.jobs.JobClientInfo;
 import com.here.xyz.jobs.PendingReason;
 import com.here.xyz.jobs.PendingReason.Kind;
 import com.here.xyz.jobs.RuntimeInfo.State;
+import com.here.xyz.jobs.RuntimeInfo.State.IllegalStateTransition;
 import com.here.xyz.jobs.RuntimeStatus;
 import com.here.xyz.jobs.config.InMemJobConfigClient;
 import com.here.xyz.jobs.config.JobConfigClient;
@@ -54,6 +55,7 @@ import com.here.xyz.jobs.datasets.DatasetDescription.Space;
 import com.here.xyz.jobs.datasets.Datasets;
 import com.here.xyz.jobs.datasets.Files;
 import com.here.xyz.jobs.datasets.StubHub;
+import com.here.xyz.jobs.datasets.streams.Notifications;
 import com.here.xyz.jobs.service.Config;
 import com.here.xyz.jobs.steps.CompilationStepGraph;
 import com.here.xyz.jobs.steps.JobCompiler;
@@ -112,6 +114,8 @@ public class JobReplanTest {
   //The switch of a replanned job, which also stores its new access plan and loads
   private static final String REPLANNED_RUNNING_SWITCH = "updateStatusAndAccessPlan RUNNING<-PENDING";
   private static final String START_FAILED = "updateStatus FAILED<-RUNNING";
+  //A replanned job that has to wait stores the reason together with its new access plan
+  private static final String PENDING_REASON_WITH_ACCESS_PLAN = "updatePendingReasonAndAccessPlan";
   //Job ID -> what the test compilers do when compiling the job
   private static final Map<String, Behaviour> behaviours = new ConcurrentHashMap<>();
   //Job ID -> the compilations of the job, in order
@@ -270,14 +274,14 @@ public class JobReplanTest {
   }
 
   @Test
-  public void aReplannedJobThatHasToWaitKeepsItsOldGraph() throws Exception {
+  public void aReplannedJobThatHasToWaitStoresOnlyItsNewAccessPlan() throws Exception {
     String layer = layer("wait");
     Job blocker = storeJob("_wait_blocker", PlainCompiler.DESCRIPTION, RUNNING, 100, layer, Claim.readHead(layer), false,
         step(layer, READ_HEAD));
     //With its current plan, the job may run next to the blocker, with the new plan it may not
     Job job = storeJob("_wait", ReplanCompiler.DESCRIPTION, PENDING, 200, layer, Claim.readHead(layer), true, step(layer, READ_HEAD));
     Set<String> oldStepIds = stepIds(job);
-    String oldAccessPlan = job.getAccessPlan().serialize();
+    String newAccessPlan = AccessPlan.of(List.of(Claim.writeAbove(layer, 50, HISTORY))).serialize();
     behaviours.put(job.getId(), j -> graph(step(layer, WRITE_ABOVE)));
     client.clear();
 
@@ -287,23 +291,63 @@ public class JobReplanTest {
     Job storedJob = load(job);
     assertEquals(PENDING, storedJob.getStatus().getState());
     assertEquals(oldStepIds, stepIds(storedJob));
-    assertEquals(oldAccessPlan, storedJob.getAccessPlan().serialize());
-    assertEquals(List.of("updatePendingReason"), client.writes(job));
+    assertEquals(newAccessPlan, storedJob.getAccessPlan().serialize());
+    assertEquals(List.of(PENDING_REASON_WITH_ACCESS_PLAN), client.writes(job));
     PendingReason reason = storedJob.getStatus().getPendingReason();
     assertEquals(Kind.RUNNING_CONFLICT.name(), reason.getKind());
     assertEquals(blocker.getId(), reason.getBlockingJobId());
     assertEquals("WRITE_ABOVE", reason.getOwnMode());
     assertEquals(reason, job.getStatus().getPendingReason());
+    assertEquals(newAccessPlan, job.getAccessPlan().serialize());
     assertEquals(PENDING, job.getStatus().getState());
     assertEquals(oldStepIds, stepIds(job));
 
-    //The next check compiles the job again
+    //While the blocker runs, the next check finds the conflict with the stored new plan, before it compiles the job again
+    client.clear();
     await(JobExecutor.getInstance().startExecution(storedJob, null));
 
+    assertEquals(1, compilations(job).size());
+    assertEquals(List.of(), client.writes(job));
+
+    //Once the blocker ended, the next start compiles the job again, and its new graph is stored after the switch to RUNNING
+    blocker.getStatus().setState(SUCCEEDED);
+    await(blocker.storeStatus(RUNNING));
+    client.clear();
+    startUntilExecution(load(job));
+
     assertEquals(2, compilations(job).size());
+    Job startedJob = load(job);
+    Set<String> newStepIds = stepIds(startedJob);
+    assertTrue(Collections.disjoint(oldStepIds, newStepIds));
+    assertEquals(List.of(REPLANNED_RUNNING_SWITCH, "storeJob " + sorted(newStepIds), "deleteStepConfigs " + sorted(oldStepIds),
+        START_FAILED), client.writes(job));
+    assertFailed(startedJob, START_FAILURE);
+  }
+
+  @Test
+  public void aNewerJobThatConflictsOnlyWithTheNewPlanWaitsBehindTheReplannedJob() throws Exception {
+    String layer = layer("fifo");
+    storeJob("_fifo_blocker", PlainCompiler.DESCRIPTION, RUNNING, 100, layer, Claim.readHead(layer), false, step(layer, READ_HEAD));
+    Job job = storeJob("_fifo", ReplanCompiler.DESCRIPTION, PENDING, 200, layer, Claim.readHead(layer), true, step(layer, READ_HEAD));
+    behaviours.put(job.getId(), j -> graph(step(layer, WRITE_ABOVE)));
+    //The job has to wait for the blocker with its new plan
+    await(JobExecutor.getInstance().startExecution(job, null));
     assertEquals(PENDING, load(job).getStatus().getState());
-    assertEquals(oldStepIds, stepIds(load(job)));
-    assertEquals(List.of("updatePendingReason"), client.writes(job));
+    //A newer reader conflicts only with the new plan of the job, so with the old plan, it would start next to the blocker
+    Job newerJob = storeJob("_fifo_newer", PlainCompiler.DESCRIPTION, PENDING, 300, layer, Claim.readHead(layer), false,
+        step(layer, READ_HEAD));
+    client.clear();
+
+    await(JobExecutor.getInstance().startExecution(newerJob, null));
+
+    Job storedNewerJob = load(newerJob);
+    assertEquals(PENDING, storedNewerJob.getStatus().getState());
+    assertEquals(List.of("updatePendingReason"), client.writes(newerJob));
+    PendingReason reason = storedNewerJob.getStatus().getPendingReason();
+    assertEquals(Kind.OLDER_PENDING.name(), reason.getKind());
+    assertEquals(job.getId(), reason.getBlockingJobId());
+    assertEquals("READ_HEAD", reason.getOwnMode());
+    assertEquals("WRITE_ABOVE", reason.getOtherMode());
   }
 
   @Test
@@ -435,6 +479,33 @@ public class JobReplanTest {
     Job storedJob = load(job);
     assertFailed(storedJob, START_FAILURE);
     assertEquals("The steps of the replanned job are not ready for the execution.", storedJob.getStatus().getErrorCause());
+    assertEquals(oldStepIds, stepIds(storedJob));
+    assertEquals(List.of("updateStatus FAILED<-PENDING"), client.writes(job));
+  }
+
+  @Test
+  public void theReplanOfAPipelineDoesNotCheckTheReadinessLikeItsSubmission() throws Exception {
+    //At the submission, the readiness of a pipeline is not checked, and its start fails at its NOT_READY steps
+    Job submittedJob = newJob("_pipeline_submitted", ReplanCompiler.DESCRIPTION, new Notifications(), new Files<>());
+    behaviours.put(submittedJob.getId(), j -> graph(new SimpleTestStep<>("param")));
+    assertInstanceOf(IllegalStateTransition.class,
+        assertThrows(ExecutionException.class, () -> await(submittedJob.submit())).getCause());
+
+    String layer = layer("pipeline");
+    Job job = storeJob("_pipeline", ReplanCompiler.DESCRIPTION, PENDING, 100, layer, Claim.readHead(layer), true,
+        Map.of("source", new Notifications().toMap(Static.class)), step(layer, READ_HEAD));
+    assertTrue(job.isPipeline());
+    Set<String> oldStepIds = stepIds(job);
+    behaviours.put(job.getId(), j -> graph(new SimpleTestStep<>("param")));
+    client.clear();
+
+    //The replan passes the readiness check, and the steps that are not ready can not be switched to PENDING, like at the submission
+    assertInstanceOf(IllegalStateTransition.class, startWithFailure(job));
+
+    assertEquals(1, compilations(job).size());
+    Job storedJob = load(job);
+    assertFailed(storedJob, START_FAILURE);
+    assertEquals("Illegal state transition: NOT_READY -> PENDING", storedJob.getStatus().getErrorCause());
     assertEquals(oldStepIds, stepIds(storedJob));
     assertEquals(List.of("updateStatus FAILED<-PENDING"), client.writes(job));
   }
@@ -575,8 +646,11 @@ public class JobReplanTest {
     Job storedJob = load(job);
     assertEquals(PENDING, storedJob.getStatus().getState());
     assertEquals(oldStepIds, stepIds(storedJob));
+    //The new plan claims the same as the old one
     assertEquals(oldAccessPlan, storedJob.getAccessPlan().serialize());
-    assertEquals(List.of("updatePendingReason"), client.writes(job));
+    //The loads of the new steps are not stored while the job waits
+    assertEquals(List.of(Map.of("resource", IO_RESOURCE, "units", 1d)), storedJob.toMap(Static.class).get("calculatedResourceLoads"));
+    assertEquals(List.of(PENDING_REASON_WITH_ACCESS_PLAN), client.writes(job));
     PendingReason reason = storedJob.getStatus().getPendingReason();
     assertEquals(Kind.VIRTUAL_UNITS.name(), reason.getKind());
     assertEquals(IO_RESOURCE, reason.getExecutionResource());
@@ -799,7 +873,8 @@ public class JobReplanTest {
 
   /**
    * Records the writes per job ID, in order: storeJob with the step IDs, updateStatus with the new and the expected state,
-   * updatePendingReason and deleteStepConfigs with the step IDs. Writes that fail because of a state conflict are recorded as well.
+   * updatePendingReason, updatePendingReasonAndAccessPlan and deleteStepConfigs with the step IDs. Writes that fail because of a state
+   * conflict are recorded as well.
    */
   private static class RecordingConfigClient extends InMemJobConfigClient {
     private final Map<String, List<String>> writes = new ConcurrentHashMap<>();
@@ -853,6 +928,12 @@ public class JobReplanTest {
     public synchronized Future<Void> updatePendingReason(Job job, PendingReason pendingReason) {
       record(job.getId(), "updatePendingReason");
       return super.updatePendingReason(job, pendingReason);
+    }
+
+    @Override
+    public synchronized Future<Void> updatePendingReasonAndAccessPlan(Job job, PendingReason pendingReason) {
+      record(job.getId(), PENDING_REASON_WITH_ACCESS_PLAN);
+      return super.updatePendingReasonAndAccessPlan(job, pendingReason);
     }
 
     @Override

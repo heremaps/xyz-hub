@@ -147,6 +147,8 @@ public class JobPinningTest {
     //HEAD is the default ref of a space, so the public view leaves it out
     assertEquals(submittedRefs, refs(XyzSerializable.fromMap((Map<String, Object>) publicJob.get("source"), Datasets.class)));
     assertTrue(storedJob.toMap(XyzSerializable.Static.class).containsKey("pinRecord"));
+    //The admin jobs API serializes with the internal view, so an operator sees which jobs have a pin record
+    assertTrue(XyzSerializable.serialize(storedJob, XyzSerializable.Internal.class).contains("\"pinRecord\":"));
   }
 
   @Test

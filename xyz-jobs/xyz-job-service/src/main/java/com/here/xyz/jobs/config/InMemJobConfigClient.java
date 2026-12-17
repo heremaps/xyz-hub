@@ -249,6 +249,26 @@ public class InMemJobConfigClient extends JobConfigClient {
     return Future.succeededFuture();
   }
 
+  @Override
+  public synchronized Future<Void> updatePendingReasonAndAccessPlan(Job job, PendingReason pendingReason) {
+    Job storedJob = jobMap.get(job.getId());
+    if (storedJob == null || storedJob.getStatus().getState() != State.PENDING)
+      return Future.failedFuture(stateConflict(job, State.PENDING));
+    Map<String, Object> storedJobData = storedJob.toMap(Static.class);
+    Object accessPlan = job.toMap(Static.class).get("accessPlan");
+    if (accessPlan != null)
+      storedJobData.put("accessPlan", accessPlan);
+    else
+      storedJobData.remove("accessPlan");
+    Job updatedJob = XyzSerializable.fromMap(storedJobData, Job.class);
+    //Like the DynamoJobConfigClient, keep the stored update time (the deserialization may have touched the status)
+    updatedJob.getStatus()
+        .withPendingReason(pendingReason)
+        .setUpdatedAt(storedJob.getStatus().getUpdatedAt());
+    jobMap.put(job.getId(), updatedJob);
+    return Future.succeededFuture();
+  }
+
   private static ConditionalCheckFailedException stateConflict(Job job, State expectedPreviousState) {
     return new ConditionalCheckFailedException("The state of job " + job.getId() + " is not " + expectedPreviousState);
   }

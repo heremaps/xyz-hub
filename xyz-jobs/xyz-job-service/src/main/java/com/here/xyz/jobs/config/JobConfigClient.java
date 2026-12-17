@@ -194,6 +194,18 @@ public abstract class JobConfigClient implements Initializable {
   public abstract Future<Void> updatePendingReason(Job job, PendingReason pendingReason);
 
   /**
+   * Updates the pending reason in the status of the specified job ({@link RuntimeStatus#getPendingReason()}) and its access plan in
+   * one write. Like {@link #updatePendingReason(Job, PendingReason)}, the update is conditional on the job's stored state being PENDING
+   * and does not change the status' update time. Nothing else of the job is changed, also not its steps or its resource loads.
+   *
+   * @param job The job of which to store the access plan, a null access plan removes the stored one
+   * @param pendingReason The new pending reason, must not be null
+   * @return A future which succeeds if the update was performed and fails if there was an error or the stored state of the job was
+   *  not PENDING (see {@link #isStateConflict(Throwable)})
+   */
+  public abstract Future<Void> updatePendingReasonAndAccessPlan(Job job, PendingReason pendingReason);
+
+  /**
    * Updates only one step of the specified job without overwriting the whole job configuration.
    * A step that is stored in a final state already is not overwritten.
    * @param job The job of which to update one step

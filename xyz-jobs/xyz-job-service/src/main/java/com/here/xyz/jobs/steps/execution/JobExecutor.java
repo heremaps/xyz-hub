@@ -129,19 +129,30 @@ public abstract class JobExecutor implements Initializable {
    *   <li>Compile, prepare and validate a copy of the stored job against its pinned source versions, see {@link Job#replan()}.</li>
    *   <li>Fuse the new step graph with the graphs of existing jobs, without storing it.</li>
    *   <li>Check again with the new access plan and loads. If the job has to wait now, it stays PENDING with its old step graph and
-   *   nothing of the replan is stored.</li>
+   *   loads. Only the new access plan is stored, together with the reason why the job waits, in a write that is conditional on the
+   *   stored state being PENDING. So the start checks of newer jobs compare against the plan with which the job waits, and a newer
+   *   job that conflicts only with the new plan waits behind it. The next start of the job compiles it again.</li>
    *   <li>Switch the job to RUNNING with a conditional write that also stores the new access plan and loads, then store the replanned
    *   job and delete its old steps, then start the execution. If the new graph has no steps to execute, the job is switched to
    *   SUCCEEDED instead and then stored.</li>
    * </ol>
-   * The replanned job is stored only after the conditional switch from PENDING, so a concurrent start of the same job (e.g., by
-   * another node) stores nothing of its replan.
-   * While the job is replanned, it is stored as PENDING with its old access plan and loads. A start check of another job during that
-   * time (e.g., at a submission or on another node) compares against the old plan, so a newer job that conflicts only with the new
-   * plan may start next to it. From the switch to RUNNING on, the new plan is stored.
+   * The replanned job is stored only after the conditional switch from PENDING, and the new access plan of a job that has to wait
+   * only by a write that is conditional on PENDING. So if the job was started concurrently (e.g., by another node), this call stores
+   * nothing of its replan.
+   * While the job is replanned, its stored access plan is the one it had before (the plan of its submission, or the plan with which
+   * it waited the last time). A start check of another job during that time (e.g., at a submission or on another node) compares
+   * against that plan, so a newer job that conflicts only with the new plan may start next to it.
    * A {@link CompilationError} of the replan fails the job, a transient error (see {@link TransientErrors}) keeps it PENDING, so that
    * the next check of the pending jobs repeats the replan. The pending reason of an earlier check is removed then, as it does not
    * tell why the job waits anymore.
+   * <p>
+   * Accepted risk, without a safeguard in the code: a replanned job that waits is stored with its old step graph and its new access
+   * plan. If such a job is started later without a replan, which happens only if its compiler does not support the replan anymore
+   * (e.g., after a rollback of the job service or after the opt-in of the compiler was switched off) or no compiler can be determined
+   * for it, it executes the old step graph, while the start checks of other jobs compare against the new plan. Operational rule:
+   * deployments and rollbacks run with the scheduler paused, and before a rollback or before an opt-in is switched off, the PENDING
+   * jobs that have a pin record (property {@code pinRecord} of the jobs listed by {@code GET /admin/jobs?state=PENDING}) are
+   * cancelled and resubmitted, or they are left to run first.
    *
    * @param job The PENDING job
    * @param formerExecutionId The ID of the execution to be resumed, null to start a new execution
@@ -230,7 +241,7 @@ public abstract class JobExecutor implements Initializable {
 
   /**
    * Replans the job, fuses the new step graph with the graphs of existing jobs and checks whether the job may be executed with the new
-   * plan. Nothing is stored, except the reason why the job has to wait.
+   * plan. Nothing is stored, except the reason why the job has to wait, together with its new access plan.
    *
    * @return The replanned copy of the job, or null if the job stays PENDING (it has to wait with the new plan, or the replan failed
    *  with a transient error) or was failed (the replan failed with a compilation error)
@@ -240,14 +251,30 @@ public abstract class JobExecutor implements Initializable {
         .compose(v -> job.replan())
         .compose(replanned -> findFusedGraph(replanned).map(fusedGraph -> fusedGraph == null ? replanned : replanned.withSteps(fusedGraph)))
         .compose(replanned -> !hasStepsToExecute(replanned) ? Future.succeededFuture(replanned)
-            : mayExecute(replanned).map(mayStart -> {
-              if (mayStart)
-                return replanned;
-              //The reason was recorded at the replanned copy
-              job.getStatus().setPendingReason(replanned.getStatus().getPendingReason());
-              return null;
-            }))
+            : findPendingReason(replanned).compose(reason -> reason == null ? Future.succeededFuture(replanned)
+                : recordPendingReasonWithAccessPlan(job, replanned, reason).map((Job) null)))
         .recover(t -> handleReplanFailure(job, t));
+  }
+
+  /**
+   * Logs why the replanned job stays PENDING and stores the reason together with the new access plan, so that the start checks of
+   * newer jobs compare against the plan with which the job waits (see {@link #olderPendingConflicts(Job, Collection)}).
+   * The step graph and the resource loads are not stored, see {@link Job#storePendingReasonWithAccessPlan(Job, PendingReason)}.
+   * The write is only performed as long as the job's stored state is PENDING. Failures are only logged, the returned future always
+   * succeeds.
+   */
+  private static Future<Void> recordPendingReasonWithAccessPlan(Job job, Job replanned, PendingReason reason) {
+    logger.info("[{}] Job stays PENDING with its new access plan: {}", job.getId(), reason);
+    return Future.succeededFuture()
+        .compose(v -> job.storePendingReasonWithAccessPlan(replanned, reason))
+        .recover(t -> {
+          if (JobConfigClient.isStateConflict(t))
+            logger.info("[{}] Did not store why the job stays PENDING and its new access plan, because its state is not PENDING "
+                + "anymore.", job.getId());
+          else
+            logger.warn("[{}] Could not store why the job stays PENDING and its new access plan.", job.getId(), t);
+          return Future.succeededFuture();
+        });
   }
 
   /**
