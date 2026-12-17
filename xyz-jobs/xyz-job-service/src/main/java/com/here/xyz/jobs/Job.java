@@ -141,7 +141,7 @@ public class Job implements XyzSerializable {
   @JsonView(Static.class)
   private AccessPlan accessPlan;
   /**
-   * The versions that the source's refs were pinned to at the first compilation.
+   * The versions that the source's refs were pinned to at the first compilation, see {@link JobCompiler#compile(Job)}.
    * Only jobs of compilers that support to be compiled again right before the start have one (see
    * {@link com.here.xyz.jobs.steps.compiler.JobCompilationInterceptor#supportsReplan()}). An empty record is stored as well.
    */
@@ -224,13 +224,7 @@ public class Job implements XyzSerializable {
     Set<String> replacedStepIds = getStatus().getState() == NOT_READY && getSteps() != null
         ? getSteps().stepStream().map(Step::getId).collect(Collectors.toSet())
         : Set.of();
-    return compileSteps()
-        .compose(stepGraph -> {
-          setSteps(stepGraph);
-          getStatus().setOverallStepCount((int) stepGraph.stepStream().count());
-          Input.activateInputsCache(getId());
-          return prepare().compose(v -> validate()).compose(isReady -> computeAccessPlan().map(isReady));
-        })
+    return compileAndValidate()
         .compose(isReady -> {
           if (isPipeline() || isReady) {
             State previousState = getStatus().getState();
@@ -252,29 +246,18 @@ public class Job implements XyzSerializable {
   }
 
   /**
-   * Compiles the steps of this job.
-   * If the compiler of the job supports to compile it again right before its start, the compilation runs against a copy of the
-   * source in which the version refs are pinned to the versions recorded in the job's pin record. The record is created at the first
-   * compilation, so a job that was compiled before without a record is never pinned later. After the compilation, the source holds
-   * the submitted refs again.
+   * Compiles the steps of this job (see {@link JobCompiler#compile(Job)}), prepares and validates them and computes the access plan
+   * of this job. Used by the submission and by the replan.
+   *
+   * @return Whether the steps are ready for the execution
    */
-  private Future<StepGraph> compileSteps() {
-    JobCompiler compiler = JobCompiler.getInstance();
-    if (pinRecord == null && (getSteps() != null || !compiler.supportsReplan(this)))
-      return compiler.compile(this);
-    PinRecord pins = pinRecord != null ? pinRecord : new PinRecord();
-    DatasetDescription submittedSource = getSource();
-    DatasetDescription pinnedSource = submittedSource == null ? null
-        : XyzSerializable.fromMap(submittedSource.toMap(Static.class), submittedSource.getClass());
-    return (pinnedSource == null ? Future.<Void>succeededFuture() : pinnedSource.pin(pins))
-        .compose(v -> {
-          pinRecord = pins;
-          setSource(pinnedSource);
-          return compiler.compile(this);
-        })
-        .transform(ar -> {
-          setSource(submittedSource);
-          return ar.succeeded() ? Future.succeededFuture(ar.result()) : Future.failedFuture(ar.cause());
+  private Future<Boolean> compileAndValidate() {
+    return JobCompiler.getInstance().compile(this)
+        .compose(stepGraph -> {
+          setSteps(stepGraph);
+          getStatus().setOverallStepCount((int) stepGraph.stepStream().count());
+          Input.activateInputsCache(getId());
+          return prepare().compose(v -> validate()).compose(isReady -> computeAccessPlan().map(isReady));
         });
   }
 
@@ -295,14 +278,7 @@ public class Job implements XyzSerializable {
   public boolean isReplannable() {
     if (pinRecord == null || getExecutionId() != null || getStatus().getStartedAt() > 0)
       return false;
-    try {
-      return JobCompiler.getInstance().supportsReplan(this);
-    }
-    catch (RuntimeException e) {
-      logger.warn("[{}] Could not determine whether the compiler of the job supports a replan. Starting the job without replan.",
-          getId(), e);
-      return false;
-    }
+    return JobCompiler.getInstance().supportsReplan(this);
   }
 
   /**
@@ -318,13 +294,7 @@ public class Job implements XyzSerializable {
     Job copy = XyzSerializable.fromMap(toMap(Static.class), Job.class);
     copy.replan = true;
     copy.calculatedResourceLoads = null;
-    return copy.compileSteps()
-        .compose(stepGraph -> {
-          copy.setSteps(stepGraph);
-          copy.getStatus().setOverallStepCount((int) stepGraph.stepStream().count());
-          Input.activateInputsCache(copy.getId());
-          return copy.prepare().compose(v -> copy.validate()).compose(isReady -> copy.computeAccessPlan().map(isReady));
-        })
+    return copy.compileAndValidate()
         .compose(isReady -> {
           if (!isReady && !copy.isPipeline())
             return Future.failedFuture(new IllegalStateException("The steps of the replanned job are not ready for the execution."));
@@ -1172,7 +1142,7 @@ public class Job implements XyzSerializable {
     return pinRecord;
   }
 
-  private void setPinRecord(PinRecord pinRecord) {
+  public void setPinRecord(PinRecord pinRecord) {
     this.pinRecord = pinRecord;
   }
 
