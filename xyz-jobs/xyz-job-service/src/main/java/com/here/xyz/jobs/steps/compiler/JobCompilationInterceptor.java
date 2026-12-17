@@ -72,6 +72,9 @@ public interface JobCompilationInterceptor {
    * - The compilation depends only on the job description and the current state of the resources.
    * - It bypasses caches that can hold a state from before.
    * - It does not rely on data that is not stored with the job.
+   * - The preparation of the compiled steps ({@link com.here.xyz.jobs.steps.Step#prepare(String, com.here.xyz.jobs.JobClientInfo)})
+   *   has no side effects and can be repeated. It runs at every attempt to start the job, before the job is switched to RUNNING,
+   *   also when the job then has to wait and is replanned again later.
    *
    * While {@link #compile(Job)} runs for such a job, {@link Job#getSource()} holds the pinned refs. The refs as they were submitted
    * can be retrieved with {@link Job#getSubmittedVersionRef(String, com.here.xyz.models.hub.Ref)} or {@link Job#getPinRecord()}.
@@ -79,8 +82,13 @@ public interface JobCompilationInterceptor {
    * The replan compiles and prepares a copy of the stored job, so it sees only data that is stored with the job.
    * {@link Job#isReplan()} is true on that copy and {@link com.here.xyz.jobs.steps.Step#isReplan()} on its newly compiled steps.
    * A {@link CompilationError} of the replan fails the job. A
-   * {@link com.here.xyz.jobs.steps.JobCompiler.TransientCompilationError} (and also an HTTP 5xx or 429 response of the Hub, timeouts,
-   * socket errors and AWS throttling) keeps the job PENDING, and the replan is repeated by the next check of the pending jobs.
+   * {@link com.here.xyz.jobs.steps.JobCompiler.TransientCompilationError} (and also an HTTP 5xx or 429 response of the Hub, a Hub
+   * request that failed without a response, timeouts, socket errors and AWS throttling) keeps the job PENDING, and the replan is
+   * repeated by the next check of the pending jobs.
+   *
+   * For a source that reads the same resource with several refs that are pinned to the same version (e.g., <code>HEAD</code> and the
+   * number that HEAD resolved to), {@link Job#getSubmittedVersionRef(String, com.here.xyz.models.hub.Ref)} can not tell the datasets
+   * apart, see there.
    *
    * @return Whether jobs of this compiler may be compiled again right before their first start
    */

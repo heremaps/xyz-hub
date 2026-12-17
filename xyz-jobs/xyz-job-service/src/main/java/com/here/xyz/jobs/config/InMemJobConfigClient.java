@@ -215,6 +215,27 @@ public class InMemJobConfigClient extends JobConfigClient {
   }
 
   @Override
+  public synchronized Future<Void> updateStatusAndAccessPlan(Job job, State expectedPreviousState) {
+    Job storedJob = copy(jobMap.get(job.getId()));
+    if (expectedPreviousState != null && (storedJob == null || storedJob.getStatus().getState() != expectedPreviousState))
+      return Future.failedFuture(stateConflict(job, expectedPreviousState));
+    if (storedJob == null) {
+      jobMap.put(job.getId(), copy(job));
+      return Future.succeededFuture();
+    }
+    Map<String, Object> storedJobData = storedJob.toMap(Static.class);
+    Map<String, Object> jobData = job.toMap(Static.class);
+    storedJobData.put("status", job.getStatus().toMap());
+    for (String field : List.of("accessPlan", "calculatedResourceLoads"))
+      if (jobData.get(field) != null)
+        storedJobData.put(field, jobData.get(field));
+      else
+        storedJobData.remove(field);
+    jobMap.put(job.getId(), XyzSerializable.fromMap(storedJobData, Job.class));
+    return Future.succeededFuture();
+  }
+
+  @Override
   public synchronized Future<Void> updatePendingReason(Job job, PendingReason pendingReason) {
     Job storedJob = copy(jobMap.get(job.getId()));
     if (storedJob == null || storedJob.getStatus().getState() != State.PENDING)

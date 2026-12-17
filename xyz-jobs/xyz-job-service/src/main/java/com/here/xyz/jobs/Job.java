@@ -286,12 +286,13 @@ public class Job implements XyzSerializable {
   }
 
   /**
-   * @return Whether this job is compiled again right before its first start: it has a pin record, was not started yet and its
-   *  compiler still supports it. If the compiler of the job can not be determined, the job is started without replan.
+   * @return Whether this job is compiled again right before its first start: it has a pin record, was never switched to RUNNING (so
+   *  also a resumed job is not compiled again, even if its execution ID was not stored), has no execution ID and its compiler still
+   *  supports it. If the compiler of the job can not be determined, the job is started without replan.
    */
   @JsonIgnore
   public boolean isReplannable() {
-    if (pinRecord == null || getExecutionId() != null)
+    if (pinRecord == null || getExecutionId() != null || getStatus().getStartedAt() > 0)
       return false;
     try {
       return JobCompiler.getInstance().supportsReplan(this);
@@ -309,7 +310,7 @@ public class Job implements XyzSerializable {
    * This job instance is not changed and nothing is stored, see {@link #adoptReplan(Job)} and {@link #storeReplanned(Set)}.
    *
    * @return The replanned copy of this job, with its non-final steps in state PENDING. The future fails if the new steps are not
-   *  ready for the execution.
+   *  ready for the execution, unless the job is a pipeline, which is started without being ready like at its submission.
    */
   public Future<Job> replan() {
     Job copy = XyzSerializable.fromMap(toMap(Static.class), Job.class);
@@ -323,7 +324,7 @@ public class Job implements XyzSerializable {
           return copy.prepare().compose(v -> copy.validate()).compose(isReady -> copy.computeAccessPlan().map(isReady));
         })
         .compose(isReady -> {
-          if (!isReady)
+          if (!isReady && !copy.isPipeline())
             return Future.failedFuture(new IllegalStateException("The steps of the replanned job are not ready for the execution."));
           copy.nonFinalSteps().forEach(step -> step.getStatus().setState(PENDING));
           return Future.succeededFuture(copy);
@@ -795,6 +796,17 @@ public class Job implements XyzSerializable {
     return JobConfigClient.getInstance().updateStatus(this, expectedPreviousState);
   }
 
+  /**
+   * Stores the status, the access plan and the resource loads of this job in one write, conditional on the stored state, so that
+   * the start checks of other jobs see the access plan and the loads that belong to the stored state.
+   *
+   * @param expectedPreviousState The state that the stored job must have, see {@link JobConfigClient#updateStatus(Job, State)}
+   */
+  public Future<Void> storeStatusWithAccessPlan(State expectedPreviousState) {
+    logger.info("[{}] Store Job-Status with the access plan: {}", getId(), getStatus().getState());
+    return JobConfigClient.getInstance().updateStatusAndAccessPlan(this, expectedPreviousState);
+  }
+
   public Future<Void> storeUpdatedStep(Step<?> step) {
     logger.info("[{}] StoreUpdatedStep: {}", step.getGlobalStepId(), step.getStatus().getState());
     return JobConfigClient.getInstance().updateStep(this, step);
@@ -1145,6 +1157,12 @@ public class Job implements XyzSerializable {
   }
 
   /**
+   * Looks up the submitted ref by its pinned value. If the source reads the same resource with several refs that were pinned to the
+   * same version (e.g., <code>HEAD</code> and the number that HEAD resolved to), the lookup can not tell them apart and returns the
+   * first of them in sorted order (see {@link PinRecord#getSubmittedRef(String, Ref)}). So for such a source, a rule that depends on
+   * whether a dataset was submitted with <code>HEAD</code> applies to none of these datasets, and {@link #getPinRecord()} shows only
+   * that both refs were submitted.
+   *
    * @param key The resource key of a dataset of the source (e.g., the space ID)
    * @param versionRef The version ref of the dataset as the compiler sees it, which is the pinned ref for jobs with a pin record
    * @return The ref as it was submitted, or the specified ref if it was not pinned

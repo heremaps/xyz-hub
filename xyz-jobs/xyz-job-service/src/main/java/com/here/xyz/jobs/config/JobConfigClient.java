@@ -172,6 +172,16 @@ public abstract class JobConfigClient implements Initializable {
   public abstract Future<Void> updateStatus(Job job, State expectedPreviousState);
 
   /**
+   * Updates the status, the access plan and the calculated resource loads of the specified job atomically, by ensuring a specific
+   * previous state. Nothing else of the job is changed.
+   * @param job The job of which to update the status object, the access plan and the resource loads
+   * @param expectedPreviousState The previous state of the job's status or null if the previous state should not be checked
+   * @return A future which succeeds if the update was performed and fails if there was an error or the previous state was not matching
+   *  (see {@link #isStateConflict(Throwable)})
+   */
+  public abstract Future<Void> updateStatusAndAccessPlan(Job job, State expectedPreviousState);
+
+  /**
    * Updates only the pending reason in the status of the specified job ({@link RuntimeStatus#getPendingReason()}).
    * The update is conditional on the job's stored state being PENDING. It does not change the status' update time
    * ({@link RuntimeStatus#getUpdatedAt()}), nor any other part of the job.

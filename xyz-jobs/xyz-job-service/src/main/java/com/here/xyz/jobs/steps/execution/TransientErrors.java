@@ -21,8 +21,12 @@ package com.here.xyz.jobs.steps.execution;
 
 import com.amazonaws.AmazonServiceException;
 import com.amazonaws.retry.RetryUtils;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.here.xyz.jobs.steps.JobCompiler.TransientCompilationError;
 import com.here.xyz.util.web.XyzWebClient.ErrorResponseException;
+import com.here.xyz.util.web.XyzWebClient.WebClientException;
+import java.io.EOFException;
+import java.io.IOException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
@@ -44,7 +48,8 @@ final class TransientErrors {
   /**
    * @param t The error to be checked, including its causes
    * @return true, if the error or one of its causes is transient: a {@link TransientCompilationError}, an HTTP 429 or 5xx response of
-   *  the Hub, a timeout, a socket error, or a throttling or 5xx error of AWS
+   *  the Hub, a request to the Hub that failed without a response (e.g., because the connection was closed), a timeout, a socket error,
+   *  or a throttling or 5xx error of AWS
    */
   static boolean isTransient(Throwable t) {
     Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -59,8 +64,12 @@ final class TransientErrors {
       return true;
     if (t instanceof ErrorResponseException e)
       return e.getStatusCode() == 429 || e.getStatusCode() >= 500;
+    //The JDK HTTP client reports a connection that was closed without a response as a plain IOException, but a response that could
+    //not be parsed is not expected to go away
+    if (t instanceof WebClientException && t.getCause() instanceof IOException && !(t.getCause() instanceof JsonProcessingException))
+      return true;
     if (t instanceof TimeoutException || t instanceof SocketTimeoutException || t instanceof HttpTimeoutException
-        || t instanceof SocketException || t instanceof UnknownHostException)
+        || t instanceof SocketException || t instanceof UnknownHostException || t instanceof EOFException)
       return true;
     if (t instanceof AmazonServiceException e)
       return RetryUtils.isThrottlingException(e) || e.getStatusCode() >= 500;

@@ -628,6 +628,8 @@ public abstract class Step<T extends Step> implements Typed, StepExecution {
    * @return true on the steps that were compiled in a replan of their job, right before its first start.
    *  The {@link #prepare(String, JobClientInfo)} of such a step gets only data that is stored with the job (e.g., no user token) and
    *  must not repeat what the preparation at submit did with the user's credentials.
+   *  The preparation of such a step runs before its job is switched to RUNNING, at every attempt to start the job (also when the
+   *  job then has to wait and is replanned again later), so it must be free of side effects and repeatable.
    *  This flag is not serialized.
    */
   @JsonIgnore
