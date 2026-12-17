@@ -36,14 +36,16 @@ import static io.vertx.core.http.HttpMethod.PUT;
 
 import com.google.common.base.Strings;
 import com.here.xyz.models.hub.jwt.JWTPayload;
-import io.vertx.core.MultiMap;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServerResponse;
-import io.vertx.core.http.impl.Http2ServerResponse;
+import io.vertx.core.http.HttpVersion;
+import io.vertx.core.internal.ContextInternal;
+import io.vertx.core.internal.http.HttpServerRequestInternal;
 import io.vertx.ext.web.RoutingContext;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -70,6 +72,9 @@ public class LogUtil {
   private static final Pattern IPV6_STD_PATTERN = Pattern.compile(IPV6_STD_REGEX);
   private static final Pattern IPV6_HEX_COMPRESSED_PATTERN = Pattern.compile(IPV6_HEX_COMPRESSED_REGEX);
 
+  static final int MAX_STREAM_ID_LENGTH = 256;
+  private static final Pattern STREAM_ID_DISALLOWED_CHARS = Pattern.compile("[^A-Za-z0-9 _\\-.:|=()\\[\\],+@#]");
+
   private static String getIp(RoutingContext context) {
     String ips = context.request().getHeader(X_FORWARDED_FOR);
     if (!Strings.isNullOrEmpty(ips)) {
@@ -88,25 +93,56 @@ public class LogUtil {
   public static String responseToLogEntry(RoutingContext context) {
     HttpServerResponse response = context.response();
     StringBuilder buf = new StringBuilder();
-    String httpProto = response instanceof Http2ServerResponse ? "HTTP/2" : "HTTP";
+    String httpProto = context.request().version() == HttpVersion.HTTP_2 ? "HTTP/2" : "HTTP";
     buf.append(httpProto + " Response: \n");
     buf.append(response.getStatusCode());
     buf.append(' ');
     buf.append(response.getStatusMessage());
     buf.append('\n');
 
-    appendHeaders(response.headers(), buf);
+    appendHeaders(response.headers(), buf, getMarker(context), () -> isOnEventLoopOfRequest(context));
     return buf.toString().trim();
   }
 
-  private static void appendHeaders(MultiMap headers, StringBuilder buf) {
-    for (Map.Entry<String, String> header : headers) {
-      if (!skipLoggingHeaders.contains(header.getKey())) {
-        buf.append(header.getKey());
-        buf.append(" : ");
-        buf.append(header.getValue());
-        buf.append('\n');
+  //Iterable instead of MultiMap, so a test can provide a failing iterator
+  static void appendHeaders(Iterable<Map.Entry<String, String>> headers, StringBuilder buf, Marker marker,
+      Supplier<Boolean> onEventLoopOfRequest) {
+    try {
+      for (Map.Entry<String, String> header : headers) {
+        if (!skipLoggingHeaders.contains(header.getKey())) {
+          buf.append(header.getKey());
+          buf.append(" : ");
+          buf.append(header.getValue());
+          buf.append('\n');
+        }
       }
+    }
+    catch (RuntimeException e) {
+      /*
+      The headers of a response can be changed while they are iterated here (Vert.x' HeadersMultiMap then fails with a
+      NullPointerException). The response was sent already, so logging it must not fail and turn it into an error.
+       */
+      logger.warn(marker, "The response headers could not be read (thread: {}, on the event loop of the request: {}).",
+          Thread.currentThread().getName(), onEventLoopOfRequest.get(), e);
+      buf.append("(Headers could not be read: ").append(e).append(")\n");
+    }
+  }
+
+  /**
+   * Diagnostic for DS-2922, remove it once the cause is fixed. Uses the Vert.x internals HttpServerRequestInternal and ContextInternal.
+   *
+   * @return Whether the current thread is the event loop of the request's connection, null if that is not known
+   */
+  private static Boolean isOnEventLoopOfRequest(RoutingContext context) {
+    try {
+      if (!(context.request() instanceof HttpServerRequestInternal request))
+        return null;
+      //Vert.x 5: HttpServerRequestInternal.context() returns ContextInternal, so only null has to be excluded
+      ContextInternal requestContext = request.context();
+      return requestContext != null ? requestContext.nettyEventLoop().inEventLoop() : null;
+    }
+    catch (RuntimeException e) {
+      return null;
     }
   }
 
@@ -124,7 +160,7 @@ public class LogUtil {
     accessLog.reqInfo.origin = context.request().getHeader(ORIGIN);
 
     if (POST.equals(method) || PUT.equals(method) || PATCH.equals(method))
-      accessLog.reqInfo.size = context.getBody() == null ? 0 : context.getBody().length();
+      accessLog.reqInfo.size = context.body().buffer() == null ? 0 : context.body().buffer().length();
 
     accessLog.clientInfo.ip = getIp(context);
     accessLog.clientInfo.remoteAddress = context.request().connection().remoteAddress().toString();
@@ -186,11 +222,25 @@ public class LogUtil {
 
     Marker marker = context.get(MARKER);
     if (marker == null) {
-      String sid = context.request().getHeader(STREAM_ID);
+      String sid = sanitizeStreamId(context.request().getHeader(STREAM_ID));
       marker = new Log4jMarker(sid != null ? sid : randomAlphaNumeric(10));
       context.put(MARKER, marker);
     }
     return marker;
+  }
+
+  /**
+   * Makes a client-provided stream ID safe to use in logs, headers and SQL labels.
+   *
+   * @return The stream ID cut to {@link #MAX_STREAM_ID_LENGTH} with every disallowed character replaced by "_",
+   *     or null if the stream ID is null or empty
+   */
+  public static String sanitizeStreamId(String streamId) {
+    if (streamId == null || streamId.isEmpty())
+      return null;
+    if (streamId.length() > MAX_STREAM_ID_LENGTH)
+      streamId = streamId.substring(0, MAX_STREAM_ID_LENGTH);
+    return STREAM_ID_DISALLOWED_CHARS.matcher(streamId).replaceAll("_");
   }
 
   /**

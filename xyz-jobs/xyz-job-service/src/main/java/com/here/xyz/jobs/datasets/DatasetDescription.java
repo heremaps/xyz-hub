@@ -36,6 +36,7 @@ import com.here.xyz.jobs.datasets.filters.FilteringSource;
 import com.here.xyz.filters.Filters;
 import com.here.xyz.jobs.datasets.streams.Notifications;
 import com.here.xyz.jobs.steps.Config;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.models.hub.Ref;
 import com.here.xyz.models.hub.Space.Extension;
 import com.here.xyz.util.Async;
@@ -45,6 +46,7 @@ import com.here.xyz.util.web.XyzWebClient.ErrorResponseException;
 import com.here.xyz.util.web.XyzWebClient.WebClientException;
 import io.vertx.core.Future;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
@@ -73,6 +75,23 @@ public abstract class DatasetDescription implements Typed {
   public Set<String> getResourceKeys() {
     String primaryKey = getKey();
     return primaryKey == null ? Set.of() : Set.of(primaryKey);
+  }
+
+  /**
+   * Declares the claims of a job on the resources of this dataset, in addition to the claims of the job's steps.
+   * The job service calls it at submit to compute the job's access plan.
+   * <p>
+   * The declaration counts only if the exact class of the dataset declares this method itself
+   * (see {@link com.here.xyz.jobs.steps.claims.ClaimDeclarations#declaresItself(Class, String, Class[])}), so a subclass that
+   * does not override it is undeclared.
+   * Returning null (the default) means that the dataset is undeclared, and the job gets no access plan.
+   * An empty list means that the dataset adds no claims.
+   *
+   * @param asTarget Whether this dataset is the target (true) or the source (false) of the job
+   * @return The claims of the job on the resources of this dataset, or null if they are not declared
+   */
+  public List<Claim> declareClaims(boolean asTarget) {
+    return null;
   }
 
   /**
@@ -159,6 +178,12 @@ public abstract class DatasetDescription implements Typed {
         resourceKeys.add(extendedSpaceId.get());
 
       return resourceKeys;
+    }
+
+    @Override
+    public List<Claim> declareClaims(boolean asTarget) {
+      //The claims on a space come from the steps that read or write it
+      return List.of();
     }
 
     @Override

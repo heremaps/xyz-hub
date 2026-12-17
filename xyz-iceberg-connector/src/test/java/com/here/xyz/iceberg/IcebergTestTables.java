@@ -58,6 +58,7 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableScan;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -90,15 +91,19 @@ import org.locationtech.jts.io.WKBWriter;
  * Writes Iceberg tables in the schema of exported space versions, for tests.
  * Columns are computed from the feature JSON: the id, the root momType, version / createdAt / updatedAt / author from
  * {@code properties.@ns:com:here:xyz}, the bbox of the geometry, the level 12 HERE tile of the bbox centre, a size class and the WKB
- * geometry. Data files are Parquet (zstd), partitioned by {@code truncate(4096, tile_id)}, and deletes are written as deletion
- * vectors (format version 3, merge-on-read).
+ * geometry. {@code iml_depth} is the depth of the table the rows are written to (see {@link #depth(Table)}). Data files are Parquet
+ * (zstd), partitioned by {@code truncate(4096, tile_id)}, and deletes are written as deletion vectors (format version 3,
+ * merge-on-read).
  * <p>
- * {@link #createTable(Catalog, TableIdentifier, Layout, Map)} creates a table in one of the two {@link Layout}s, with the writer
+ * {@link #createTable(Catalog, TableIdentifier, Layout, Map)} creates a table in one of the {@link Layout}s, with the writer
  * settings for large values.
  */
 public final class IcebergTestTables {
 
-  public static final Schema SCHEMA = new Schema(
+  /**
+   * The schema of the tables exported before {@code iml_depth}
+   */
+  public static final Schema LEGACY_SCHEMA = new Schema(
       required(1, "id", Types.StringType.get()),
       optional(2, "mom_type", Types.StringType.get()),
       optional(3, "iml_version", Types.LongType.get()),
@@ -115,6 +120,11 @@ public final class IcebergTestTables {
       optional(14, "geometry", Types.BinaryType.get()),
       optional(15, "feature_json", Types.StringType.get()));
   /**
+   * The schema of exported space versions: {@link #LEGACY_SCHEMA} plus {@code iml_depth}, the depth in the composite chain of the
+   * layer which wrote the row (0 for a base layer, 1 for a composite of a base)
+   */
+  public static final Schema SCHEMA = TypeUtil.join(LEGACY_SCHEMA, new Schema(required(17, "iml_depth", Types.IntegerType.get())));
+  /**
    * The schema of the cell layout: {@link #SCHEMA} plus the level 24 HERE tile of the bbox centre
    */
   public static final Schema CELL_SCHEMA = TypeUtil.join(SCHEMA, new Schema(optional(16, "cell_id", Types.LongType.get())));
@@ -123,6 +133,18 @@ public final class IcebergTestTables {
   private static final double TILE_SIZE = 360.0 / (1 << TILE_LEVEL);
   private static final ObjectMapper MAPPER = new ObjectMapper();
   private static final String XYZ_NAMESPACE = "@ns:com:here:xyz";
+  /**
+   * The table property of a composite table with the depth of its own rows, see {@link #depth(Table)}
+   */
+  public static final String COMPOSITE_DEPTH = "here.composite.depth";
+  /**
+   * The table property of a composite table with the base table whose files it lists
+   */
+  public static final String BASE_TABLE = "here.base.table";
+  /**
+   * The table property of a composite table with the tag of the base table whose files it lists
+   */
+  public static final String BASE_TAG = "here.base.tag";
 
   private IcebergTestTables() {}
 
@@ -150,6 +172,10 @@ public final class IcebergTestTables {
    */
   public enum Layout {
     /**
+     * The layout of tables exported before {@code iml_depth}: {@link #CURRENT} without that column
+     */
+    LEGACY,
+    /**
      * Sorted by size class, tile and id, with dictionary encoding
      */
     CURRENT,
@@ -170,7 +196,7 @@ public final class IcebergTestTables {
     if (catalog instanceof SupportsNamespaces namespaces && !identifier.namespace().isEmpty()
         && !namespaces.namespaceExists(identifier.namespace()))
       namespaces.createNamespace(identifier.namespace());
-    Schema schema = layout == Layout.CELL ? CELL_SCHEMA : SCHEMA;
+    Schema schema = layout == Layout.CELL ? CELL_SCHEMA : layout == Layout.LEGACY ? LEGACY_SCHEMA : SCHEMA;
     SortOrder.Builder sortOrder = SortOrder.builderFor(schema).asc("size_class").asc("tile_id");
     if (layout == Layout.CELL)
       sortOrder.asc("cell_id");
@@ -195,11 +221,12 @@ public final class IcebergTestTables {
   }
 
   /**
-   * Appends the features to the branch (null means main) as new data files, one per partition.
+   * Appends the features to the branch (null means main) as new data files, one per partition. Their {@code iml_depth} is the
+   * table's depth (see {@link #depth(Table)}).
    */
   public static void append(Table table, String branch, List<String> featureJsons) {
     table.refresh();
-    List<DataFile> dataFiles = writeDataFiles(table, records(table.schema(), featureJsons));
+    List<DataFile> dataFiles = writeDataFiles(table, records(table.schema(), featureJsons, depth(table)));
     AppendFiles append = table.newAppend();
     dataFiles.forEach(append::appendFile);
     append.toBranch(branchName(branch));
@@ -208,13 +235,14 @@ public final class IcebergTestTables {
 
   /**
    * Replaces the features with the ids of the upserts, deletes the features with the deleteIds and adds the upserts, in one
-   * RowDelta commit: a deletion vector for the replaced and deleted rows plus new data files.
+   * RowDelta commit: a deletion vector for the replaced and deleted rows plus new data files. The {@code iml_depth} of the upserts
+   * is the table's depth (see {@link #depth(Table)}).
    */
   public static void upsertAndDelete(Table table, String branch, List<String> upserts, List<String> deleteIds) {
     table.refresh();
     String target = branchName(branch);
     Schema schema = table.schema();
-    List<Record> upsertRecords = records(schema, upserts);
+    List<Record> upsertRecords = records(schema, upserts, depth(table));
     Set<String> removedIds = new HashSet<>(deleteIds);
     upsertRecords.forEach(record -> removedIds.add((String) record.getField("id")));
 
@@ -255,15 +283,26 @@ public final class IcebergTestTables {
 
   /**
    * Adds the data files and deletion vectors of {@code from} at the tag to main of {@code to}, in one RowDelta commit, without
-   * copying them: {@code to} then references the files of {@code from}, in manifests of its own. The table of a composite space
-   * on a pinned base version starts like this.
+   * copying them: {@code to} then references the files of {@code from}, with their column statistics, in manifests of its own.
+   * The table of a composite space on a pinned base version starts like this.
    */
   public static void shareFiles(Table from, String tag, Table to) {
+    shareFiles(from, tag, to, true);
+  }
+
+  /**
+   * See {@link #shareFiles(Table, String, Table)}
+   *
+   * @param keepStats Whether the manifests of {@code to} keep the column statistics of the files (lower and upper bounds, counts):
+   *     a scan without {@code includeColumnStats()} drops them
+   */
+  public static void shareFiles(Table from, String tag, Table to, boolean keepStats) {
     from.refresh();
     to.refresh();
     List<DataFile> dataFiles = new ArrayList<>();
     Map<String, DeleteFile> deleteFiles = new LinkedHashMap<>();
-    try (CloseableIterable<FileScanTask> tasks = from.newScan().useRef(tag).planFiles()) {
+    TableScan scan = from.newScan().useRef(tag);
+    try (CloseableIterable<FileScanTask> tasks = (keepStats ? scan.includeColumnStats() : scan).planFiles()) {
       for (FileScanTask task : tasks) {
         DataFile file = task.file();
         dataFiles.add(DataFiles.builder(from.specs().get(file.specId())).copy(file).withFirstRowId(null).build());
@@ -459,28 +498,45 @@ public final class IcebergTestTables {
     return dataFiles;
   }
 
-  private static List<Record> records(Schema schema, List<String> featureJsons) {
-    return featureJsons.stream().map(json -> record(schema, json)).toList();
+  /**
+   * The depth of the rows a sync writes into the table, as the export writes it: {@code here.composite.depth}, 0 if the table has
+   * none. So a test sets the composite properties before it writes the composite's own rows.
+   */
+  public static int depth(Table table) {
+    return Integer.parseInt(table.properties().getOrDefault(COMPOSITE_DEPTH, "0"));
+  }
+
+  public static List<Record> records(Schema schema, List<String> featureJsons, int depth) {
+    return featureJsons.stream().map(json -> record(schema, json, depth)).toList();
   }
 
   /**
    * A record of a feature whose columns are computed from the given values, without parsing the feature JSON (for large
-   * features). The version columns stay null.
+   * features). The version columns stay null, {@code iml_depth} is 0 if the schema has it (the column is required).
    */
   public static Record record(Schema schema, String id, String momType, Geometry geometry, String featureJson) {
     GenericRecord record = GenericRecord.create(schema);
     record.setField("id", id);
     record.setField("mom_type", momType);
+    if (schema.findField("iml_depth") != null)
+      record.setField("iml_depth", 0);
     setGeometry(record, schema, geometry);
     record.setField("feature_json", featureJson);
     return record;
   }
 
-  private static Record record(Schema schema, String featureJson) {
+  /**
+   * A record of a feature whose columns are computed from the feature JSON.
+   *
+   * @param depth The {@code iml_depth} of the row, ignored if the schema has no such column
+   */
+  public static Record record(Schema schema, String featureJson, int depth) {
     try {
       JsonNode feature = MAPPER.readTree(featureJson);
       GenericRecord record = GenericRecord.create(schema);
       record.setField("id", feature.get("id").asText());
+      if (schema.findField("iml_depth") != null)
+        record.setField("iml_depth", depth);
       if (feature.path("momType").isTextual())
         record.setField("mom_type", feature.get("momType").asText());
       JsonNode xyz = feature.path("properties").path(XYZ_NAMESPACE);

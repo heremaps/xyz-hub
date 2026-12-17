@@ -652,6 +652,16 @@ public abstract class DatabaseHandler extends StorageConnector {
         return exists;
     }
 
+    /**
+     * Removes the cached answer of {@link #checkUniqueTableConstraint(ModifyFeaturesEvent)} for a table, e.g. the one of the
+     * SnapStart priming.
+     *
+     * @return Whether an answer was cached
+     */
+    static boolean forgetUniqueTableConstraint(DatabaseSettings dbSettings, String table) {
+        return UNIQUE_CONSTRAINT_CACHE.remove(dbSettings.getCacheKey() + "/" + table) != null;
+    }
+
     private List<Feature> loadExistingFeatures(ModifyFeaturesEvent event, List<String> idsToFetch) throws SQLException,
         ErrorResponseException {
         GetFeaturesByIdEvent fetchEvent = new GetFeaturesByIdEvent()

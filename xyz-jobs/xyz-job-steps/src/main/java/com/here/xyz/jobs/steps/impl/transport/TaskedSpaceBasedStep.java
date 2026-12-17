@@ -149,6 +149,12 @@ public abstract class TaskedSpaceBasedStep<T extends TaskedSpaceBasedStep, I ext
   protected long minSpaceVersion = -1;
   @JsonView({Internal.class, Static.class})
   protected long maxSpaceVersion = -1;
+  /**
+   * The version B a composite space binds its base space to, or null if the space does not extend a specific base version.
+   * Taken at submit from the same space snapshot that is persisted in the cached spaces and read by the query builders at execution.
+   */
+  @JsonView({Internal.class, Static.class})
+  protected Long boundBaseVersion;
   //Whether the step got finalized (incl. its clean-up) while resetting the task items of a previous attempt
   @JsonIgnore
   private boolean finalizedOnTaskItemReset = false;
@@ -203,6 +209,10 @@ public abstract class TaskedSpaceBasedStep<T extends TaskedSpaceBasedStep, I ext
   public T withMaxSpaceVersion(long maxSpaceVersion) {
     setMaxSpaceVersion(maxSpaceVersion);
     return (T) this;
+  }
+
+  public Long getBoundBaseVersion() {
+    return boundBaseVersion;
   }
 
   public SpaceContext getContext() {
@@ -467,6 +477,8 @@ public abstract class TaskedSpaceBasedStep<T extends TaskedSpaceBasedStep, I ext
       StatisticsResponse statistics = loadSpaceStatistics(getSpaceId(), context, true);
       setMinSpaceVersion(statistics.getMinVersion().getValue());
       setMaxSpaceVersion(statistics.getMaxVersion().getValue());
+      Space space = space();
+      boundBaseVersion = space.getExtension() == null ? null : space.getExtension().getVersion();
 
       try {
         setVersionRef(hubWebClient().resolveRef(getSpaceId(), context, versionRef));

@@ -28,6 +28,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.VertxOptions;
 import io.vertx.core.json.JsonObject;
+import io.vertx.core.spi.VertxMetricsFactory;
 import java.io.IOException;
 import java.io.InputStream;
 import java.text.ParseException;
@@ -119,6 +120,11 @@ public class Core {
   public static boolean isDebugModeActive;
 
   public static Future<Vertx> initializeVertx(VertxOptions vertxOptions) {
+    return initializeVertx(vertxOptions, null);
+  }
+
+  public static Future<Vertx> initializeVertx(VertxOptions vertxOptions, VertxMetricsFactory metricsFactory) {
+    NettyDefaults.keepPooledAllocator();
     final String workerPoolSize = System.getenv(Core.VERTX_WORKER_POOL_SIZE);
     vertxOptions = (vertxOptions != null ? vertxOptions : new VertxOptions())
             .setWorkerPoolSize(Optional.ofNullable(workerPoolSize == null ? null : Ints.tryParse(workerPoolSize)).orElse(128))
@@ -132,8 +138,12 @@ public class Core {
               .setWarningExceptionTime(TimeUnit.MINUTES.toMillis(1));
     }
 
-    vertx = Vertx.vertx(vertxOptions);
-    return Future.succeededFuture(Vertx.vertx(vertxOptions));
+    vertx = createVertx(vertxOptions, metricsFactory);
+    return Future.succeededFuture(createVertx(vertxOptions, metricsFactory));
+  }
+
+  private static Vertx createVertx(VertxOptions vertxOptions, VertxMetricsFactory metricsFactory) {
+    return metricsFactory == null ? Vertx.vertx(vertxOptions) : Vertx.builder().with(vertxOptions).withMetrics(metricsFactory).build();
   }
 
   public static Future<JsonObject> initializeConfig(Vertx vertx) {

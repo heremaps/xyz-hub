@@ -52,10 +52,10 @@ public class BaseHttpServerVerticleTest {
     vertx = Vertx.vertx();
     Router router = Router.router(vertx);
     Handler<RoutingContext> failureHandler = new BaseHttpServerVerticle().createFailureHandler();
-    router.route("/cors").handler(CorsHandler.create(".*")).handler(context -> context.response().end("OK"));
+    router.route("/cors").handler(CorsHandler.create().addOriginWithRegex(".*")).handler(context -> context.response().end("OK"));
     router.route("/unexpected").handler(context -> context.fail(new RuntimeException("Unexpected failure")));
     //Same handler order as BaseHttpServerVerticle#addDefaultHandlers
-    router.route("/form").handler(CorsHandler.create(".*")).handler(BaseHttpServerVerticle.createBodyHandler())
+    router.route("/form").handler(CorsHandler.create().addOriginWithRegex(".*")).handler(BaseHttpServerVerticle.createBodyHandler())
         .handler(context -> context.response().end("OK"));
     router.route("/unavailable").handler(context -> context.fail(503, new RuntimeException("Backend unavailable")));
     router.route("/illegal-state").handler(context -> context.fail(new IllegalStateException()));
@@ -67,6 +67,7 @@ public class BaseHttpServerVerticleTest {
             context.response().end("No error response");
         });
     router.route("/").handler(context -> context.response().end());
+    router.route("/stream-id").handler(new BaseHttpServerVerticle().createReceiveHandler()).handler(context -> context.response().end());
     router.route().failureHandler(failureHandler);
     server = vertx.createHttpServer(new HttpServerOptions(BaseHttpServerVerticle.SERVER_OPTIONS))
         .requestHandler(router)
@@ -142,6 +143,17 @@ public class BaseHttpServerVerticleTest {
     assertEquals(500, new JsonObject(response.body).getInteger("statusCode"));
   }
 
+  @Test
+  public void streamIdIsSanitized() throws Exception {
+    Response response = send("/stream-id", MultiMap.caseInsensitiveMultiMap().add("Stream-Id", "abc/*'x"));
+    assertEquals("abc___x", response.headers.get("Stream-Id"));
+  }
+
+  @Test
+  public void missingStreamIdIsGenerated() throws Exception {
+    assertEquals(10, send("/stream-id", MultiMap.caseInsensitiveMultiMap()).headers.get("Stream-Id").length());
+  }
+
   private Response send(String path, MultiMap headers) throws Exception {
     return send(HttpMethod.GET, path, headers, null);
   }
@@ -155,9 +167,9 @@ public class BaseHttpServerVerticleTest {
         .setHeaders(headers);
     return client.request(options)
         .compose(request -> requestBody == null ? request.send() : request.send(requestBody))
-        .compose(response -> response.body().map(body -> new Response(response.statusCode(), body.toString())))
+        .compose(response -> response.body().map(body -> new Response(response.statusCode(), body.toString(), response.headers())))
         .toCompletionStage().toCompletableFuture().get(10, SECONDS);
   }
 
-  private record Response(int status, String body) {}
+  private record Response(int status, String body, MultiMap headers) {}
 }

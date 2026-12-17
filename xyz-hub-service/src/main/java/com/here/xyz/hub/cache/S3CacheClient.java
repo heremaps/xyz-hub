@@ -93,7 +93,7 @@ public class S3CacheClient implements CacheClient {
 
     @Override
     public Future<byte[]> get(String key) {
-        return Core.vertx.executeBlocking(promise -> {
+        return Core.vertx.executeBlocking(() -> {
             try {
                 GetObjectRequest request = GetObjectRequest.builder()
                         .bucket(bucket)
@@ -108,20 +108,20 @@ public class S3CacheClient implements CacheClient {
                     updateLastAccessedAt(key, metadata, Core.currentTimeMillis());
                 }
 
-                promise.complete(payload.asByteArray());
+                return payload.asByteArray();
             } catch (NoSuchKeyException e) {
                 logger.warn("Cache miss: S3 key not found {}", key);
-                promise.complete(null);
+                return null;
             } catch (Exception e) {
                 logger.error("Exception trying to read S3 object with key {}.", key, e);
-                promise.complete(null);
+                return null;
             }
-        });
+        }, true);
     }
 
     @Override
     public void set(String key, byte[] value, long ttl) {
-        Core.vertx.executeBlocking(promise -> {
+        Core.vertx.executeBlocking(() -> {
             try {
                 final long now = Core.currentTimeMillis();
                 Map<String, String> metadata = new HashMap<>();
@@ -136,10 +136,10 @@ public class S3CacheClient implements CacheClient {
                         .build();
 
                 s3client.putObject(request, RequestBody.fromBytes(value));
-                promise.complete();
+                return null;
             } catch (Exception e) {
                 logger.error("Exception trying to write S3 object with key {}.", key, e);
-                promise.fail(e);
+                throw e;
             }
         }, false);
     }
@@ -153,7 +153,7 @@ public class S3CacheClient implements CacheClient {
         if (lastAccessedAt - ACCESS_UPDATE_TIME_THRESHOLD < oldAccessedAt)
             return;
 
-        Core.vertx.executeBlocking(promise -> {
+        Core.vertx.executeBlocking(() -> {
             try {
                 Map<String, String> newMetadata = new HashMap<>(existingMetadata);
                 newMetadata.put(LAST_ACCESSED_AT.toLowerCase(), "" + lastAccessedAt);
@@ -168,19 +168,19 @@ public class S3CacheClient implements CacheClient {
                         .build();
 
                 s3client.copyObject(copyRequest);
-                promise.complete();
+                return null;
             } catch (Exception e) {
                 logger.error("Exception trying to update metadata for S3 object with key {}.", key, e);
-                promise.fail(e);
+                throw e;
             }
         }, false);
     }
 
     @Override
     public void remove(String key) {
-        Core.vertx.executeBlocking(promise -> {
+        Core.vertx.executeBlocking(() -> {
             S3ClientHelper.deleteObject(s3client, bucket, prefix + key);
-            promise.complete();
+            return null;
         }, false);
     }
 

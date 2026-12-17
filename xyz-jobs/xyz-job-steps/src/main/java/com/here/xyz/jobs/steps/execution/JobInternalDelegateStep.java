@@ -20,6 +20,7 @@
 package com.here.xyz.jobs.steps.execution;
 
 import com.here.xyz.jobs.steps.Step;
+import com.here.xyz.jobs.steps.claims.Claim;
 import java.util.List;
 
 public class JobInternalDelegateStep extends DelegateStep {
@@ -31,6 +32,12 @@ public class JobInternalDelegateStep extends DelegateStep {
 
   public JobInternalDelegateStep(Step delegate, List<OutputSet> outputSets) {
     super(delegate, delegate, outputSets);
+  }
+
+  @Override
+  public List<Claim> declareClaims() {
+    //Reuses the outputs of a step of the same job and accesses no resource itself
+    return List.of();
   }
 
   @Override

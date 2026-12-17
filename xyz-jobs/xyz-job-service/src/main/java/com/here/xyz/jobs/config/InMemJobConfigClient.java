@@ -23,6 +23,7 @@ import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.here.xyz.XyzSerializable;
 import com.here.xyz.XyzSerializable.Static;
 import com.here.xyz.jobs.Job;
+import com.here.xyz.jobs.PendingReason;
 import com.here.xyz.jobs.RuntimeInfo;
 import com.here.xyz.jobs.RuntimeInfo.State;
 import com.here.xyz.jobs.RuntimeStatus;
@@ -210,6 +211,20 @@ public class InMemJobConfigClient extends JobConfigClient {
 
     RuntimeStatus status = XyzSerializable.fromMap(job.getStatus().toMap(), RuntimeStatus.class);
     jobMap.put(job.getId(), storedJob == null ? copy(job) : storedJob.withStatus(status));
+    return Future.succeededFuture();
+  }
+
+  @Override
+  public synchronized Future<Void> updatePendingReason(Job job, PendingReason pendingReason) {
+    Job storedJob = copy(jobMap.get(job.getId()));
+    if (storedJob == null || storedJob.getStatus().getState() != State.PENDING)
+      return Future.failedFuture(stateConflict(job, State.PENDING));
+
+    //Like the DynamoJobConfigClient, keep the stored update time (the deserialization of the copy may have touched the status)
+    storedJob.getStatus()
+        .withPendingReason(pendingReason)
+        .setUpdatedAt(jobMap.get(job.getId()).getStatus().getUpdatedAt());
+    jobMap.put(job.getId(), storedJob);
     return Future.succeededFuture();
   }
 

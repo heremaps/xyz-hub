@@ -25,9 +25,8 @@ import com.here.xyz.hub.config.dynamo.DynamoSettingsConfigClient;
 import com.here.xyz.hub.config.memory.InMemSettingsConfigClient;
 import com.here.xyz.hub.config.settings.Setting;
 import com.here.xyz.util.service.Initializable;
-import io.vertx.core.CompositeFuture;
 import io.vertx.core.Future;
-import io.vertx.core.json.jackson.JacksonCodec;
+import io.vertx.core.json.jackson.DatabindCodec;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -92,9 +91,9 @@ public abstract class SettingsConfigClient implements Initializable {
 
     try (BufferedReader buffer = new BufferedReader(new InputStreamReader(input))) {
       final String settingsFile = buffer.lines().collect(Collectors.joining("\n"));
-      final List<Setting> settings = JacksonCodec.decodeValue(settingsFile, new TypeReference<>() {});
-      final List<Future> futures = settings.stream().<Future>map(s -> storeSettingIfNotExists(marker, s)).toList();
-      return CompositeFuture.all(futures).onFailure(e -> logger.warn(marker, "Unable to insert local settings", e)).mapEmpty();
+      final List<Setting> settings = new DatabindCodec().fromString(settingsFile, new TypeReference<List<Setting>>() {});
+      final List<Future<?>> futures = settings.stream().<Future<?>>map(s -> storeSettingIfNotExists(marker, s)).toList();
+      return Future.all(futures).onFailure(e -> logger.warn(marker, "Unable to insert local settings", e)).mapEmpty();
     } catch (IOException e) {
       logger.error("Unable to insert the local settings");
       return Future.failedFuture(e);

@@ -83,4 +83,11 @@ public class SQLQueryUnitTests {
         .withQueryFragment("fragmentB", "World");
     assertEquals("Hello", q.substitute().text());
   }
+
+  @Test
+  public void testCommentDelimitersInLabelsAreRejected() {
+    assertThrows(IllegalArgumentException.class, () -> new SQLQuery("SELECT 1").withQueryId("abc*/"));
+    assertThrows(IllegalArgumentException.class, () -> new SQLQuery("SELECT 1").withQueryId("abc/*"));
+    assertThrows(IllegalArgumentException.class, () -> new SQLQuery("SELECT 1").withLabel("a/*b", "value"));
+  }
 }

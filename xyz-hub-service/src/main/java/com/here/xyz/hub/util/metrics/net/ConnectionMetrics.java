@@ -34,15 +34,18 @@ import com.here.xyz.hub.util.metrics.base.CWAttributedMetricCollectionPublisher;
 import com.here.xyz.hub.util.metrics.base.MetricPublisher;
 import com.here.xyz.util.service.Core;
 import io.vertx.core.VertxOptions;
-import io.vertx.core.http.HttpClientOptions;
-import io.vertx.core.net.NetClientOptions;
+import io.vertx.core.http.HttpClientConfig;
+import io.vertx.core.net.HostAndPort;
 import io.vertx.core.net.SocketAddress;
+import io.vertx.core.net.TcpClientConfig;
 import io.vertx.core.spi.VertxMetricsFactory;
 import io.vertx.core.spi.metrics.ClientMetrics;
 import io.vertx.core.spi.metrics.HttpClientMetrics;
-import io.vertx.core.spi.metrics.TCPMetrics;
+import io.vertx.core.spi.metrics.PoolMetrics;
+import io.vertx.core.spi.metrics.TransportMetrics;
 import io.vertx.core.spi.metrics.VertxMetrics;
 import io.vertx.core.spi.observability.HttpRequest;
+import io.vertx.core.spi.observability.HttpResponse;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
@@ -160,7 +163,7 @@ public class ConnectionMetrics {
     logger.error("ConnectionMetric Error", t);
   }
 
-  public static class HubTCPMetrics implements TCPMetrics {
+  public static class HubTCPMetrics implements TransportMetrics<Object> {
 
     public static final Map<String, LongAdder> currentConnections = new ConcurrentHashMap<>();
     public static final Map<String, LongAdder> newConnections = new ConcurrentHashMap<>();
@@ -252,7 +255,7 @@ public class ConnectionMetrics {
     }
   }
 
-  static class HubClientMetrics implements ClientMetrics {
+  static class HubClientMetrics implements ClientMetrics<Object, HttpRequest, HttpResponse> {
 
     public SocketAddress remoteAddress;
     public int maxPoolSize;
@@ -296,23 +299,9 @@ public class ConnectionMetrics {
     }
 
     @Override
-    public Object enqueueRequest() {
+    public void connected() {
       try {
-        return Core.currentTimeMillis();
-      }
-      catch (Throwable t) {
-        handleMetricError(t);
-        return null;
-      }
-    }
-
-    @Override
-    public void dequeueRequest(Object taskMetric) {
-      try {
-        if (httpClientQueueingTime == null) return;
-        long queueingTime = Core.currentTimeMillis() - (long) taskMetric;
-        //System.out.println("############## Request handling took: " + queueingTime);
-        httpClientQueueingTime.addValue(queueingTime);
+        HubHttpClientMetrics.endpointsConnected.computeIfAbsent(target, t -> new LongAdder()).increment();
       }
       catch (Throwable t) {
         handleMetricError(t);
@@ -320,29 +309,46 @@ public class ConnectionMetrics {
     }
 
     @Override
-    public Object requestBegin(String uri, Object request) {
+    public void disconnected() {
       try {
-        String target = getTargetByUrl(((HttpRequest) request).absoluteURI());
-        if (request instanceof HttpRequest && target != null) {
-          RequestMetric rm = new RequestMetric();
-          rm.request = (HttpRequest) request;
+        LongAdder adder = HubHttpClientMetrics.endpointsConnected.get(target);
+        if (adder != null)
+          adder.decrement();
+      }
+      catch (Throwable t) {
+        handleMetricError(t);
+      }
+    }
+
+    //Vert.x 5 creates the request metric with init() and passes it to requestBegin()
+    @Override
+    public Object init() {
+      return new RequestMetric();
+    }
+
+    @Override
+    public void requestBegin(Object requestMetric, String uri, HttpRequest request) {
+      try {
+        if (requestMetric == null || request == null) return;
+        String target = getTargetByUrl(request.absoluteURI());
+        if (target != null) {
+          RequestMetric rm = (RequestMetric) requestMetric;
+          rm.request = request;
           rm.target = target;
+          rm.requestStart = Core.currentTimeMillis();
           httpRequestsInflight.computeIfAbsent(rm.target, t -> new LongAdder()).increment();
           httpRequests.computeIfAbsent(rm.target, t -> new LongAdder()).increment();
-          return rm;
         }
-        return null;
       }
       catch (Throwable t) {
         handleMetricError(t);
-        return null;
       }
     }
 
     @Override
     public void requestReset(Object requestMetric) {
       try {
-        if (requestMetric == null) return;
+        if (requestMetric == null || ((RequestMetric) requestMetric).target == null) return;
         resetHttpRequests.computeIfAbsent(((RequestMetric) requestMetric).target, target -> new LongAdder()).increment();
         removeInflight((RequestMetric) requestMetric);
       }
@@ -361,7 +367,7 @@ public class ConnectionMetrics {
     @Override
     public void responseEnd(Object requestMetric, long bytesRead) {
       try {
-        if (requestMetric == null) return;
+        if (requestMetric == null || ((RequestMetric) requestMetric).target == null) return;
         //System.out.println("######### METRICS(" + ((RequestMetric) requestMetric).target + "): responseEnd, bytesRead: " + bytesRead);
         aggregate(((RequestMetric) requestMetric).target, httpRequestLatencyMetrics, httpRequestLatency,
             Core.currentTimeMillis() - ((RequestMetric) requestMetric).requestStart);
@@ -380,7 +386,7 @@ public class ConnectionMetrics {
     }
   }
 
-  public static class HubHttpClientMetrics extends HubTCPMetrics implements HttpClientMetrics {
+  public static class HubHttpClientMetrics extends HubTCPMetrics implements HttpClientMetrics<Object, Object> {
 
     public static final Map<String, LongAdder> endpointsConnected = new ConcurrentHashMap<>();
 
@@ -394,7 +400,7 @@ public class ConnectionMetrics {
     }
 
     @Override
-    public ClientMetrics createEndpointMetrics(SocketAddress remoteAddress, int maxPoolSize) {
+    public ClientMetrics<Object, HttpRequest, HttpResponse> createEndpointMetrics(SocketAddress remoteAddress, int maxPoolSize) {
       try {
         String target = getTargetByHostAndPort(remoteAddress.hostName(), remoteAddress.port());
         if (target == null) return null;
@@ -405,27 +411,32 @@ public class ConnectionMetrics {
         return null;
       }
     }
+  }
+
+  /**
+   * Measures the time requests wait in the queue of an HTTP client connection pool.
+   * Vert.x 5 reports that on the pool metrics, Vert.x 4 did it on the endpoint metrics.
+   */
+  static class HubPoolMetrics implements PoolMetrics<Object, Object> {
 
     @Override
-    public void endpointConnected(ClientMetrics endpointMetric) {
+    public Object enqueue() {
       try {
-        if (endpointMetric == null) return;
-        endpointsConnected.computeIfAbsent(((HubClientMetrics) endpointMetric).target, t -> new LongAdder()).increment();
-        //System.out.println("############ ENDPOINT CONNECTED (" + ((HubClientMetrics) endpointMetric).target + "): " + ((HubClientMetrics) endpointMetric).remoteAddress + ", maxPoolSize: " + ((HubClientMetrics) endpointMetric).maxPoolSize);
+        return Core.currentTimeMillis();
       }
       catch (Throwable t) {
         handleMetricError(t);
+        return null;
       }
     }
 
     @Override
-    public void endpointDisconnected(ClientMetrics endpointMetric) {
+    public void dequeue(Object queueMetric) {
       try {
-        if (endpointMetric == null) return;
-        LongAdder adder = endpointsConnected.get(((HubClientMetrics) endpointMetric).target);
-        if (adder != null)
-          adder.decrement();
-        //System.out.println("############ ENDPOINT DISCONNECTED (" + ((HubClientMetrics) endpointMetric).target + "): " + ((HubClientMetrics) endpointMetric).remoteAddress + ", maxPoolSize: " + ((HubClientMetrics) endpointMetric).maxPoolSize);
+        if (httpClientQueueingTime == null || queueMetric == null) return;
+        long queueingTime = Core.currentTimeMillis() - (long) queueMetric;
+        //System.out.println("############## Request handling took: " + queueingTime);
+        httpClientQueueingTime.addValue(queueingTime);
       }
       catch (Throwable t) {
         handleMetricError(t);
@@ -435,19 +446,40 @@ public class ConnectionMetrics {
 
   public static class HubMetrics implements VertxMetrics {
 
+    //Only used to look up the target of an HTTP client pool
+    private final HubHttpClientMetrics httpClientTargets = new HubHttpClientMetrics();
+
     @Override
-    public HttpClientMetrics<?, ?, ?, ?> createHttpClientMetrics(HttpClientOptions options) {
+    public HttpClientMetrics<?, ?> createHttpClientMetrics(HttpClientConfig config) {
       return new HubHttpClientMetrics();
     }
 
     @Override
-    public ClientMetrics<?, ?, ?, ?> createClientMetrics(SocketAddress remoteAddress, String type, String namespace) {
+    public ClientMetrics<?, ?, ?> createClientMetrics(SocketAddress remoteAddress, String type, String namespace) {
       return null;
     }
 
     @Override
-    public TCPMetrics<?> createNetClientMetrics(NetClientOptions options) {
-      return new HubTCPMetrics();
+    public TransportMetrics<?> createTcpClientMetrics(TcpClientConfig config, String protocol) {
+      //The NetClient of an HTTP client has the protocol "http", other NetClients (e.g. Redis) have none
+      return "http".equals(protocol) ? new HubHttpClientMetrics() : new HubTCPMetrics();
+    }
+
+    @Override
+    public PoolMetrics<?, ?> createPoolMetrics(String type, String name, int maxSize) {
+      try {
+        //As in Vert.x 4, the queueing time is only measured for HTTP endpoints that have a target
+        if (("http".equals(type) || "ws".equals(type)) && name != null) {
+          HostAndPort authority = HostAndPort.parseAuthority(name, -1);
+          if (authority != null && httpClientTargets.getTargetByHostAndPort(authority.host(), authority.port()) != null)
+            return new HubPoolMetrics();
+        }
+        return null;
+      }
+      catch (Throwable t) {
+        handleMetricError(t);
+        return null;
+      }
     }
   }
 

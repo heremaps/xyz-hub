@@ -114,6 +114,10 @@ public class IcebergReadsIT extends TestSpaceWithFeature {
   private static long v1;
   private static long v2;
   private static long compositeVersion;
+  /**
+   * The version of the base feature f-40, which the composite inherits unchanged: the same number as the composite's version
+   */
+  private static long collisionVersion;
   private static long fallbackVersion;
   private static String compositeTag;
   private static TableIdentifier compositeTableId;
@@ -369,6 +373,10 @@ public class IcebergReadsIT extends TestSpaceWithFeature {
     for (int i = 0; i < 40; i++)
       features.add(feature(i, momTypeOf(i), 0));
     v1 = putFeatures(BASE_SPACE_ID, features);
+    //f-40 alone, so its version is the base's second one, which the composite's version will be as well
+    JsonObject f40 = feature(11, "A", 0.004).put("id", "f-40");
+    f40.getJsonObject("properties").put("name", "feature 40").put("n", 40);
+    collisionVersion = putFeatures(BASE_SPACE_ID, List.of(f40));
 
     for (int i = 30; i < 35; i++)
       deleteFeature(BASE_SPACE_ID, "f-" + i);
@@ -390,6 +398,7 @@ public class IcebergReadsIT extends TestSpaceWithFeature {
       extensionFeatures.add(feature(i, i % 2 == 0 ? "A" : "B", 0.005).put("id", "ext-" + i));
     extensionFeatures.add(feature(6, "A", 0).put("n", 600));
     compositeVersion = putFeatures(COMPOSITE_SPACE_ID, extensionFeatures);
+    assertEquals(collisionVersion, compositeVersion, "fixture: an inherited, unchanged feature must have the composite's version");
     compositeTag = "v" + compositeVersion;
     //The composite's own table for the pinned base version, ending with the Hub's default ICEBERG_READS_COMPOSITE_TABLE_SUFFIX
     compositeTableId = TableIdentifier.of(Namespace.of(NAMESPACE), TABLE + "_composite__b" + v2);
@@ -403,12 +412,18 @@ public class IcebergReadsIT extends TestSpaceWithFeature {
 
   /**
    * Writes the Iceberg table from the features the Hub returns for each version: tag v1 (append), tag v2 (upserts and a deletion
-   * vector), and the composite's own table, which starts with the files of v2 and has the composite's changes, with its tag.
+   * vector), and the composite's own table, which starts with the files of v2 and has the composite's changes, with its tag. As
+   * the tables an export writes, the composite's table has the composite properties, its own rows are the features of the
+   * composite's extension (with the depth 1), and the inherited rows are the base's rows in the shared files, with their base
+   * versions (and the depth 0).
    */
   private static void writeIcebergTables() throws Exception {
     List<JsonNode> v1Features = read(BASE_SPACE_ID, v1, ITERATE, 1000).features();
     List<JsonNode> v2Features = read(BASE_SPACE_ID, v2, ITERATE, 1000).features();
     List<JsonNode> compositeFeatures = read(COMPOSITE_SPACE_ID, compositeVersion, ITERATE, 1000).features();
+    List<JsonNode> ownFeatures = read(COMPOSITE_SPACE_ID, compositeVersion, ITERATE, 1000, "EXTENSION").features().stream()
+        .filter(feature -> !feature.path("properties").path("@ns:com:here:xyz").path("deleted").asBoolean(false))
+        .toList();
 
     Table table = IcebergTestTables.createTable(catalog, TABLE_ID);
     IcebergTestTables.append(table, null, jsons(v1Features));
@@ -420,7 +435,12 @@ public class IcebergReadsIT extends TestSpaceWithFeature {
     //Iceberg's own deletion of unreferenced files must never touch the base's files
     composite.updateProperties().set("gc.enabled", "false").commit();
     IcebergTestTables.shareFiles(table, "v2", composite);
-    IcebergTestTables.upsertAndDelete(composite, null, jsons(compositeFeatures), idsOnlyIn(v2Features, compositeFeatures));
+    composite.updateProperties()
+        .set(IcebergTestTables.BASE_TABLE, NAMESPACE + "." + TABLE)
+        .set(IcebergTestTables.BASE_TAG, "v2")
+        .set(IcebergTestTables.COMPOSITE_DEPTH, "1")
+        .commit();
+    IcebergTestTables.upsertAndDelete(composite, null, jsons(ownFeatures), idsOnlyIn(v2Features, compositeFeatures));
     IcebergTestTables.tag(composite, compositeTag);
   }
 
@@ -528,13 +548,15 @@ public class IcebergReadsIT extends TestSpaceWithFeature {
     };
   }
 
-  private static RequestSpecification request(Long version) {
+  private static RequestSpecification request(Long version, String context) {
     RequestSpecification request = given()
         .accept(APPLICATION_GEO_JSON)
         .headers(getAuthHeaders(AuthProfile.ACCESS_ALL))
         .queryParam("skipCache", true);
     if (version != null)
       request.queryParam("version", version);
+    if (context != null)
+      request.queryParam("context", context);
     return request;
   }
 
@@ -542,13 +564,20 @@ public class IcebergReadsIT extends TestSpaceWithFeature {
    * Runs the read; an iterate follows the page tokens.
    */
   private static ReadResult read(String spaceId, Long version, String read, int limit) throws Exception {
+    return read(spaceId, version, read, limit, null);
+  }
+
+  /**
+   * Runs the read in the space context (null for the default); an iterate follows the page tokens.
+   */
+  private static ReadResult read(String spaceId, Long version, String read, int limit, String context) throws Exception {
     String path = getSpacesPath() + "/" + spaceId;
     List<JsonNode> features = new ArrayList<>();
     List<String> streamInfos = new ArrayList<>();
     List<String> tokens = new ArrayList<>();
     String token = null;
     do {
-      RequestSpecification request = request(version);
+      RequestSpecification request = request(version, context);
       Response response = switch (read) {
         case ITERATE -> {
           request.queryParam("limit", limit);

@@ -21,6 +21,7 @@ package com.here.xyz.test.sql.spacemanagement;
 
 import static com.here.xyz.util.Random.randomAlpha;
 import static com.here.xyz.util.db.ConnectorParameters.TableLayout.OLD_LAYOUT;
+import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HISTORY_PARTITION_LOCK_TIMEOUT;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.here.xyz.XyzSerializable;
@@ -34,7 +35,10 @@ import com.here.xyz.util.db.pg.IndexHelper;
 import com.here.xyz.util.db.pg.IndexHelper.SystemIndex;
 import com.here.xyz.util.db.pg.XyzSpaceTableHelper;
 import com.here.xyz.util.db.pg.XyzSpaceTableHelper.TableComment;
+import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -138,6 +142,109 @@ public class XyzSpaceTableHelperIT extends SQLITBase {
                 .map(row -> row.split(":")[1])
                 .collect(Collectors.toSet())
                 .containsAll(constraintIndexes));
+        }
+    }
+
+    @Test
+    @Tag("history-partition-lock-timeout")
+    public void spareHistoryPartitionIsSkippedOnLockTimeout() throws Exception {
+        try (DataSourceProvider dsp = getDataSourceProvider(); Connection reader = holdAccessShareLock(dsp);
+            Connection writer = dsp.getWriter().getConnection(); Statement statement = writer.createStatement()) {
+            //Fails the test instead of hanging if the lock wait were not bounded
+            statement.setQueryTimeout(10);
+            try {
+                long start = System.currentTimeMillis();
+                statement.execute(createHistoryPartition(5, true));
+                Assertions.assertTrue(System.currentTimeMillis() - start < 5_000);
+                Assertions.assertFalse(partitionExists(statement, 5));
+            }
+            finally {
+                reader.rollback();
+            }
+        }
+    }
+
+    @Test
+    @Tag("history-partition-lock-timeout")
+    public void currentHistoryPartitionFailsOnLockTimeout() throws Exception {
+        try (DataSourceProvider dsp = getDataSourceProvider(); Connection reader = holdAccessShareLock(dsp);
+            Connection writer = dsp.getWriter().getConnection(); Statement statement = writer.createStatement()) {
+            //Fails the test instead of hanging if the lock wait were not bounded
+            statement.setQueryTimeout(10);
+            try {
+                SQLException exception = Assertions.assertThrows(SQLException.class,
+                    () -> statement.execute(createHistoryPartition(5, false)));
+                Assertions.assertEquals("55P03", exception.getSQLState());
+            }
+            finally {
+                reader.rollback();
+            }
+            Assertions.assertFalse(partitionExists(statement, 5));
+        }
+    }
+
+    @Test
+    @Tag("history-partition-lock-timeout")
+    public void historyPartitionCreationRestoresTheLockTimeout() throws Exception {
+        try (DataSourceProvider dsp = getDataSourceProvider(); Connection writer = dsp.getWriter().getConnection();
+            Statement statement = writer.createStatement()) {
+            writer.setAutoCommit(false);
+            try {
+                statement.execute("SET LOCAL lock_timeout = '7s'");
+                statement.execute(createHistoryPartition(5, false));
+                Assertions.assertTrue(partitionExists(statement, 5));
+                try (ResultSet result = statement.executeQuery("SHOW lock_timeout")) {
+                    Assertions.assertTrue(result.next());
+                    Assertions.assertEquals("7s", result.getString(1));
+                }
+                writer.commit();
+            }
+            finally {
+                writer.setAutoCommit(true);
+            }
+        }
+    }
+
+    @Test
+    @Tag("history-partition-lock-timeout")
+    public void existingHistoryPartitionDoesNotWaitForTheLock() throws Exception {
+        try (DataSourceProvider dsp = getDataSourceProvider(); Connection reader = holdAccessShareLock(dsp);
+            Connection writer = dsp.getWriter().getConnection(); Statement statement = writer.createStatement()) {
+            //Fails the test instead of hanging if the lock wait were not bounded
+            statement.setQueryTimeout(10);
+            try {
+                Assertions.assertTrue(partitionExists(statement, 0));
+                statement.execute(createHistoryPartition(0, false));
+            }
+            finally {
+                reader.rollback();
+            }
+        }
+    }
+
+    private String createHistoryPartition(long partitionNo, boolean tolerateLockTimeout) {
+        return XyzSpaceTableHelper.buildCreateHistoryPartitionQuery(SCHEMA, TABLE, partitionNo, HISTORY_PARTITION_LOCK_TIMEOUT,
+            tolerateLockTimeout).substitute().text();
+    }
+
+    /**
+     * Opens a transaction that reads the root table and keeps it open, so it holds an ACCESS SHARE lock on it.
+     * The caller has to roll back and close the returned connection.
+     */
+    private Connection holdAccessShareLock(DataSourceProvider dsp) throws SQLException {
+        Connection reader = dsp.getWriter().getConnection();
+        reader.setAutoCommit(false);
+        try (Statement statement = reader.createStatement()) {
+            statement.execute("SELECT 1 FROM \"" + SCHEMA + "\".\"" + TABLE + "\" LIMIT 1");
+        }
+        return reader;
+    }
+
+    private boolean partitionExists(Statement statement, long partitionNo) throws SQLException {
+        try (ResultSet result = statement.executeQuery("SELECT to_regclass('\"" + SCHEMA + "\".\"" + TABLE + "_p" + partitionNo
+            + "\"') IS NOT NULL")) {
+            result.next();
+            return result.getBoolean(1);
         }
     }
 

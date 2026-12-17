@@ -41,6 +41,7 @@ import com.fasterxml.jackson.annotation.JsonView;
 import com.here.xyz.events.ContextAwareEvent.SpaceContext;
 import com.here.xyz.events.PropertiesQuery;
 import com.here.xyz.jobs.steps.StepExecution;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.execution.StepException;
 import com.here.xyz.jobs.steps.execution.db.Database;
 import com.here.xyz.jobs.steps.impl.tools.ResourceAndTimeCalculator;
@@ -340,6 +341,40 @@ public class ExportSpaceToFiles extends TaskedSpaceBasedStep<ExportSpaceToFiles,
   @Override
   public String getDescription() {
     return "Export data from space " + getSpaceId();
+  }
+
+  /**
+   * Reads the space at the resolved version ref (READ_SNAPSHOT for a numeric ref, READ_HEAD otherwise). A composite space also claims
+   * its base: with context DEFAULT a READ_SNAPSHOT at the bound base version, or READ_HEAD if the base is not bound; with context
+   * EXTENSION READ_HEAD, also for a bound base. With context SUPER, only the base is read (READ_HEAD). Nested composites get no claims.
+   * Subclasses (e.g., {@link ExportChangedTiles}) stay undeclared unless they override this method themselves.
+   */
+  @Override
+  public List<Claim> declareClaims() {
+    try {
+      if (isNestedComposite())
+        return null;
+
+      if (context == SUPER) {
+        //A SUPER export of a space without extension fails at execution anyway
+        Space base = superSpace();
+        return base == null ? null : List.of(Claim.readHead(base.getId()));
+      }
+
+      List<Claim> claims = new ArrayList<>();
+      claims.add(readClaim(space(), versionRef));
+      if (space().getExtension() != null) {
+        Space base = superSpace();
+        if (context != EXTENSION && boundBaseVersion != null)
+          claims.add(Claim.readSnapshot(base.getId(), boundBaseVersion, base.getVersionsToKeep()));
+        else
+          claims.add(Claim.readHead(base.getId()));
+      }
+      return claims;
+    }
+    catch (WebClientException e) {
+      throw new IllegalStateException("Unable to declare the claims of the export of " + getSpaceId(), e);
+    }
   }
 
   @Override

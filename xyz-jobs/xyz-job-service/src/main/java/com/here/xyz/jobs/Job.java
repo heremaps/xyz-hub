@@ -60,6 +60,9 @@ import com.here.xyz.jobs.steps.SetPayloads;
 import com.here.xyz.jobs.steps.Step;
 import com.here.xyz.jobs.steps.Step.Visibility;
 import com.here.xyz.jobs.steps.StepGraph;
+import com.here.xyz.jobs.steps.claims.AccessPlan;
+import com.here.xyz.jobs.steps.claims.Claim;
+import com.here.xyz.jobs.steps.claims.ClaimDeclarations;
 import com.here.xyz.jobs.steps.execution.JobExecutor;
 import com.here.xyz.jobs.steps.inputs.Input;
 import com.here.xyz.jobs.steps.inputs.ModelBasedInput;
@@ -126,6 +129,13 @@ public class Job implements XyzSerializable {
   private JobClientInfo clientInfo;
   @JsonView(Static.class)
   private Set<String> resourceKeys;
+  /**
+   * The claims of this job on its resources, computed at submit from the declarations of its steps and datasets.
+   * It is null if the job has no plan (e.g., because one of its steps does not declare its claims).
+   * It is not changed after submit.
+   */
+  @JsonView(Static.class)
+  private AccessPlan accessPlan;
   @JsonView(Static.class)
   private List<StaticLoad> calculatedResourceLoads;
   @JsonView({Internal.class, Static.class})
@@ -202,7 +212,7 @@ public class Job implements XyzSerializable {
           setSteps(stepGraph);
           getStatus().setOverallStepCount((int) stepGraph.stepStream().count());
           Input.activateInputsCache(getId());
-          return prepare().compose(v -> validate());
+          return prepare().compose(v -> validate()).compose(isReady -> computeAccessPlan().map(isReady));
         })
         .compose(isReady -> {
           if (isPipeline() || isReady) {
@@ -312,6 +322,70 @@ public class Job implements XyzSerializable {
     });
   }
 
+  /**
+   * Computes the access plan of this job from its prepared steps and datasets, see {@link #buildAccessPlan}.
+   * This never fails. If the plan can not be computed, the job has no plan and the scheduler applies the resource-key rule to it.
+   */
+  private Future<Void> computeAccessPlan() {
+    return ASYNC.run(() -> {
+      try {
+        accessPlan = buildAccessPlan(getSteps(), getSource(), getTarget());
+      }
+      catch (RuntimeException e) {
+        logger.warn("[{}] Could not compute the access plan of the job.", getId(), e);
+        accessPlan = null;
+      }
+      if (accessPlan == null)
+        logger.info("[{}] The job has no access plan.", getId());
+      else
+        logger.info("[{}] Computed the access plan of the job with {} claims.", getId(), accessPlan.getClaims().size());
+      return null;
+    });
+  }
+
+  /**
+   * Builds the access plan of a job from the claims declared by its steps and datasets.
+   * A declaration only counts if the exact class declares it, see {@link ClaimDeclarations}.
+   *
+   * @param steps The (prepared) steps of the job
+   * @param source The source of the job, may be null
+   * @param target The target of the job, may be null
+   * @return The merged access plan, or null if any step or dataset does not declare its claims
+   */
+  public static AccessPlan buildAccessPlan(StepGraph steps, DatasetDescription source, DatasetDescription target) {
+    if (steps == null)
+      return null;
+    List<Claim> allClaims = new ArrayList<>();
+    for (Step<?> step : steps.stepStream().toList()) {
+      if (!ClaimDeclarations.isDeclared(step)) {
+        logger.info("[{}] The {}-step does not declare its claims.", step.getGlobalStepId(), step.getClass().getSimpleName());
+        return null;
+      }
+      List<Claim> claims = step.declareClaims();
+      if (claims == null)
+        return null;
+      allClaims.addAll(claims);
+    }
+    if (!addDatasetClaims(allClaims, source, false) || !addDatasetClaims(allClaims, target, true))
+      return null;
+    return AccessPlan.of(allClaims);
+  }
+
+  /**
+   * @return false if the dataset is not null and does not declare its claims
+   */
+  private static boolean addDatasetClaims(List<Claim> allClaims, DatasetDescription dataset, boolean asTarget) {
+    if (dataset == null)
+      return true;
+    if (!ClaimDeclarations.declaresItself(dataset.getClass(), "declareClaims", boolean.class))
+      return false;
+    List<Claim> claims = dataset.declareClaims(asTarget);
+    if (claims == null)
+      return false;
+    allClaims.addAll(claims);
+    return true;
+  }
+
   private Future<Void> prepareStep(Step step) {
     return ASYNC.run(() -> {
       step.prepare(getOwner(), getClientInfo());
@@ -417,7 +491,9 @@ public class Job implements XyzSerializable {
     return updateStep(step, existingStep.getStatus().getState(), true);
   }
 
-  //NOTE: This method is currently only used to update a step by its ID from incoming events (e.g., from EMR) rather than using an incoming step payload
+  //NOTE: Updates a step from a status only, not from a full step payload: for EMR job run state change events and for the
+  //status-only updates of async steps (e.g., a failure during STATE_CHECK, see JobAdminApi.postStepStatus).
+  //For FAILED, the status's failedRetryable is applied, so a retryable failure makes the job resumable.
   public Future<Void> updateStepStatus(String stepId, RuntimeInfo status, boolean cancelOnFailure) {
     final Step step = getStepById(stepId);
     if (step == null)
@@ -435,6 +511,8 @@ public class Job implements XyzSerializable {
         .withErrorCode(status.getErrorCode())
         .withErrorCause(status.getErrorCause())
         .withErrorMessage(status.getErrorMessage());
+    if (status.getState() == FAILED)
+      step.getStatus().setFailedRetryable(status.isFailedRetryable());
 
     return updateStep(step, existingStepState, cancelOnFailure);
   }
@@ -570,15 +648,20 @@ public class Job implements XyzSerializable {
 
   /**
    * Clears all runtime error fields on the global job status and all step statuses.
+   * That includes the failedRetryable flag, so only a failure of the resumed execution can make the job resumable again.
    */
   private void clearErrors() {
-    if (getStatus() != null)
+    if (getStatus() != null) {
       getStatus().clearErrors();
+      getStatus().setFailedRetryable(false);
+    }
 
     if (getSteps() != null)
       getSteps().stepStream().forEach(step -> {
-        if (step.getStatus() != null)
+        if (step.getStatus() != null) {
           step.getStatus().clearErrors();
+          step.getStatus().setFailedRetryable(false);
+        }
       });
   }
 
@@ -921,6 +1004,15 @@ public class Job implements XyzSerializable {
 
   private void setResourceKeys(Set<String> resourceKeys) {
     this.resourceKeys = resourceKeys;
+  }
+
+  @JsonView(Static.class)
+  public AccessPlan getAccessPlan() {
+    return accessPlan;
+  }
+
+  private void setAccessPlan(AccessPlan accessPlan) {
+    this.accessPlan = accessPlan;
   }
 
   public String getDescription() {

@@ -28,6 +28,7 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.here.xyz.jobs.JobClientInfo;
 import com.here.xyz.jobs.steps.Config;
 import com.here.xyz.jobs.steps.StepExecution;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.inputs.Input;
 import com.here.xyz.jobs.steps.outputs.DownloadUrl;
 import com.here.xyz.jobs.steps.resources.Load;
@@ -88,6 +89,8 @@ public class RunEmrJob extends LambdaBasedStep<RunEmrJob> {
   private Map<String, String> namedScriptParams = new HashMap<>();
   private String sparkParams;
   private Map<String, String> tags = new HashMap<>();
+  private String cloudWatchLogGroupName;
+  private Map<String, List<String>> cloudWatchLogTypes;
 
   @JsonIgnore
   public String getEmrJobName() {
@@ -96,6 +99,12 @@ public class RunEmrJob extends LambdaBasedStep<RunEmrJob> {
 
   public static String globalStepIdFromEmrJobName(String emrJobName) {
     return emrJobName.startsWith(EMR_JOB_NAME_PREFIX) ? emrJobName.substring(emrJobName.indexOf(':') + 1) : null;
+  }
+
+  @Override
+  public List<Claim> declareClaims() {
+    //Runs on EMR and works on files only, it claims no space
+    return List.of();
   }
 
   @Override
@@ -420,6 +429,39 @@ public class RunEmrJob extends LambdaBasedStep<RunEmrJob> {
 
   public RunEmrJob withTags(Map<String, String> tags) {
     setTags(tags);
+    return this;
+  }
+
+  /**
+   * @return The CloudWatch log group the EMR job run logs into or <code>null</code> for the default log group of EMR
+   */
+  public String getCloudWatchLogGroupName() {
+    return cloudWatchLogGroupName;
+  }
+
+  public void setCloudWatchLogGroupName(String cloudWatchLogGroupName) {
+    this.cloudWatchLogGroupName = cloudWatchLogGroupName;
+  }
+
+  public RunEmrJob withCloudWatchLogGroupName(String cloudWatchLogGroupName) {
+    setCloudWatchLogGroupName(cloudWatchLogGroupName);
+    return this;
+  }
+
+  /**
+   * @return The log types the EMR job run sends to CloudWatch per worker type, e.g. SPARK_DRIVER -> [STDERR, STDOUT],
+   *  or <code>null</code> for the STDERR and STDOUT logs of the driver and the executors
+   */
+  public Map<String, List<String>> getCloudWatchLogTypes() {
+    return cloudWatchLogTypes;
+  }
+
+  public void setCloudWatchLogTypes(Map<String, List<String>> cloudWatchLogTypes) {
+    this.cloudWatchLogTypes = cloudWatchLogTypes;
+  }
+
+  public RunEmrJob withCloudWatchLogTypes(Map<String, List<String>> cloudWatchLogTypes) {
+    setCloudWatchLogTypes(cloudWatchLogTypes);
     return this;
   }
 

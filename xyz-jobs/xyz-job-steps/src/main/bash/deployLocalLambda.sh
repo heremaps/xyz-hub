@@ -38,6 +38,10 @@ fi
 if ! aws --endpoint-url "$LOCAL_STACK_HOST" s3api head-bucket --bucket test-bucket > /dev/null 2>&1; then
   aws --endpoint-url "$LOCAL_STACK_HOST" s3api create-bucket --bucket test-bucket --create-bucket-configuration LocationConstraint=eu-west-1
 fi
+#Create the bucket for job inputs from a foreign bucket (InputsFromS3), which may not be the bucket of the service itself
+if ! aws --endpoint-url "$LOCAL_STACK_HOST" s3api head-bucket --bucket test-input-bucket > /dev/null 2>&1; then
+  aws --endpoint-url "$LOCAL_STACK_HOST" s3api create-bucket --bucket test-input-bucket --create-bucket-configuration LocationConstraint=eu-west-1
+fi
 
 #Check if localstack is running
 curl -s "$LOCAL_STACK_HOST/_localstack/health" > /dev/null 2>&1

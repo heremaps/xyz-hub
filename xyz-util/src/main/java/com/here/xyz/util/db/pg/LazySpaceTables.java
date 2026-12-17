@@ -523,6 +523,7 @@ public class LazySpaceTables {
         }
 
         //NOTE: substitute() on the batch substitutes all members without placeholders, which a plain Statement can execute
+        //The texts don't contain the contexts of the queries (see SQLQuery.substitute()), these queries must not have one
         SQLQuery.batchOf(templateQueries).substitute();
         for (SQLQuery query : templateQueries)
           stmt.addBatch(query.text());
@@ -674,6 +675,7 @@ public class LazySpaceTables {
           connection.commit();
           return MaterializationResult.EXISTED;
         }
+        //The texts don't contain the contexts of the queries (see SQLQuery.substitute()), these queries must not have one
         SQLQuery.batchOf(queries).substitute();
         for (SQLQuery query : queries)
           stmt.addBatch(query.text());

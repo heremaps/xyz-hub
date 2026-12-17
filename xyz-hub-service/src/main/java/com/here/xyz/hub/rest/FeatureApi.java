@@ -744,7 +744,7 @@ public class FeatureApi extends SpaceBasedApi {
           .withConflictDetectionEnabled(isConflictDetectionEnabled(context, baseRef))
           .withEraseContent(eraseContent(context))
           .withRef(baseRef);
-      int bodySize = context.getBody() != null ? context.getBody().length() : 0;
+      int bodySize = context.body().buffer() != null ? context.body().buffer().length() : 0;
 
       ConditionalOperation task = buildConditionalOperation(event, context, apiResponseTypeType, featureModifications, ifNotExists,
           ifExists, transactional, cr, requireResourceExists, bodySize);

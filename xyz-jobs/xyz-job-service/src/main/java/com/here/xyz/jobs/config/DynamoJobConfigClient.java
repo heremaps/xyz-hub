@@ -19,6 +19,7 @@
 
 package com.here.xyz.jobs.config;
 
+import static com.here.xyz.jobs.RuntimeInfo.State.PENDING;
 import static com.here.xyz.util.service.aws.dynamo.DynamoClient.queryIndex;
 
 import com.amazonaws.services.dynamodbv2.document.Item;
@@ -38,6 +39,7 @@ import com.google.common.collect.Lists;
 import com.here.xyz.XyzSerializable;
 import com.here.xyz.XyzSerializable.Static;
 import com.here.xyz.jobs.Job;
+import com.here.xyz.jobs.PendingReason;
 import com.here.xyz.jobs.RuntimeInfo.State;
 import com.here.xyz.jobs.service.Config;
 import com.here.xyz.jobs.steps.Step;
@@ -440,6 +442,22 @@ public class DynamoJobConfigClient extends JobConfigClient {
       }
 
       jobTable.updateItem(updateItemSpec);
+      return null;
+    });
+  }
+
+  @Override
+  public Future<Void> updatePendingReason(Job job, PendingReason pendingReason) {
+    return dynamoClient.executeQueryAsync(() -> {
+      final Map<String, Object> valueMap = new HashMap<>(Map.of(":pending", PENDING.toString()));
+      if (pendingReason != null)
+        valueMap.put(":reason", pendingReason.toMap());
+      jobTable.updateItem(new UpdateItemSpec()
+          .withPrimaryKey("id", job.getId())
+          .withUpdateExpression(pendingReason != null ? "SET #status.#pendingReason = :reason" : "REMOVE #status.#pendingReason")
+          .withConditionExpression("#state = :pending")
+          .withNameMap(Map.of("#status", "status", "#pendingReason", "pendingReason", "#state", "state"))
+          .withValueMap(valueMap));
       return null;
     });
   }

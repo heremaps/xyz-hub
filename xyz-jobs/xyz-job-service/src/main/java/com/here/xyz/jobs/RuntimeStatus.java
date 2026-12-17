@@ -29,6 +29,8 @@ public class RuntimeStatus extends RuntimeInfo<RuntimeStatus> {
   private int succeededSteps;
   @JsonView({Public.class, Static.class})
   private long estimatedStartTime = -1;
+  @JsonView({Public.class, Static.class})
+  private PendingReason pendingReason;
 
   /**
    * The desired action can be set by the user to define the intent of executing some action on the status of
@@ -88,6 +90,27 @@ public class RuntimeStatus extends RuntimeInfo<RuntimeStatus> {
 
   public RuntimeStatus withEstimatedStartTime(long estimatedStartTime) {
     setEstimatedStartTime(estimatedStartTime);
+    return this;
+  }
+
+  /**
+   * Tells why the job is still PENDING. It is written by the scheduler only when it changes, without touching the status' update time.
+   *
+   * @return The reason, or null if the job is not PENDING or no reason was recorded
+   */
+  public PendingReason getPendingReason() {
+    if (getState() != PENDING)
+      return null;
+    return pendingReason;
+  }
+
+  //NOTE: Does not call touch(), because the scheduler only re-checks PENDING jobs whose status was not updated for some time
+  public void setPendingReason(PendingReason pendingReason) {
+    this.pendingReason = pendingReason;
+  }
+
+  public RuntimeStatus withPendingReason(PendingReason pendingReason) {
+    setPendingReason(pendingReason);
     return this;
   }
 

@@ -131,7 +131,7 @@ public class FeatureQueryApi extends SpaceBasedApi {
               }))
           .compose(connector -> {
             RpcClient.getInstanceFor(connector)
-                .execute(marker, statisticsEvent, promise);
+                .execute(marker, statisticsEvent, ar -> promise.handle(ar));
             return Future.succeededFuture();
           })
           .onFailure(t -> promise.fail(t));

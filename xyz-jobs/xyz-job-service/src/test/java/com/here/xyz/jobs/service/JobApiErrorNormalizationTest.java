@@ -20,6 +20,7 @@
 package com.here.xyz.jobs.service;
 
 import static io.netty.handler.codec.http.HttpResponseStatus.BAD_REQUEST;
+import static io.netty.handler.codec.http.HttpResponseStatus.FORBIDDEN;
 import static io.netty.handler.codec.http.HttpResponseStatus.PRECONDITION_FAILED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -28,6 +29,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 
 import com.here.xyz.jobs.steps.JobCompiler.CompilationError;
 import com.here.xyz.jobs.steps.inputs.InputsFromS3.BucketAccessDeniedException;
+import com.here.xyz.jobs.steps.inputs.InputsFromS3.IncompleteLocationException;
+import com.here.xyz.jobs.steps.inputs.InputsFromS3.ReservedBucketException;
 import com.here.xyz.util.service.BaseHttpServerVerticle.ValidationException;
 import com.here.xyz.util.service.HttpException;
 import com.here.xyz.util.service.aws.s3.S3Uri;
@@ -107,6 +110,50 @@ class JobApiErrorNormalizationTest {
     DetailedHttpException detailed = assertInstanceOf(DetailedHttpException.class, normalized);
     assertEquals(PRECONDITION_FAILED.code(), detailed.status.code());
     assertEquals("E319011", detailed.errorDefinition.getCode());
+    assertEquals("job-inline-input", detailed.errorDetails.get("jobId"));
+  }
+
+  @Test
+  void mapsReservedBucketDuringInputRegistrationToForbidden() {
+    Throwable normalized = api.normalizeInputRegistrationError(new ReservedBucketException("jobs-bucket"), "job-input");
+
+    DetailedHttpException detailed = assertInstanceOf(DetailedHttpException.class, normalized);
+    assertEquals(FORBIDDEN.code(), detailed.status.code());
+    assertEquals("E319014", detailed.errorDefinition.getCode());
+    assertEquals(Map.of("jobId", "job-input"), detailed.errorDetails);
+  }
+
+  @Test
+  void mapsWrappedReservedBucketDuringJobCreationToForbidden() {
+    Throwable error = new RuntimeException(new ReservedBucketException("jobs-bucket"));
+
+    Throwable normalized = api.normalizeJobCreationError(error, "job-inline-input");
+
+    DetailedHttpException detailed = assertInstanceOf(DetailedHttpException.class, normalized);
+    assertEquals(FORBIDDEN.code(), detailed.status.code());
+    assertEquals("E319014", detailed.errorDefinition.getCode());
+    assertEquals("job-inline-input", detailed.errorDetails.get("jobId"));
+  }
+
+  @Test
+  void mapsIncompleteLocationDuringInputRegistrationToBadRequest() {
+    Throwable normalized = api.normalizeInputRegistrationError(new IncompleteLocationException(), "job-input");
+
+    DetailedHttpException detailed = assertInstanceOf(DetailedHttpException.class, normalized);
+    assertEquals(BAD_REQUEST.code(), detailed.status.code());
+    assertEquals("E319013", detailed.errorDefinition.getCode());
+    assertEquals(Map.of("jobId", "job-input"), detailed.errorDetails);
+  }
+
+  @Test
+  void mapsWrappedIncompleteLocationDuringJobCreationToBadRequest() {
+    Throwable error = new RuntimeException(new IncompleteLocationException());
+
+    Throwable normalized = api.normalizeJobCreationError(error, "job-inline-input");
+
+    DetailedHttpException detailed = assertInstanceOf(DetailedHttpException.class, normalized);
+    assertEquals(BAD_REQUEST.code(), detailed.status.code());
+    assertEquals("E319013", detailed.errorDefinition.getCode());
     assertEquals("job-inline-input", detailed.errorDetails.get("jobId"));
   }
 

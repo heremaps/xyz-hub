@@ -48,6 +48,7 @@ public class XyzSpaceTableHelper {
   public static final String REFERENCES_PROPERTY_KEY = "references";
   public static final long HEAD_TABLE_PARTION_COUNT = 10;
   public static final long PARTITION_SIZE = 100_000;
+  public static final String HISTORY_PARTITION_LOCK_TIMEOUT = "200ms";
 
   public static List<SQLQuery> buildCreateSpaceTableQueriesForTests(String schema, String table) {
     //In test`s we spaceId is always the same as table name
@@ -169,6 +170,45 @@ public class XyzSpaceTableHelper {
 
   public static SQLQuery buildCreateHistoryPartitionQuery(String schema, String rootTable, long partitionNo, boolean useSelect) {
     return new SQLQuery((useSelect ? "SELECT" : "PERFORM") + " xyz_create_history_partition('" + schema + "', '" + rootTable + "', " + partitionNo + ", " + PARTITION_SIZE + ")");
+  }
+
+  /**
+   * Creates the history partition with the specified number, waiting at most {@code lockTimeout} for the lock it needs.
+   * <p>
+   * Creating a partition needs an ACCESS EXCLUSIVE lock on the root table. A long-running reader of the table blocks it, and every
+   * later query of the table queues behind the waiting DDL. The lock_timeout bounds that wait. It is set local to the transaction
+   * and restored to its previous value after the creation, so the rest of the transaction is not limited by it.
+   * </p>
+   * <p>
+   * Only a spare partition, i.e., one for versions that are not written yet, may be skipped on a lock timeout
+   * ({@code tolerateLockTimeout}). The history write moves the old row of a feature into the partition of the new version, so the
+   * partition of the version being written has to exist. For that one the error (SQLState 55P03) is propagated.
+   * </p>
+   * <p>
+   * The query is a single DO block, so that it works in a batch and in autocommit mode. DO blocks take no bind parameters, so the
+   * literals are escaped here.
+   * </p>
+   */
+  public static SQLQuery buildCreateHistoryPartitionQuery(String schema, String rootTable, long partitionNo, String lockTimeout,
+      boolean tolerateLockTimeout) {
+    String creation = "PERFORM xyz_create_history_partition('" + escapeLiteral(schema) + "', '" + escapeLiteral(rootTable) + "', "
+        + partitionNo + ", " + PARTITION_SIZE + ");";
+    if (tolerateLockTimeout)
+      creation = "BEGIN\n    " + creation + "\n  EXCEPTION WHEN lock_not_available THEN\n"
+          + "    RAISE WARNING 'Could not create the spare history partition % of %.%: %', " + partitionNo + ", '"
+          + escapeLiteral(schema) + "', '" + escapeLiteral(rootTable) + "', SQLERRM;\n  END;";
+    return new SQLQuery("DO $partition$\n"
+        + "DECLARE\n"
+        + "  previous_lock_timeout TEXT := current_setting('lock_timeout');\n"
+        + "BEGIN\n"
+        + "  PERFORM set_config('lock_timeout', '" + escapeLiteral(lockTimeout) + "', true);\n"
+        + "  " + creation + "\n"
+        + "  PERFORM set_config('lock_timeout', previous_lock_timeout, true);\n"
+        + "END $partition$");
+  }
+
+  private static String escapeLiteral(String value) {
+    return value.replace("'", "''");
   }
 
   public static SQLQuery createConnectorSchema(String schema) {

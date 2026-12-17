@@ -20,6 +20,7 @@
 package com.here.xyz.jobs.steps.impl.transport;
 
 import com.fasterxml.jackson.annotation.JsonView;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.execution.SyncLambdaStep;
 import com.here.xyz.jobs.steps.inputs.Input;
 import com.here.xyz.jobs.steps.inputs.UploadUrl;
@@ -437,6 +438,12 @@ public class CompressFiles extends SyncLambdaStep<CompressFiles> {
       return null;
     }
     return String.join("/", java.util.Arrays.copyOfRange(parts, unwrapFolderLevel, parts.length));
+  }
+
+  @Override
+  public List<Claim> declareClaims() {
+    //Works on files only, it claims no space
+    return List.of();
   }
 
   @Override

@@ -1094,6 +1094,33 @@ components:
           description: A timestamp in milliseconds of when the job most probably will start, while it waits for free execution resources. The value is -1 if there is no estimation.
           type: "integer"
           format: "int64"
+        pendingReason:
+          description: Why the job is still PENDING. Only present while the job is PENDING.
+          type: "object"
+          properties:
+            kind:
+              description: |-
+                The kind of the reason:
+                * `RUNNING_CONFLICT`: A running job uses a resource of the job in a conflicting way.
+                * `OLDER_PENDING`: An older pending job uses a resource of the job in a conflicting way and starts first.
+                * `VIRTUAL_UNITS`: An execution resource has not enough free capacity.
+                * `POLICY`: A running job matches an execution policy of the job.
+                * `PAUSED`: The scheduling of jobs is paused.
+              type: "string"
+              enum:
+                - RUNNING_CONFLICT
+                - OLDER_PENDING
+                - VIRTUAL_UNITS
+                - POLICY
+                - PAUSED
+            resource:
+              description: >-
+                The resource the job waits for, if the reason concerns one resource. For `VIRTUAL_UNITS` it is always
+                `EXECUTION_RESOURCE`, which does not name the execution resource.
+              type: "string"
+            otherBlockers:
+              description: The number of further jobs that block the job, besides the oldest one.
+              type: "integer"
         estimatedEndTime:
           description: A timestamp in milliseconds of when the job most probably will complete its execution. This is a rough estimation and the actual value could differ.
           type: "integer"

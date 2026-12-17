@@ -28,6 +28,7 @@ import com.fasterxml.jackson.databind.JsonMappingException;
 import com.here.xyz.Payload;
 import com.here.xyz.Typed;
 import com.here.xyz.XyzSerializable;
+import com.here.xyz.connectors.snapstart.SnapStart;
 import com.here.xyz.events.BinaryEvent;
 import com.here.xyz.events.Event;
 import com.here.xyz.events.RelocatedEvent;
@@ -81,6 +82,11 @@ public abstract class EntryConnectorHandler extends AbstractConnectorHandler imp
    */
   @SuppressWarnings("WeakerAccess")
   private static final int GZIP_THRESHOLD_SIZE = RELOCATION_THRESHOLD_SIZE - 1024 * 1024; // 5MB
+
+  static {
+    //Lambda loads the handler class, a subclass, while it initializes the function. Outside Lambda nothing is registered.
+    SnapStart.registerPriming();
+  }
 
   /**
    * The entry point for processing an event.

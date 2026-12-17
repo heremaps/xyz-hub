@@ -210,23 +210,22 @@ public class RpcClient {
 
   private void relocateAsync(Marker marker, byte[] bytes, Handler<AsyncResult<byte[]>> callback) {
     logger.info(marker, "Relocating event. Total event byte size: {}", bytes.length);
-    Core.vertx.executeBlocking(
-        future -> {
+    Core.vertx.<byte[]>executeBlocking(
+        () -> {
           try {
-            future.complete(relocationClient.relocate(marker.getName(), Payload.compress(bytes)));
+            return relocationClient.relocate(marker.getName(), Payload.compress(bytes));
           }
           catch (Exception e) {
             logger.error("An error occurred when trying to relocate the event.", e);
-            future.fail(new HttpException(BAD_GATEWAY, "Unable to relocate event.", e));
+            throw new HttpException(BAD_GATEWAY, "Unable to relocate event.", e);
           }
-        },
-        ar -> {
+        }, true)
+        .onComplete(ar -> {
           if (ar.failed())
             callback.handle(Future.failedFuture(ar.cause()));
           else
             callback.handle(Future.succeededFuture((byte[]) ar.result()));
-        }
-    );
+        });
   }
 
   /**
@@ -573,26 +572,25 @@ public class RpcClient {
   }
 
   private void processRelocatedEventAsync(RelocatedEvent relocatedEvent, Handler<AsyncResult<byte[]>> callback) {
-    Core.vertx.executeBlocking(
-        future -> {
+    Core.vertx.<byte[]>executeBlocking(
+        () -> {
           try {
             InputStream input = relocationClient.processRelocatedEvent(relocatedEvent, getConnector().getRemoteFunction().getRegion());
-            future.complete(ByteStreams.toByteArray(input));
+            return ByteStreams.toByteArray(input);
           }
           catch (Exception e) {
             logger.error("An error occurred when processing a relocated response.", e);
-            future.fail(new HttpException(BAD_GATEWAY, "Unable to load the relocated event.", e));
+            throw new HttpException(BAD_GATEWAY, "Unable to load the relocated event.", e);
           }
-        },
-        ar -> {
+        }, true)
+        .onComplete(ar -> {
           if (ar.failed()) {
             callback.handle(Future.failedFuture(ar.cause()));
           }
           else {
             callback.handle(Future.succeededFuture((byte[]) ar.result()));
           }
-        }
-    );
+        });
   }
 
   /**

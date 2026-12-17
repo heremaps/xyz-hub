@@ -117,9 +117,13 @@ public class SpaceCopy implements JobCompilationInterceptor {
       targetStatistics = hubWebClient().loadSpaceStatistics(targetSpaceId, targetContext);
 
 
+      //One max version H of the target for the whole chain, so that the merged claim on the target uses the same H
+      Long targetMaxVersion = targetStatistics.getMaxVersion() != null ? targetStatistics.getMaxVersion().getValue() : null;
       GetNextSpaceVersion nextSpaceVersion = (GetNextSpaceVersion) new GetNextSpaceVersion()
           .withSpaceId(targetSpaceId)
           .withJobId(jobId);
+      if (targetMaxVersion != null)
+        nextSpaceVersion.withMaxSpaceVersion(targetMaxVersion);
 
       CompilationStepGraph startGraph = new CompilationStepGraph();
       startGraph.addExecution(nextSpaceVersion);
@@ -148,6 +152,8 @@ public class SpaceCopy implements JobCompilationInterceptor {
             .withJobId(jobId)
             .withInputSets(List.of(new InputSet(nextSpaceVersion.getOutputSet(VERSION))));
 
+        if (targetMaxVersion != null)
+          copySpaceStep.withTargetMaxSpaceVersion(targetMaxVersion);
         copyGraph.addExecution(copySpaceStep).withParallel(true);
       }
 
@@ -168,6 +174,8 @@ public class SpaceCopy implements JobCompilationInterceptor {
           .withOutputMetadata(outputMetadata)
           .withInputSets(List.of(new InputSet(nextSpaceVersion.getOutputSet(VERSION))))
           .withSkipCounts( sourceFeatureCount >= SKIPCOUNT_THRESHOLD );
+      if (targetMaxVersion != null)
+        postCopySpace.withMaxSpaceVersion(targetMaxVersion);
 
       startGraph.addExecution(postCopySpace);
 

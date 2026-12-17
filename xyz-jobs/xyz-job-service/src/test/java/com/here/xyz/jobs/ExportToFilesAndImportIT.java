@@ -101,7 +101,8 @@ public class ExportToFilesAndImportIT extends JobTest {
     checkSucceededJob(job);
 
     List<Map> outputs = getJobOutputs(job.getId());
-    Assertions.assertEquals(5, outputs.size());
+    //Including the counts of the import (WrittenFeatureCounts, SYSTEM visibility)
+    Assertions.assertEquals(6, outputs.size());
     outputs.stream().filter(o -> o instanceof FeatureStatistics).forEach(o ->
       Assertions.assertEquals(30, o.get("featureCount")
     ));
@@ -126,7 +127,8 @@ public class ExportToFilesAndImportIT extends JobTest {
     checkSucceededJob(job);
 
     List<Map> outputs = getJobOutputs(job.getId());
-    Assertions.assertEquals(5, outputs.size());
+    //Including the counts of the import (WrittenFeatureCounts, SYSTEM visibility)
+    Assertions.assertEquals(6, outputs.size());
     outputs.stream().filter(o -> o instanceof FeatureStatistics).forEach(o ->
             Assertions.assertEquals(20, o.get("featureCount")
     ));
@@ -153,7 +155,8 @@ public class ExportToFilesAndImportIT extends JobTest {
     checkSucceededJob(job);
 
     List<Map> outputs = getJobOutputs(job.getId());
-    Assertions.assertEquals(5, outputs.size());
+    //Including the counts of the import (WrittenFeatureCounts, SYSTEM visibility)
+    Assertions.assertEquals(6, outputs.size());
     // Only the features up to the tagged version should be exported
     outputs.stream().filter(o -> o instanceof FeatureStatistics).forEach(o ->
             Assertions.assertEquals(15, o.get("featureCount")
@@ -176,7 +179,8 @@ public class ExportToFilesAndImportIT extends JobTest {
     checkSucceededJob(job);
 
     List<Map> outputs = getJobOutputs(job.getId());
-    Assertions.assertEquals(4, outputs.size());
+    //Including the counts of the import, which are all 0 (WrittenFeatureCounts, SYSTEM visibility)
+    Assertions.assertEquals(5, outputs.size());
     outputs.stream().filter(o -> o instanceof FeatureStatistics).forEach(o ->
       Assertions.assertEquals(0, o.get("featureCount")
     ));

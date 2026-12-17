@@ -238,7 +238,7 @@ public class BaseHttpServerVerticle extends AbstractVerticle {
     if (BaseConfig.instance.USE_AUTHOR_FROM_HEADER)
       allowedHeaders.add(AUTHOR_HEADER);
 
-    CorsHandler cors = CorsHandler.create(".*").allowCredentials(true);
+    CorsHandler cors = CorsHandler.create().addOriginWithRegex(".*").allowCredentials(true);
     allowMethods.forEach(cors::allowedMethod);
     allowedHeaders.stream().map(String::valueOf).forEach(cors::allowedHeader);
     exposeHeaders.stream().map(String::valueOf).forEach(cors::exposedHeader);
@@ -277,7 +277,7 @@ public class BaseHttpServerVerticle extends AbstractVerticle {
 
     vertx.createHttpServer(serverOptions)
         .requestHandler(router)
-        .listen(port, result -> {
+        .listen(port).onComplete(result -> {
           if (result.succeeded()) {
             logger.info("HTTP Server started on port {}", port);
             promise.complete();
@@ -331,7 +331,7 @@ public class BaseHttpServerVerticle extends AbstractVerticle {
         }
         if (t instanceof BodyProcessorException) {
           sendErrorResponse(context, new HttpException(BAD_REQUEST, "Failed to parse body."));
-          Buffer bodyBuffer = context.getBody();
+          Buffer bodyBuffer = context.body().buffer();
           String body = null;
           if (bodyBuffer != null) {
             String bodyString = bodyBuffer.toString();
@@ -402,9 +402,8 @@ public class BaseHttpServerVerticle extends AbstractVerticle {
     final String customStreamInfoKey = getCustomStreamInfoKey();
 
     return context -> {
-      if (context.request().getHeader(STREAM_ID) == null) {
-        context.request().headers().add(STREAM_ID, randomAlphaNumeric(10));
-      }
+      String streamId = LogUtil.sanitizeStreamId(context.request().getHeader(STREAM_ID));
+      context.request().headers().set(STREAM_ID, streamId != null ? streamId : randomAlphaNumeric(10));
 
       //Log the request information.
       LogUtil.addRequestInfo(context);

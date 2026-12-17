@@ -20,6 +20,7 @@
 package com.here.xyz.iceberg;
 
 import static com.here.xyz.models.hub.IcebergLocation.LIMIT_RESPONSE_BYTES;
+import static com.here.xyz.responses.XyzError.EXCEPTION;
 import static com.here.xyz.responses.XyzError.NOT_IMPLEMENTED;
 
 import com.here.xyz.iceberg.IcebergTables.SnapshotFiles;
@@ -38,6 +39,7 @@ import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.data.DeleteFilter;
+import org.apache.iceberg.data.DeleteLoader;
 import org.apache.iceberg.data.GenericDeleteFilter;
 import org.apache.iceberg.data.IdentityPartitionConverters;
 import org.apache.iceberg.data.Record;
@@ -80,6 +82,11 @@ import org.locationtech.jts.io.WKBReader;
  * <p>
  * A spatial read which is not paged uses the two-step page-index reader {@link TwoStepScan} if {@link #withTwoStepReads(boolean)}
  * is set. It returns the same features in the same order, but reads only the pages of the matching rows.
+ * <p>
+ * In a composite table (see {@link IcebergTables#depth}), a row whose {@code iml_depth} is below the table's depth is a feature the
+ * composite inherits. As the Hub's Postgres reads of a composite space, the scan returns such a feature with the version 0 (see
+ * {@link #addFeature(String, int, String)}). The row-group reader reads {@code iml_depth} of each row; the two-step reader takes it
+ * from the bounds of a file whose rows all have the same depth.
  */
 final class FeatureScan {
 
@@ -87,6 +94,7 @@ final class FeatureScan {
   static final String BBOX = "bbox";
   static final String GEOMETRY = "geometry";
   static final String FEATURE_JSON = "feature_json";
+  static final String IML_DEPTH = "iml_depth";
   private static final List<String> PROJECTED_COLUMNS = List.of(ID, "bbox.xmin", "bbox.ymin", "bbox.xmax", "bbox.ymax", GEOMETRY,
       FEATURE_JSON);
   private static final String ROW_POSITION = MetadataColumns.ROW_POSITION.name();
@@ -221,7 +229,7 @@ final class FeatureScan {
           if (next != null)
             return result(next);
         }
-        else if (scanFile(task, projection, filter, wkbReader))
+        else if (scanFile(task, dataFile(task, budget), projection, filter, wkbReader))
           return result(null);
       }
       if (twoStep)
@@ -272,10 +280,12 @@ final class FeatureScan {
   /**
    * Reads a whole file task with the row-group reader, for the tasks which {@link TwoStepScan} cannot read.
    *
+   * @param file The data file if it is in memory already (its reads do not count against the budget), or null to read it from
+   *     storage
    * @return true if the limit was reached
    */
-  boolean scanTask(FileScanTask task) throws IOException {
-    return scanFile(task, projection, filter, wkbReader);
+  boolean scanTask(FileScanTask task, InputFile file) throws IOException {
+    return scanFile(task, file != null ? file : dataFile(task, budget), projection, filter, wkbReader);
   }
 
   /**
@@ -285,10 +295,16 @@ final class FeatureScan {
     return limit - matched;
   }
 
-  private List<String> projectedColumns() {
+  /**
+   * The columns which the row-group reader reads: those of every read, the filter columns and, in a composite table,
+   * {@code iml_depth}
+   */
+  List<String> projectedColumns() {
     List<String> columns = new ArrayList<>(PROJECTED_COLUMNS);
     if (filters != null)
       filters.forEach(allOf -> allOf.forEach(filter -> columns.add(filter.column())));
+    if (files.depth() > 0)
+      columns.add(IML_DEPTH);
     return List.copyOf(new LinkedHashSet<>(columns));
   }
 
@@ -297,12 +313,13 @@ final class FeatureScan {
    *
    * @return true if the limit was reached
    */
-  private boolean scanFile(FileScanTask task, Schema projection, Expression filter, WKBReader wkbReader) throws IOException {
-    DeleteFilter<Record> deletes = new CountingDeleteFilter(files.table().io(), task, files.schema(), projection, budget);
-    try (CloseableIterable<Record> records = open(task, dataFile(task, budget), deletes, filter, task.start(), task.length())) {
+  private boolean scanFile(FileScanTask task, InputFile dataFile, Schema projection, Expression filter, WKBReader wkbReader)
+      throws IOException {
+    DeleteFilter<Record> deletes = new CountingDeleteFilter(tables, files.table().io(), task, files.schema(), projection, budget);
+    try (CloseableIterable<Record> records = open(task, dataFile, deletes, filter, task.start(), task.length())) {
       for (Record record : records) {
         countRow();
-        if (matches(record, wkbReader) && add(record))
+        if (matches(record, wkbReader) && add(record, task))
           return true;
       }
     }
@@ -341,7 +358,7 @@ final class FeatureScan {
         budget.allow(bytes);
       }
       if (deletes == null)
-        deletes = new CountingDeleteFilter(files.table().io(), task, files.schema(), projection, budget);
+        deletes = new CountingDeleteFilter(tables, files.table().io(), task, files.schema(), projection, budget);
       stats.rowGroupsRead++;
       try (CloseableIterable<Record> records = open(task, dataFile, deletes, filter, rowGroup.start(), rowGroup.length())) {
         for (Record record : records) {
@@ -349,7 +366,7 @@ final class FeatureScan {
           long row = (Long) record.getField(ROW_POSITION) - rowGroup.firstRow();
           if (row < offset || !matches(record, wkbReader))
             continue;
-          if (add(record))
+          if (add(record, task))
             return row + 1 < rowGroup.rowCount() ? new Position(fileIndex, rowGroup.index(), row + 1)
                 : new Position(fileIndex, rowGroup.index() + 1, 0);
         }
@@ -368,9 +385,54 @@ final class FeatureScan {
    *
    * @return true if the limit was reached
    */
-  private boolean add(Record record) {
+  private boolean add(Record record, FileScanTask task) {
     Object json = record.getField(FEATURE_JSON);
-    return json != null && addFeature(json.toString());
+    if (json == null)
+      return false;
+    int rowDepth = 0;
+    if (files.depth() > 0) {
+      if (!(record.getField(IML_DEPTH) instanceof Integer depth))
+        throw invalid("Row " + record.getField(ID) + " without " + IML_DEPTH + " in " + task.file().location());
+      rowDepth = depth;
+    }
+    return addFeature(json.toString(), rowDepth, task.file().location());
+  }
+
+  /**
+   * Adds the feature JSON of a matching row of the depth to the response. A row of a lower depth than the table's is a feature the
+   * composite inherits: its version is set to 0 (see {@link FeatureVersion#zeroed(String)}).
+   *
+   * @param rowDepth The {@code iml_depth} of the row (0 in a base table)
+   * @param location The data file of the row
+   * @return true if the limit was reached
+   * @throws ScanException with EXCEPTION if the depth of the row is outside 0 and the table's depth, or the feature JSON of an
+   *     inherited feature is malformed
+   */
+  boolean addFeature(String feature, int rowDepth, String location) {
+    int depth = files.depth();
+    if (rowDepth == depth)
+      return addFeature(feature);
+    if (rowDepth > depth || rowDepth < 0)
+      throw invalid("Row with " + IML_DEPTH + " " + rowDepth + " outside the depths 0 to " + depth + " of the table in " + location);
+    long start = System.nanoTime();
+    String patched;
+    try {
+      patched = FeatureVersion.zeroed(feature);
+    }
+    catch (IllegalArgumentException e) {
+      throw invalid("Malformed feature_json of a row in " + location + ": " + e.getMessage());
+    }
+    finally {
+      stats.patchNanos += System.nanoTime() - start;
+    }
+    stats.rowsInherited++;
+    if (patched == feature)
+      stats.versionsNotPatched++;
+    return addFeature(patched);
+  }
+
+  private static ScanException invalid(String message) {
+    return new ScanException(EXCEPTION, message);
   }
 
   /**
@@ -383,7 +445,7 @@ final class FeatureScan {
    * @throws ScanException with PAYLOAD_TO_LARGE, without {@link com.here.xyz.models.hub.IcebergLocation#ERROR_DETAIL_COMPLETE}, at
    *     the first feature over the response limit of a scan which does not count the matches
    */
-  boolean addFeature(String feature) {
+  private boolean addFeature(String feature) {
     matched++;
     stats.rowsMatched++;
     if (!tooLarge) {
@@ -460,7 +522,11 @@ final class FeatureScan {
   }
 
   static ParquetMetadata footer(InputFile file) {
-    try (ParquetFileReader reader = ParquetFileReader.open(new ParquetInputFile(file))) {
+    return footer(new ParquetInputFile(file));
+  }
+
+  static ParquetMetadata footer(org.apache.parquet.io.InputFile file) {
+    try (ParquetFileReader reader = ParquetFileReader.open(file)) {
       return reader.getFooter();
     }
     catch (IOException e) {
@@ -617,6 +683,31 @@ final class FeatureScan {
      * The bytes of page indexes which were read (not cached)
      */
     long pageIndexBytes;
+    /**
+     * The data files which the two-step reader read whole, with one range read
+     */
+    int wholeFiles;
+    /**
+     * The file tasks of the two-step reader whose position deletes were read from storage (not cached)
+     */
+    int deleteReads;
+    /**
+     * The matching rows of a composite table with a lower {@code iml_depth} than the table's, the features it inherits
+     */
+    long rowsInherited;
+    /**
+     * The files of a composite table which the two-step reader left to the row-group reader, because the bounds of their
+     * {@code iml_depth} differ or are missing
+     */
+    int mixedFiles;
+    /**
+     * The inherited features without the object {@code properties.@ns:com:here:xyz}, which are returned unchanged
+     */
+    long versionsNotPatched;
+    /**
+     * The elapsed time in {@link FeatureVersion#zeroed(String)}, not CPU time
+     */
+    long patchNanos;
   }
 
   /**
@@ -647,17 +738,26 @@ final class FeatureScan {
   }
 
   /**
-   * Iceberg's delete filter for generic records, reading the delete files through the byte counter.
+   * Iceberg's delete filter for generic records, reading the delete files through the byte counter and the deletion vectors through
+   * the cache of {@link IcebergTables}.
    */
   private static final class CountingDeleteFilter extends GenericDeleteFilter {
 
+    private final IcebergTables tables;
     private final FileIO io;
     private final ReadBudget budget;
 
-    private CountingDeleteFilter(FileIO io, FileScanTask task, Schema tableSchema, Schema requestedSchema, ReadBudget budget) {
+    private CountingDeleteFilter(IcebergTables tables, FileIO io, FileScanTask task, Schema tableSchema, Schema requestedSchema,
+        ReadBudget budget) {
       super(io, task, tableSchema, requestedSchema);
+      this.tables = tables;
       this.io = io;
       this.budget = budget;
+    }
+
+    @Override
+    protected DeleteLoader newDeleteLoader() {
+      return tables.deleteLoader(this::loadInputFile);
     }
 
     @Override

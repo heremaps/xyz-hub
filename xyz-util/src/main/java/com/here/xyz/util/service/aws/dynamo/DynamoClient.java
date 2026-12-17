@@ -183,14 +183,7 @@ public class DynamoClient {
   }
 
   public Future<List<Map<String, AttributeValue>>> executeStatement(ExecuteStatementRequest request) {
-    return DynamoClient.dynamoWorkers.executeBlocking(future -> {
-      try {
-        future.complete(executeStatementSync(request));
-      }
-      catch (Exception e) {
-        future.fail(e);
-      }
-    });
+    return DynamoClient.dynamoWorkers.executeBlocking(() -> executeStatementSync(request), true);
   }
 
   public List<Map<String, AttributeValue>> executeStatementSync(ExecuteStatementRequest request) {
@@ -210,15 +203,7 @@ public class DynamoClient {
   }
 
   public <R> Future<R> executeQueryAsync(ThrowingSupplier<R> commandExecution) {
-    return DynamoClient.dynamoWorkers.executeBlocking(
-        promise -> {
-          try {
-            promise.complete(commandExecution.supply());
-          }
-          catch (Exception e) {
-            promise.fail(e);
-          }
-        });
+    return DynamoClient.dynamoWorkers.executeBlocking(commandExecution::supply, true);
   }
 
   private GlobalSecondaryIndex createGSI(IndexDefinition indexDefinition) {

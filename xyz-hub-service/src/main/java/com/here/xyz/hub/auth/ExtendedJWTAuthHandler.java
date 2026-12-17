@@ -25,9 +25,7 @@ import com.here.xyz.hub.Service;
 import com.here.xyz.hub.rest.ApiParam.Query;
 import com.here.xyz.util.Compression;
 import com.here.xyz.util.service.logging.LogUtil;
-import io.vertx.core.AsyncResult;
 import io.vertx.core.Future;
-import io.vertx.core.Handler;
 import io.vertx.core.http.HttpHeaders;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.auth.User;
@@ -71,7 +69,7 @@ public class ExtendedJWTAuthHandler extends JWTAuthHandlerImpl {
   }
 
   @Override
-  public void authenticate(RoutingContext context, Handler<AsyncResult<User>> handler) {
+  public Future<User> authenticate(RoutingContext context) {
     String jwt = getFromAuthHeader(context.request().headers().get(HttpHeaders.AUTHORIZATION));
 
     // Try to get the token from the query parameter
@@ -86,8 +84,7 @@ public class ExtendedJWTAuthHandler extends JWTAuthHandlerImpl {
     // If anonymous access is allowed, use the default anonymous JWT token
     if (ALLOW_ANONYMOUS_ACCESS && jwt == null) {
       User user = User.create(ANONYMOUS_JWT);
-      handler.handle(Future.succeededFuture(user));
-      return;
+      return Future.succeededFuture(user);
 //      jwt = ANONYMOUS_JWT_RAW;
     }
 
@@ -104,8 +101,7 @@ public class ExtendedJWTAuthHandler extends JWTAuthHandlerImpl {
         //A malformed token is a client error, so it must be reported as 401 rather than as an internal server error.
         //NOTE: The raw token must not be logged, as it is a credential.
         logger.warn(LogUtil.getMarker(context), "JWT Base64 decoding or decompression failed.", e);
-        handler.handle(Future.failedFuture(new HttpException(401, "Wrong auth credentials format.", e)));
-        return;
+        return Future.failedFuture(new HttpException(401, "Wrong auth credentials format.", e));
       }
     }
 
@@ -113,15 +109,12 @@ public class ExtendedJWTAuthHandler extends JWTAuthHandlerImpl {
       context.request().headers().set(HttpHeaders.AUTHORIZATION, "Bearer " + jwt);
     }
 
-    super.authenticate(context, authn -> {
-      if (authn.failed()) {
-        handler.handle(Future.failedFuture(new HttpException(401, authn.cause())));
-      }
-      else {
-        authn.result().principal().put("jwt", context.remove(RAW_TOKEN));
-        handler.handle(authn);
-      }
-    });
+    return super.authenticate(context)
+        .recover(err -> Future.failedFuture(new HttpException(401, err)))
+        .map(user -> {
+          user.principal().put("jwt", context.remove(RAW_TOKEN));
+          return user;
+        });
   }
 
   private String getFromAuthHeader(String authHeader) {

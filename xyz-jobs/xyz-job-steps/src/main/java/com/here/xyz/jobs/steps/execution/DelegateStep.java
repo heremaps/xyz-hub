@@ -27,6 +27,7 @@ import com.fasterxml.jackson.annotation.JsonView;
 import com.here.xyz.jobs.RuntimeInfo;
 import com.here.xyz.jobs.steps.Step;
 import com.here.xyz.jobs.steps.StepExecution;
+import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.resources.Load;
 import com.here.xyz.util.service.BaseHttpServerVerticle.ValidationException;
 import java.util.List;
@@ -109,6 +110,12 @@ public class DelegateStep extends Step<DelegateStep> {
     if (status.getState() != SUCCEEDED)
       status.setState(SUCCEEDED);
     return status;
+  }
+
+  @Override
+  public List<Claim> declareClaims() {
+    //Reuses the outputs of a step of another job and accesses no resource itself
+    return List.of();
   }
 
   @Override

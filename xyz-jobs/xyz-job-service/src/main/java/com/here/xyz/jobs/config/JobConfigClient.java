@@ -23,7 +23,9 @@ import static com.here.xyz.jobs.RuntimeInfo.State.FAILED;
 
 import com.amazonaws.services.dynamodbv2.model.ConditionalCheckFailedException;
 import com.here.xyz.jobs.Job;
+import com.here.xyz.jobs.PendingReason;
 import com.here.xyz.jobs.RuntimeInfo.State;
+import com.here.xyz.jobs.RuntimeStatus;
 import com.here.xyz.jobs.service.JobService;
 import com.here.xyz.jobs.steps.Step;
 import com.here.xyz.util.di.ImplementationProvider;
@@ -168,6 +170,18 @@ public abstract class JobConfigClient implements Initializable {
    *  (see {@link #isStateConflict(Throwable)})
    */
   public abstract Future<Void> updateStatus(Job job, State expectedPreviousState);
+
+  /**
+   * Updates only the pending reason in the status of the specified job ({@link RuntimeStatus#getPendingReason()}).
+   * The update is conditional on the job's stored state being PENDING. It does not change the status' update time
+   * ({@link RuntimeStatus#getUpdatedAt()}), nor any other part of the job.
+   *
+   * @param job The job of which to update the pending reason
+   * @param pendingReason The new pending reason, or null to remove it
+   * @return A future which succeeds if the update was performed and fails if there was an error or the stored state of the job was
+   *  not PENDING (see {@link #isStateConflict(Throwable)})
+   */
+  public abstract Future<Void> updatePendingReason(Job job, PendingReason pendingReason);
 
   /**
    * Updates only one step of the specified job without overwriting the whole job configuration.

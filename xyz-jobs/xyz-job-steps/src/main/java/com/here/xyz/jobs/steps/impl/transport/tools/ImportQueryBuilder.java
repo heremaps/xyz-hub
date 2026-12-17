@@ -24,7 +24,10 @@ import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.ImportInput;
 import com.here.xyz.models.hub.Space;
 import com.here.xyz.util.db.SQLQuery;
 
+import com.here.xyz.util.db.pg.FeatureWriterQueryBuilder.FeatureWriterQueryContextBuilder;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.DEFAULT;
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.SUPER;
@@ -67,6 +70,35 @@ public class ImportQueryBuilder extends TaskedSpaceBasedQueryBuilder {
         """);
   }
 
+  /**
+   * Sums up the {@code written} of the batches. A batch is counted once, as {@link #buildTaskOutputUpdateCondition()} rejects
+   * duplicate updates. store_committed_output() in transport.sql sums up the committed output the same way.
+   */
+  @Override
+  protected SQLQuery buildTaskOutputMergeExpression() {
+    return new SQLQuery("""
+        (${{defaultMerge}}) || CASE
+          WHEN (#{taskUpdate}::JSONB) #> '{taskOutput,written}' IS NULL THEN '{}'::JSONB
+          ELSE jsonb_build_object('written', jsonb_build_object(
+            'inserted', COALESCE((task_output #>> '{taskOutput,written,inserted}')::BIGINT, 0)
+                      + COALESCE(((#{taskUpdate}::JSONB) #>> '{taskOutput,written,inserted}')::BIGINT, 0),
+            'updated', COALESCE((task_output #>> '{taskOutput,written,updated}')::BIGINT, 0)
+                      + COALESCE(((#{taskUpdate}::JSONB) #>> '{taskOutput,written,updated}')::BIGINT, 0),
+            'deleted', COALESCE((task_output #>> '{taskOutput,written,deleted}')::BIGINT, 0)
+                      + COALESCE(((#{taskUpdate}::JSONB) #>> '{taskOutput,written,deleted}')::BIGINT, 0),
+            'rows', COALESCE((task_output #>> '{taskOutput,written,rows}')::BIGINT, 0)
+                      + COALESCE(((#{taskUpdate}::JSONB) #>> '{taskOutput,written,rows}')::BIGINT, 0)
+          ))
+        END
+        """)
+        .withQueryFragment("defaultMerge", super.buildTaskOutputMergeExpression());
+  }
+
+  @Override
+  protected boolean usesCommittedOutput() {
+    return true;
+  }
+
   public SQLQuery buildNextVersionQuery(String versionTable){
     return new SQLQuery("SELECT nextval('${schema}.${sequence}')")
             .withVariable("schema", schema)
@@ -102,6 +134,25 @@ public class ImportQueryBuilder extends TaskedSpaceBasedQueryBuilder {
             .withNamedParameter("lambdaFunctionArn", lambdaArn)
             .withNamedParameter("lambdaRegion", ownLambdaRegion)
             .withQueryFragment("failureCallback", failureCallback);
+  }
+
+  /**
+   * Builds a task query which only resends the given, already committed task output, without writing any data.
+   * It is used for a task whose work was committed, but whose progress report got lost. The output goes through a task
+   * query and its regular progress callback on purpose: the step then finalizes the task in onAsyncUpdate() like any other
+   * task, instead of needing a second way to finalize tasks and start the next ones.
+   */
+  public SQLQuery buildResendCommittedOutputQuery(int taskId, String serializedTaskOutput, String serializedImportStep,
+                                                  String lambdaArn, String ownLambdaRegion) {
+    return new SQLQuery("SELECT report_task_progress(#{lambdaFunctionArn}, #{lambdaRegion}, #{stepPayload}::JSON->'step', "
+            + "#{taskId}, #{taskOutput}::JSONB)")
+            .withContext(getQueryContext())
+            .withAsync(true)
+            .withNamedParameter("lambdaFunctionArn", lambdaArn)
+            .withNamedParameter("lambdaRegion", ownLambdaRegion)
+            .withNamedParameter("stepPayload", serializedImportStep)
+            .withNamedParameter("taskId", taskId)
+            .withNamedParameter("taskOutput", serializedTaskOutput);
   }
 
   public SQLQuery buildCreateImportTriggerForEmptyLayers(String targetAuthor, long targetSpaceVersion, boolean retainMetadata){
@@ -165,7 +216,7 @@ public class ImportQueryBuilder extends TaskedSpaceBasedQueryBuilder {
             "SELECT perform_import_from_tmp_table_task(#{taskId}, to_regclass(#{sourceTable}), #{rangeStart}, #{targetMb}, #{maxFeatures}, "
                     + "#{author}, #{currentVersion}, #{isPartial}, #{onExists}, #{onNotExists}, #{onVersionConflict}, "
                     + "#{onMergeConflict}, #{stepPayload}::JSON->'step', #{lambdaFunctionArn}, #{lambdaRegion}, '${{failureCallback}}')")
-            .withContext(getQueryContext())
+            .withContext(buildCountingQueryContext())
             .withAsync(true)
             .withNamedParameter("taskId", taskId)
             .withNamedParameter("sourceTable", getTemporaryDataTableName(taskId))
@@ -183,6 +234,12 @@ public class ImportQueryBuilder extends TaskedSpaceBasedQueryBuilder {
             .withNamedParameter("lambdaFunctionArn", lambdaArn)
             .withNamedParameter("lambdaRegion", ownLambdaRegion)
             .withQueryFragment("failureCallback", failureCallback);
+  }
+
+  private Map<String, Object> buildCountingQueryContext() {
+    Map<String, Object> queryContext = new HashMap<>(getQueryContext());
+    queryContext.put(FeatureWriterQueryContextBuilder.COUNT_WRITTEN, true);
+    return queryContext;
   }
 
   /**

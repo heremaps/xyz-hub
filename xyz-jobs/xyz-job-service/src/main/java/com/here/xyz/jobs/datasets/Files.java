@@ -20,6 +20,8 @@
 package com.here.xyz.jobs.datasets;
 
 import com.here.xyz.jobs.datasets.files.FileInputSettings;
+import com.here.xyz.jobs.steps.claims.Claim;
+import java.util.List;
 
 public class Files<T extends Files> extends DatasetDescription implements FileBasedTarget<T> {
   FileOutputSettings outputSettings = new FileOutputSettings();
@@ -55,5 +57,11 @@ public class Files<T extends Files> extends DatasetDescription implements FileBa
   public String getKey() {
     //No specific key to search for.
     return null;
+  }
+
+  @Override
+  public List<Claim> declareClaims(boolean asTarget) {
+    //Files are no shared resource, the claims on a space come from the steps that read or write it
+    return List.of();
   }
 }
