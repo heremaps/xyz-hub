@@ -561,7 +561,7 @@ $BODY$
 		idx_type text := 'btree';
 	BEGIN
 		source = lower(source);
-		prop_path := '''' || replace( regexp_replace( xyz_index_get_plain_propkey(propkey),'^f\.',''),'.','''->''') || '''';
+		prop_path := xyz_property_path(regexp_replace(xyz_index_get_plain_propkey(propkey), '^f\.', ''));
 
         /** root level property detected */
         IF (lower(SUBSTRING(propkey from 0 for 3)) = 'f.') THEN
@@ -591,8 +591,8 @@ $BODY$
         END IF;
 
 		EXECUTE format('COMMENT ON INDEX %s."%s" '
-				||'IS ''p.name=%s''',
-			schema, idx_name, xyz_index_get_plain_propkey(propkey));
+				||'IS %L',
+			schema, idx_name, 'p.name=' || xyz_index_get_plain_propkey(propkey));
 
 		RETURN idx_name;
 	END
@@ -649,7 +649,7 @@ $BODY$
 		FOR property IN
 			SELECT * from regexp_split_to_table(propertypath,'\.')
 		LOOP
-			jsonpath := jsonpath || '''' ||property || '''' || '->';
+			jsonpath := jsonpath || quote_literal(property) || '->';
 		END LOOP;
 
 		jsonpath := substring(jsonpath from 0 for char_length(jsonpath)-1);
@@ -1002,12 +1002,12 @@ $BODY$
 		/** TODO: CREATE INDEX CONCURRENTLY - Use asyncify()! */
 		EXECUTE format('CREATE INDEX "%s" '
 				||'ON %s."%s" '
-				||'((jsondata->''properties''->''%s''))',
+				||'((jsondata->''properties''->%L))',
 			idx_name, schema, spaceid, propkey);
 
 		EXECUTE format('COMMENT ON INDEX %s."%s" '
-				||'IS ''p.name=%s''',
-			schema, idx_name, propkey);
+				||'IS %L',
+			schema, idx_name, 'p.name=' || propkey);
 
 		RETURN idx_name;
 	END
