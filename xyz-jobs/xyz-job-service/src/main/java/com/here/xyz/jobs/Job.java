@@ -147,6 +147,11 @@ public class Job implements XyzSerializable {
   @JsonView(Static.class)
   @JsonInclude(NON_NULL)
   private PinRecord pinRecord;
+  /**
+   * True on the copy of a stored job that is compiled again right before its first start, see {@link #replan()}.
+   */
+  @JsonIgnore
+  private boolean replan;
   @JsonView(Static.class)
   private List<StaticLoad> calculatedResourceLoads;
   @JsonView({Internal.class, Static.class})
@@ -270,6 +275,83 @@ public class Job implements XyzSerializable {
           setSource(submittedSource);
           return ar.succeeded() ? Future.succeededFuture(ar.result()) : Future.failedFuture(ar.cause());
         });
+  }
+
+  /**
+   * @return Whether this job is a copy of a stored job that is compiled again right before its first start, see {@link #replan()}
+   */
+  @JsonIgnore
+  public boolean isReplan() {
+    return replan;
+  }
+
+  /**
+   * @return Whether this job is compiled again right before its first start: it has a pin record, was not started yet and its
+   *  compiler still supports it. If the compiler of the job can not be determined, the job is started without replan.
+   */
+  @JsonIgnore
+  public boolean isReplannable() {
+    if (pinRecord == null || getExecutionId() != null)
+      return false;
+    try {
+      return JobCompiler.getInstance().supportsReplan(this);
+    }
+    catch (RuntimeException e) {
+      logger.warn("[{}] Could not determine whether the compiler of the job supports a replan. Starting the job without replan.",
+          getId(), e);
+      return false;
+    }
+  }
+
+  /**
+   * Compiles, prepares and validates a copy of this job as it is stored, against the source versions of its pin record, and computes
+   * the access plan of the copy. {@link #isReplan()} is true on the copy and {@link Step#isReplan()} on its new steps.
+   * This job instance is not changed and nothing is stored, see {@link #adoptReplan(Job)} and {@link #storeReplanned(Set)}.
+   *
+   * @return The replanned copy of this job, with its non-final steps in state PENDING. The future fails if the new steps are not
+   *  ready for the execution.
+   */
+  public Future<Job> replan() {
+    Job copy = XyzSerializable.fromMap(toMap(Static.class), Job.class);
+    copy.replan = true;
+    copy.calculatedResourceLoads = null;
+    return copy.compileSteps()
+        .compose(stepGraph -> {
+          copy.setSteps(stepGraph);
+          copy.getStatus().setOverallStepCount((int) stepGraph.stepStream().count());
+          Input.activateInputsCache(copy.getId());
+          return copy.prepare().compose(v -> copy.validate()).compose(isReady -> copy.computeAccessPlan().map(isReady));
+        })
+        .compose(isReady -> {
+          if (!isReady)
+            return Future.failedFuture(new IllegalStateException("The steps of the replanned job are not ready for the execution."));
+          copy.nonFinalSteps().forEach(step -> step.getStatus().setState(PENDING));
+          return Future.succeededFuture(copy);
+        });
+  }
+
+  /**
+   * Takes over the steps, the step count, the access plan and the resource loads of the replanned copy of this job.
+   * Nothing is stored.
+   *
+   * @param replanned The copy of this job returned by {@link #replan()}
+   */
+  public void adoptReplan(Job replanned) {
+    setSteps(replanned.getSteps());
+    getStatus().setOverallStepCount(replanned.getStatus().getOverallStepCount());
+    setAccessPlan(replanned.getAccessPlan());
+    setCalculatedResourceLoads(replanned.calculatedResourceLoads);
+  }
+
+  /**
+   * Stores this job after it took over its replan (see {@link #adoptReplan(Job)}) and deletes the stored steps of its previous step
+   * graph. Must only be called after the state of the job was switched from PENDING by a conditional write, so that only the
+   * request that started the job stores its replan.
+   *
+   * @param replacedStepIds The IDs of the steps of the step graph before the replan
+   */
+  public Future<Void> storeReplanned(Set<String> replacedStepIds) {
+    return store().onSuccess(v -> deleteReplacedSteps(replacedStepIds));
   }
 
   /**

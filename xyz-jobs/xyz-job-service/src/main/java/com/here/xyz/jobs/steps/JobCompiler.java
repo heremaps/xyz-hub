@@ -59,8 +59,11 @@ public class JobCompiler {
      */
     return ASYNC.run(() -> interceptor.compile(job).enrich(job.getId()))
         .map(graph -> {
-          //Pass the info to all steps whether they belong to a "pipeline-job" or not
-          graph.stepStream().forEach(step -> step.withPipeline(job.isPipeline()));
+          //Pass the info to all steps whether they belong to a "pipeline-job" or not, and whether they were compiled in a replan
+          graph.stepStream().forEach(step -> {
+            step.withPipeline(job.isPipeline());
+            step.setReplan(job.isReplan());
+          });
           return graph;
         });
   }
@@ -121,6 +124,22 @@ public class JobCompiler {
     }
 
     public UnexpectedCompilerError(String message, Throwable cause) {
+      super(message, cause);
+    }
+  }
+
+  /**
+   * An error of a compilation that is expected to go away, e.g., an HTTP 5xx or 429 response of a platform API.
+   * In a replan of a job right before its first start, the job stays PENDING and the replan is repeated by the next check of the
+   * pending jobs. At submit, it fails the submission like any unexpected error.
+   */
+  public static class TransientCompilationError extends RuntimeException {
+
+    public TransientCompilationError(String message) {
+      super(message);
+    }
+
+    public TransientCompilationError(String message, Throwable cause) {
       super(message, cause);
     }
   }
