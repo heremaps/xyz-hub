@@ -38,8 +38,12 @@ import com.here.xyz.models.hub.jwt.AttributeMap;
 import com.here.xyz.util.service.HttpException;
 import com.here.xyz.util.service.logging.LogUtil;
 import io.vertx.ext.web.RoutingContext;
+import java.util.stream.Stream;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 public class FeatureAuthorization extends Authorization {
+  private static final Logger logger = LogManager.getLogger();
 
   @SuppressWarnings("unchecked")
   public static <X extends FeatureTask> void authorize(X task, Callback<X> callback) {
@@ -115,6 +119,46 @@ public class FeatureAuthorization extends Authorization {
     final XyzHubActionMatrix requestRights = conditionalOpRights(task.space, task.modifyOp, FeatureApi.eraseContent(task.context));
 
     evaluateRights(requestRights, tokenRights, task, callback);
+  }
+
+  /**
+   * Rejects a conditional operation before any feature of its space is loaded if the token has no feature right on the space.
+   * The full check ({@link #authorize}) needs the loaded features to know which entries create, update or delete, so it runs
+   * after loading. Until then, the responses (404 for a missing feature, 409 for a version conflict, 400 for an invalid
+   * input) depend on the stored features, which a caller without rights on the space must not learn.
+   */
+  public static void authorizeFeatureAccess(ConditionalOperation task, Callback<ConditionalOperation> callback) {
+    if (task.getJwt().skipAuth || task.space.isShared()) {
+      callback.call(task);
+      return;
+    }
+
+    if (hasAnyFeatureRight(task.space, getXyzHubMatrix(getJWT(task.context)))) {
+      callback.call(task);
+      return;
+    }
+
+    logger.warn(task.getMarker(), "The token has no feature rights on space {}", task.space.getId());
+    callback.exception(new HttpException(FORBIDDEN, "Insufficient rights. The token has no feature rights on the space."));
+  }
+
+  /**
+   * Whether the token has at least one of the rights to read, create, update or delete the features of the space.
+   *
+   * @param space The space
+   * @param tokenRights The rights of the token
+   * @return true if at least one of the feature rights matches the space
+   */
+  static boolean hasAnyFeatureRight(Space space, ActionMatrix tokenRights) {
+    if (tokenRights == null)
+      return false;
+    final XyzHubAttributeMap spaceAttributes = XyzHubAttributeMap.forValues(space.getOwner(), space.getId(), space.getPackages());
+    return Stream.<XyzHubActionMatrix>of(
+            new XyzHubActionMatrix().readFeatures(spaceAttributes),
+            new XyzHubActionMatrix().createFeatures(spaceAttributes),
+            new XyzHubActionMatrix().updateFeatures(spaceAttributes),
+            new XyzHubActionMatrix().deleteFeatures(spaceAttributes))
+        .anyMatch(tokenRights::matches);
   }
 
   /**

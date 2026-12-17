@@ -124,7 +124,6 @@ import io.vertx.core.Promise;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.Cookie;
 import io.vertx.core.json.DecodeException;
-import io.vertx.core.json.Json;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.RoutingContext;
@@ -1326,7 +1325,8 @@ public class FeatureTaskHandler {
             result.validateGeometry();
           } catch (InvalidGeometryException e) {
             logger.info(task.getMarker(), "Invalid geometry found in feature: {}", result, e);
-            throw new HttpException(BAD_REQUEST, e.getMessage() + ". Feature: \n" + Json.encode(entry.input));
+            //The input of a patch or merge contains the stored feature, so only the ID goes into the response
+            throw new HttpException(BAD_REQUEST, e.getMessage() + ". Feature ID: " + result.getId());
           }
 
           boolean isInsert = entry.head == null;

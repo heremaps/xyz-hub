@@ -111,14 +111,9 @@ public class ModifyFeatureOp extends ModifyOp<Feature, FeatureEntry> {
       try {
         return XyzSerializable.fromMap(map, Feature.class);
       } catch (Exception e) {
-        try {
-          throw new HttpException(HttpResponseStatus.BAD_REQUEST,
-              "Unable to create a Feature from the provided input: " + XyzSerializable.serialize(map));
-        }
-        catch (Exception jsonProcessingException) {
-          throw new HttpException(HttpResponseStatus.BAD_REQUEST,
-              "Unable to create a Feature from the provided input. id: " + map.get("id") + ", type: " + map.get("type"));
-        }
+        //The map of a patch or merge contains the stored feature, so only its ID and type go into the response
+        throw new HttpException(HttpResponseStatus.BAD_REQUEST,
+            "Unable to create a Feature from the provided input. id: " + map.get("id") + ", type: " + map.get("type"));
       }
     }
 

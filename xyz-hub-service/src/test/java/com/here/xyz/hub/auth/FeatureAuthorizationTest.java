@@ -69,6 +69,33 @@ public class FeatureAuthorizationTest {
     assertTrue(spaceRights.matches(FeatureAuthorization.conditionalOpRights(space(), emptyOp(), true)));
   }
 
+  @Test
+  public void featureAccessIsDeniedWithoutAnyFeatureRightOnTheSpace() {
+    assertFalse(FeatureAuthorization.hasAnyFeatureRight(space(), null));
+    assertFalse(FeatureAuthorization.hasAnyFeatureRight(space(), new XyzHubActionMatrix()));
+    assertFalse(FeatureAuthorization.hasAnyFeatureRight(space(), new XyzHubActionMatrix()
+        .readFeatures(ownedBy(OTHER_OWNER))
+        .createFeatures(ownedBy(OTHER_OWNER))
+        .updateFeatures(ownedBy(OTHER_OWNER))
+        .deleteFeatures(ownedBy(OTHER_OWNER))));
+    assertFalse(FeatureAuthorization.hasAnyFeatureRight(space(), new XyzHubActionMatrix()
+        .manageSpaces(ownedBy(OWNER))));
+  }
+
+  @Test
+  public void featureAccessIsAllowedWithAnyOneFeatureRightOnTheSpace() {
+    assertTrue(FeatureAuthorization.hasAnyFeatureRight(space(), new XyzHubActionMatrix().readFeatures(ownedBy(OWNER))));
+    assertTrue(FeatureAuthorization.hasAnyFeatureRight(space(), new XyzHubActionMatrix().createFeatures(ownedBy(OWNER))));
+    assertTrue(FeatureAuthorization.hasAnyFeatureRight(space(), new XyzHubActionMatrix().updateFeatures(ownedBy(OWNER))));
+    assertTrue(FeatureAuthorization.hasAnyFeatureRight(space(), new XyzHubActionMatrix().deleteFeatures(ownedBy(OWNER))));
+    assertTrue(FeatureAuthorization.hasAnyFeatureRight(space(), new XyzHubActionMatrix()
+        .createFeatures(new AttributeMap().withValue(XyzHubAttributeMap.SPACE, "space-1"))));
+  }
+
+  private static AttributeMap ownedBy(String owner) {
+    return new AttributeMap().withValue(XyzHubAttributeMap.OWNER, owner);
+  }
+
   private static Space space() {
     Space space = new Space();
     space.setId("space-1");
