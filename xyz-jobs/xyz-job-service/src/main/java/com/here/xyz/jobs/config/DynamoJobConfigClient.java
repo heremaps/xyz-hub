@@ -65,6 +65,9 @@ import org.apache.logging.log4j.Logger;
 public class DynamoJobConfigClient extends JobConfigClient {
 
   private static final Logger logger = LogManager.getLogger();
+  //The attribute names of the job item, as in Job#toMap(Static.class)
+  private static final String ACCESS_PLAN = "accessPlan";
+  private static final String CALCULATED_RESOURCE_LOADS = "calculatedResourceLoads";
   public static final int MAX_RESOURCE_KEYS = 256;
   public static final IndexDefinition JOB_ID_GSI = new IndexDefinition("jobId");
   public static final IndexDefinition STATE_GSI = new IndexDefinition("state");
@@ -441,6 +444,44 @@ public class DynamoJobConfigClient extends JobConfigClient {
             .withValueMap(valueMap);
       }
 
+      jobTable.updateItem(updateItemSpec);
+      return null;
+    });
+  }
+
+  @Override
+  public Future<Void> updateStatusAndAccessPlan(Job job, State expectedPreviousState) {
+    return dynamoClient.executeQueryAsync(() -> {
+      //The same attribute values as in the item that is written by storeJob()
+      final Map<String, Object> jobItemData = job.toMap(Static.class);
+      final Map<String, String> nameMap = Map.of("#status", "status", "#state", "state", "#accessPlan", ACCESS_PLAN,
+          "#loads", CALCULATED_RESOURCE_LOADS);
+      final Map<String, Object> valueMap = new HashMap<>(Map.of(":newStatus", job.getStatus().toMap(), ":newState",
+          job.getStatus().getState().toString()));
+      final List<String> setActions = new ArrayList<>(List.of("#status = :newStatus", "#state = :newState"));
+      final List<String> removeActions = new ArrayList<>();
+      if (jobItemData.get(ACCESS_PLAN) != null) {
+        setActions.add("#accessPlan = :accessPlan");
+        valueMap.put(":accessPlan", jobItemData.get(ACCESS_PLAN));
+      }
+      else
+        removeActions.add("#accessPlan");
+      if (jobItemData.get(CALCULATED_RESOURCE_LOADS) != null) {
+        setActions.add("#loads = :loads");
+        valueMap.put(":loads", jobItemData.get(CALCULATED_RESOURCE_LOADS));
+      }
+      else
+        removeActions.add("#loads");
+      final UpdateItemSpec updateItemSpec = new UpdateItemSpec()
+          .withPrimaryKey("id", job.getId())
+          .withUpdateExpression("SET " + String.join(", ", setActions)
+              + (removeActions.isEmpty() ? "" : " REMOVE " + String.join(", ", removeActions)))
+          .withNameMap(nameMap);
+      if (expectedPreviousState != null) {
+        valueMap.put(":oldState", expectedPreviousState.toString());
+        updateItemSpec.withConditionExpression("#state = :oldState");
+      }
+      updateItemSpec.withValueMap(valueMap);
       jobTable.updateItem(updateItemSpec);
       return null;
     });

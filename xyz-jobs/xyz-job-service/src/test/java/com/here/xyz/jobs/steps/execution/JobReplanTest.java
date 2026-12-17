@@ -36,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.amazonaws.AmazonServiceException;
 import com.fasterxml.jackson.annotation.JsonTypeName;
 import com.google.common.cache.Cache;
 import com.here.xyz.XyzSerializable;
@@ -68,6 +69,8 @@ import com.here.xyz.jobs.steps.execution.JobExecutor.SchedulerState;
 import com.here.xyz.jobs.steps.execution.JobExecutor.SchedulerStatePatch;
 import com.here.xyz.jobs.steps.execution.db.Database;
 import com.here.xyz.jobs.steps.execution.fusion.SimpleTestStep;
+import com.here.xyz.jobs.steps.resources.IOResource;
+import com.here.xyz.jobs.steps.resources.Load;
 import com.here.xyz.models.hub.Ref;
 import com.here.xyz.util.service.Core;
 import io.vertx.core.Future;
@@ -82,6 +85,7 @@ import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.NotImplementedException;
 import org.junit.jupiter.api.AfterAll;
@@ -101,8 +105,12 @@ public class JobReplanTest {
   private static final String PREFIX = JobReplanTest.class.getSimpleName() + "_" + randomAlpha(5);
   private static final long HISTORY = 1_000_000_000;
   private static final String START_FAILURE = "Unexpected error while trying to start the execution of the job.";
+  private static final String IO_RESOURCE = "io-execution-resource";
+  private static final String ALL_IO_UNITS = "ALL_IO_UNITS";
   private static final String REPLAN_FAILURE = "The job could not be compiled again right before its start.";
   private static final String RUNNING_SWITCH = "updateStatus RUNNING<-PENDING";
+  //The switch of a replanned job, which also stores its new access plan and loads
+  private static final String REPLANNED_RUNNING_SWITCH = "updateStatusAndAccessPlan RUNNING<-PENDING";
   private static final String START_FAILED = "updateStatus FAILED<-RUNNING";
   //Job ID -> what the test compilers do when compiling the job
   private static final Map<String, Behaviour> behaviours = new ConcurrentHashMap<>();
@@ -251,11 +259,13 @@ public class JobReplanTest {
     Set<String> newStepIds = stepIds(startedJob);
     assertEquals(2, newStepIds.size());
     assertTrue(Collections.disjoint(oldStepIds, newStepIds));
-    assertEquals(List.of(RUNNING_SWITCH, "storeJob " + sorted(newStepIds), "deleteStepConfigs " + sorted(oldStepIds), START_FAILED),
-        client.writes(job));
+    assertEquals(List.of(REPLANNED_RUNNING_SWITCH, "storeJob " + sorted(newStepIds), "deleteStepConfigs " + sorted(oldStepIds),
+        START_FAILED), client.writes(job));
     assertEquals(2, startedJob.getStatus().getOverallStepCount());
-    assertEquals(AccessPlan.of(List.of(Claim.writeAbove(layer, 50, HISTORY), Claim.writeAbove(layer, 50, HISTORY))).serialize(),
-        startedJob.getAccessPlan().serialize());
+    String newAccessPlan = AccessPlan.of(List.of(Claim.writeAbove(layer, 50, HISTORY), Claim.writeAbove(layer, 50, HISTORY))).serialize();
+    assertEquals(newAccessPlan, startedJob.getAccessPlan().serialize());
+    //The start checks of other jobs see the new plan from the switch on
+    assertEquals(newAccessPlan, client.accessPlanAtSwitch(job));
     assertFailed(startedJob, START_FAILURE);
   }
 
@@ -312,7 +322,7 @@ public class JobReplanTest {
     await(JobExecutor.getInstance().startExecution(job, null));
 
     assertEquals(1, compilations(job).size());
-    assertEquals(List.of(RUNNING_SWITCH, RUNNING_SWITCH), client.writes(job), "Only the status may have been written");
+    assertEquals(List.of(RUNNING_SWITCH, REPLANNED_RUNNING_SWITCH), client.writes(job), "Only the status may have been written");
     Job storedJob = load(job);
     assertEquals(RUNNING, storedJob.getStatus().getState());
     assertEquals(oldStepIds, stepIds(storedJob));
@@ -387,8 +397,8 @@ public class JobReplanTest {
     Job startedJob = load(job);
     Set<String> newStepIds = stepIds(startedJob);
     assertTrue(Collections.disjoint(oldStepIds, newStepIds));
-    assertEquals(List.of(RUNNING_SWITCH, "storeJob " + sorted(newStepIds), "deleteStepConfigs " + sorted(oldStepIds), START_FAILED),
-        client.writes(job));
+    assertEquals(List.of(REPLANNED_RUNNING_SWITCH, "storeJob " + sorted(newStepIds), "deleteStepConfigs " + sorted(oldStepIds),
+        START_FAILED), client.writes(job));
     assertFailed(startedJob, START_FAILURE);
   }
 
@@ -477,6 +487,129 @@ public class JobReplanTest {
     assertEquals(List.of(RUNNING_SWITCH, START_FAILED), client.writes(job));
   }
 
+  @Test
+  public void aResumedJobWithoutExecutionIdIsNotCompiledAgain() throws Exception {
+    String layer = layer("resumedWithoutExecutionId");
+    Job job = storeJob("_resumedWithoutExecutionId", ReplanCompiler.DESCRIPTION, PENDING, 100, layer, Claim.readHead(layer), true,
+        step(layer, READ_HEAD));
+    //The job was started before, e.g., its execution ID could not be stored and it was resumed after it failed
+    job.getStatus().setStartedAt(Core.currentTimeMillis());
+    await(job.store());
+    Set<String> stepIds = stepIds(job);
+    behaviours.put(job.getId(), j -> graph(step(layer, READ_HEAD)));
+    client.clear();
+
+    startUntilExecution(job);
+
+    assertTrue(compilations(job).isEmpty());
+    assertEquals(stepIds, stepIds(load(job)));
+    assertEquals(List.of(RUNNING_SWITCH, START_FAILED), client.writes(job));
+  }
+
+  @Test
+  public void aTransientErrorRemovesTheReasonOfAnEarlierWait() throws Exception {
+    String layer = layer("staleReason");
+    Job job = storeJob("_staleReason", ReplanCompiler.DESCRIPTION, PENDING, 100, layer, Claim.readHead(layer), true,
+        step(layer, READ_HEAD));
+    //E.g., the job waited for another job that has ended meanwhile
+    job.getStatus().setPendingReason(PendingReason.virtualUnits("db-1"));
+    await(job.store());
+    behaviours.put(job.getId(), j -> {
+      throw new TransientCompilationError("The platform API answered with 503.");
+    });
+    client.clear();
+
+    await(JobExecutor.getInstance().startExecution(job, null));
+
+    Job storedJob = load(job);
+    assertEquals(PENDING, storedJob.getStatus().getState());
+    assertNull(storedJob.getStatus().getPendingReason());
+    assertNull(job.getStatus().getPendingReason());
+    assertEquals(List.of("updatePendingReason"), client.writes(job));
+  }
+
+  @Test
+  public void aTransientErrorOfTheCheckWithTheNewPlanKeepsTheJobPending() throws Exception {
+    String layer = layer("transientCheck");
+    Job job = storeJob("_transientCheck", ReplanCompiler.DESCRIPTION, PENDING, 100, layer, Claim.readHead(layer), true,
+        step(layer, READ_HEAD));
+    Set<String> oldStepIds = stepIds(job);
+    behaviours.put(job.getId(), j -> graph(step(layer, READ_HEAD)));
+    //Loading the RUNNING jobs is throttled once the job was compiled again, so the check with the new plan fails
+    client.failRunningJobsLoads(() -> compilations(job).isEmpty() ? null : throttling());
+    client.clear();
+
+    await(JobExecutor.getInstance().startExecution(job, null));
+
+    assertEquals(1, compilations(job).size());
+    Job storedJob = load(job);
+    assertEquals(PENDING, storedJob.getStatus().getState());
+    assertEquals(oldStepIds, stepIds(storedJob));
+    assertEquals(List.of(), client.writes(job));
+
+    //The next check compiles the job again and starts it
+    client.failRunningJobsLoads(null);
+    startUntilExecution(storedJob);
+
+    assertEquals(2, compilations(job).size());
+    Set<String> newStepIds = stepIds(load(job));
+    assertTrue(Collections.disjoint(oldStepIds, newStepIds));
+    assertEquals(List.of(REPLANNED_RUNNING_SWITCH, "storeJob " + sorted(newStepIds), "deleteStepConfigs " + sorted(oldStepIds),
+        START_FAILED), client.writes(job));
+  }
+
+  @Test
+  public void aReplannedJobWaitsForTheLoadsOfItsNewSteps() throws Exception {
+    String layer = layer("loads");
+    //With its stored loads, the job may start, the new step needs more units than there are
+    Job job = storeJob("_loads", ReplanCompiler.DESCRIPTION, PENDING, 100, layer, Claim.readHead(layer), true,
+        Map.of("calculatedResourceLoads", List.of(Map.of("resource", IO_RESOURCE, "units", 1d))), step(layer, READ_HEAD));
+    Set<String> oldStepIds = stepIds(job);
+    String oldAccessPlan = job.getAccessPlan().serialize();
+    behaviours.put(job.getId(), j -> graph(step(layer, READ_HEAD, ALL_IO_UNITS)));
+    client.clear();
+
+    await(JobExecutor.getInstance().startExecution(job, null));
+
+    assertEquals(1, compilations(job).size());
+    Job storedJob = load(job);
+    assertEquals(PENDING, storedJob.getStatus().getState());
+    assertEquals(oldStepIds, stepIds(storedJob));
+    assertEquals(oldAccessPlan, storedJob.getAccessPlan().serialize());
+    assertEquals(List.of("updatePendingReason"), client.writes(job));
+    PendingReason reason = storedJob.getStatus().getPendingReason();
+    assertEquals(Kind.VIRTUAL_UNITS.name(), reason.getKind());
+    assertEquals(IO_RESOURCE, reason.getExecutionResource());
+  }
+
+  @Test
+  public void aReplannedJobReusesTheStepsOfASucceededJob() throws Exception {
+    String layer = layer("fusion");
+    ReplanTestStep succeededStep = step(layer, READ_HEAD);
+    succeededStep.getStatus().setState(SUCCEEDED);
+    Job succeededJob = storeJob("_fusion_succeeded", PlainCompiler.DESCRIPTION, SUCCEEDED, 50, layer, Claim.readHead(layer), false,
+        succeededStep);
+    Job job = storeJob("_fusion", ReplanCompiler.DESCRIPTION, PENDING, 100, layer, Claim.readHead(layer), true,
+        step(layer, WRITE_ABOVE));
+    Set<String> oldStepIds = stepIds(job);
+    //The new graph does what the succeeded job did already
+    behaviours.put(job.getId(), j -> graph(step(layer, READ_HEAD)));
+    client.clear();
+
+    await(JobExecutor.getInstance().startExecution(job, null));
+
+    Job storedJob = load(job);
+    assertEquals(SUCCEEDED, storedJob.getStatus().getState());
+    List<Step> storedSteps = storedJob.getSteps().stepStream().toList();
+    assertEquals(1, storedSteps.size());
+    DelegateStep delegateStep = assertInstanceOf(DelegateStep.class, storedSteps.get(0));
+    assertEquals(succeededJob.getId(), delegateStep.getDelegate().getJobId());
+    Set<String> newStepIds = stepIds(storedJob);
+    assertTrue(Collections.disjoint(oldStepIds, newStepIds));
+    assertEquals(List.of("updateStatus SUCCEEDED<-PENDING", "storeJob " + sorted(newStepIds), "deleteStepConfigs " + sorted(oldStepIds)),
+        client.writes(job));
+  }
+
   /**
    * Starts the job up to its execution. There is no state machine for the test steps, so the start fails there, see
    * {@link #START_FAILURE}.
@@ -518,7 +651,20 @@ public class JobReplanTest {
   }
 
   private static ReplanTestStep step(String layer, ClaimMode mode) {
-    return new ReplanTestStep(layer, mode);
+    return new ReplanTestStep(layer, mode, null);
+  }
+
+  /**
+   * @param loads {@link #ALL_IO_UNITS} for a step that needs all units of the IO resource, null for a step without loads
+   */
+  private static ReplanTestStep step(String layer, ClaimMode mode, String loads) {
+    return new ReplanTestStep(layer, mode, loads);
+  }
+
+  private static AmazonServiceException throttling() {
+    AmazonServiceException throttling = new AmazonServiceException("Rate exceeded");
+    throttling.setErrorCode("ThrottlingException");
+    return throttling;
   }
 
   private static CompilationStepGraph graph(Step<?>... steps) {
@@ -540,6 +686,14 @@ public class JobReplanTest {
    */
   private static Job storeJob(String suffix, String description, State state, long createdAt, String layer, Claim claim,
       boolean pinned, Step<?>... steps) throws Exception {
+    return storeJob(suffix, description, state, createdAt, layer, claim, pinned, Map.of(), steps);
+  }
+
+  /**
+   * @param fields Further stored fields of the job
+   */
+  private static Job storeJob(String suffix, String description, State state, long createdAt, String layer, Claim claim,
+      boolean pinned, Map<String, Object> fields, Step<?>... steps) throws Exception {
     String jobId = PREFIX + suffix;
     StepGraph graph = new StepGraph();
     for (Step<?> step : steps)
@@ -558,6 +712,7 @@ public class JobReplanTest {
     jobMap.put("accessPlan", AccessPlan.of(List.of(claim)).toMap());
     if (pinned)
       jobMap.put("pinRecord", Map.of());
+    jobMap.putAll(fields);
     Job job = XyzSerializable.fromMap(jobMap, Job.class);
     await(job.store());
     return job;
@@ -648,9 +803,21 @@ public class JobReplanTest {
    */
   private static class RecordingConfigClient extends InMemJobConfigClient {
     private final Map<String, List<String>> writes = new ConcurrentHashMap<>();
+    //Job ID -> the stored access plan right after the switch that also stores the access plan
+    private final Map<String, String> accessPlansAtSwitch = new ConcurrentHashMap<>();
+    //If set, provides the error with which loading the RUNNING jobs fails, or null to load them
+    private volatile Supplier<Exception> runningJobsLoadFailure;
 
     List<String> writes(Job job) {
       return List.copyOf(writes.getOrDefault(job.getId(), List.of()));
+    }
+
+    String accessPlanAtSwitch(Job job) {
+      return accessPlansAtSwitch.get(job.getId());
+    }
+
+    void failRunningJobsLoads(Supplier<Exception> failure) {
+      runningJobsLoadFailure = failure;
     }
 
     void clear() {
@@ -674,9 +841,25 @@ public class JobReplanTest {
     }
 
     @Override
+    public synchronized Future<Void> updateStatusAndAccessPlan(Job job, State expectedPreviousState) {
+      record(job.getId(), "updateStatusAndAccessPlan " + job.getStatus().getState() + "<-" + expectedPreviousState);
+      return super.updateStatusAndAccessPlan(job, expectedPreviousState)
+          .compose(v -> loadJob(job.getId()))
+          .onSuccess(storedJob -> accessPlansAtSwitch.put(job.getId(), storedJob.getAccessPlan().serialize()))
+          .mapEmpty();
+    }
+
+    @Override
     public synchronized Future<Void> updatePendingReason(Job job, PendingReason pendingReason) {
       record(job.getId(), "updatePendingReason");
       return super.updatePendingReason(job, pendingReason);
+    }
+
+    @Override
+    public Future<List<Job>> loadJobs(State state) {
+      Supplier<Exception> failure = runningJobsLoadFailure;
+      Exception error = state == RUNNING && failure != null ? failure.get() : null;
+      return error != null ? Future.failedFuture(error) : super.loadJobs(state);
     }
 
     @Override
@@ -687,14 +870,22 @@ public class JobReplanTest {
   }
 
   /**
-   * A step that is ready for the execution, claims the layer in paramA with the mode in paramB and records {@link Step#isReplan()} at
-   * its preparation. It is stored as a {@link SimpleTestStep}, because a subtype that is registered after a mapper of the fork
-   * deserialized steps already, could not be deserialized by that mapper.
+   * A step that is ready for the execution, claims the layer in paramA with the mode in paramB, needs all units of the IO resource if
+   * paramC is {@link #ALL_IO_UNITS} and records {@link Step#isReplan()} at its preparation. It is stored as a {@link SimpleTestStep},
+   * because a subtype that is registered after a mapper of the fork deserialized steps already, could not be deserialized by that
+   * mapper.
    */
   @JsonTypeName("SimpleTestStep")
   public static class ReplanTestStep extends SimpleTestStep<ReplanTestStep> {
-    ReplanTestStep(String layer, ClaimMode mode) {
-      super(layer, mode.name(), null);
+    ReplanTestStep(String layer, ClaimMode mode, String loads) {
+      super(layer, mode.name(), loads);
+    }
+
+    @Override
+    public List<Load> getNeededResources() {
+      return ALL_IO_UNITS.equals(paramC)
+          ? List.of(new Load().withResource(IOResource.getInstance()).withEstimatedVirtualUnits(Long.MAX_VALUE))
+          : List.of();
     }
 
     @Override

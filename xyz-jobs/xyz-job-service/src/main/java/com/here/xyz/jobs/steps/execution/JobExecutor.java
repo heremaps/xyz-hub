@@ -130,13 +130,18 @@ public abstract class JobExecutor implements Initializable {
    *   <li>Fuse the new step graph with the graphs of existing jobs, without storing it.</li>
    *   <li>Check again with the new access plan and loads. If the job has to wait now, it stays PENDING with its old step graph and
    *   nothing of the replan is stored.</li>
-   *   <li>Switch the job to RUNNING with a conditional write, then store the replanned job and delete its old steps, then start
-   *   the execution. If the new graph has no steps to execute, the job is switched to SUCCEEDED instead and then stored.</li>
+   *   <li>Switch the job to RUNNING with a conditional write that also stores the new access plan and loads, then store the replanned
+   *   job and delete its old steps, then start the execution. If the new graph has no steps to execute, the job is switched to
+   *   SUCCEEDED instead and then stored.</li>
    * </ol>
    * The replanned job is stored only after the conditional switch from PENDING, so a concurrent start of the same job (e.g., by
    * another node) stores nothing of its replan.
+   * While the job is replanned, it is stored as PENDING with its old access plan and loads. A start check of another job during that
+   * time (e.g., at a submission or on another node) compares against the old plan, so a newer job that conflicts only with the new
+   * plan may start next to it. From the switch to RUNNING on, the new plan is stored.
    * A {@link CompilationError} of the replan fails the job, a transient error (see {@link TransientErrors}) keeps it PENDING, so that
-   * the next check of the pending jobs repeats the replan.
+   * the next check of the pending jobs repeats the replan. The pending reason of an earlier check is removed then, as it does not
+   * tell why the job waits anymore.
    *
    * @param job The PENDING job
    * @param formerExecutionId The ID of the execution to be resumed, null to start a new execution
@@ -186,8 +191,8 @@ public abstract class JobExecutor implements Initializable {
 
   /**
    * Switches the job atomically to RUNNING to make sure no other node will try to start it, and starts (or resumes) its execution.
-   * If the job was replanned, the replanned job is stored right after the switch, before the state machine starts, because the
-   * status updates of the steps look the steps up in the stored job.
+   * If the job was replanned, the switch also stores its new access plan and loads, and the replanned job is stored right after the
+   * switch, before the state machine starts, because the status updates of the steps look the steps up in the stored job.
    *
    * @param replacedStepIds The IDs of the steps before the replan, null if the job was not replanned
    */
@@ -201,7 +206,7 @@ public abstract class JobExecutor implements Initializable {
             + job.getSteps().stepStream().mapToInt(step -> step.getEstimatedExecutionSeconds()).sum() * 1_000);
 
     //TODO: Update / invalidate the reserved unit maps?
-    return job.storeStatus(PENDING)
+    return (replacedStepIds != null ? job.storeStatusWithAccessPlan(PENDING) : job.storeStatus(PENDING))
         .compose(v -> {
           storedState.set(RUNNING);
           return (replacedStepIds != null ? job.storeReplanned(replacedStepIds) : Future.<Void>succeededFuture())
@@ -255,7 +260,7 @@ public abstract class JobExecutor implements Initializable {
     if (TransientErrors.isTransient(t)) {
       logger.warn("[{}] Job stays PENDING, because compiling it again right before its start failed with an error that is expected "
           + "to go away. It is tried again at the next check of the pending jobs.", job.getId(), t);
-      return Future.succeededFuture();
+      return removePendingReason(job).map((Job) null);
     }
 
     CompilationError compilationError = findCompilationError(t);
@@ -272,6 +277,24 @@ public abstract class JobExecutor implements Initializable {
           if (ar.failed())
             logger.warn("[{}] Could not store the FAILED state of the job. Was its state changed concurrently?", job.getId(),
                 ar.cause());
+          return Future.succeededFuture();
+        });
+  }
+
+  /**
+   * Removes the stored pending reason of the job, if it has one. Failures are only logged, the returned future always succeeds.
+   */
+  private static Future<Void> removePendingReason(Job job) {
+    if (job.getStatus().getPendingReason() == null)
+      return Future.succeededFuture();
+    return Future.succeededFuture()
+        .compose(v -> JobConfigClient.getInstance().updatePendingReason(job, null))
+        .onSuccess(v -> job.getStatus().setPendingReason(null))
+        .recover(t -> {
+          if (JobConfigClient.isStateConflict(t))
+            logger.info("[{}] Did not remove the pending reason of the job, because its state is not PENDING anymore.", job.getId());
+          else
+            logger.warn("[{}] Could not remove the pending reason of the job.", job.getId(), t);
           return Future.succeededFuture();
         });
   }

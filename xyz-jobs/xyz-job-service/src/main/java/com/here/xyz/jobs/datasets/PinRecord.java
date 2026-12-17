@@ -80,7 +80,9 @@ public class PinRecord {
   /**
    * @param key The resource key
    * @param pinnedRef The pinned ref
-   * @return The first submitted ref (in sorted order) of the resource that was pinned to the specified ref, or null if there is none
+   * @return The first submitted ref (in sorted order) of the resource that was pinned to the specified ref, or null if there is none.
+   *  If several submitted refs of the resource were pinned to the same ref (e.g., <code>HEAD</code> and <code>10</code>, with HEAD
+   *  pinned to 10), only the first of them is returned (here <code>10</code>), so the lookup can not tell those datasets apart.
    */
   public Ref getSubmittedRef(String key, Ref pinnedRef) {
     Map<String, Ref> refs = pins.get(key);

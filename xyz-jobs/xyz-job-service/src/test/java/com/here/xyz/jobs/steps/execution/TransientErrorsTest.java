@@ -23,10 +23,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.amazonaws.AmazonServiceException;
+import com.fasterxml.jackson.core.JsonParseException;
 import com.here.xyz.jobs.steps.JobCompiler.CompilationError;
 import com.here.xyz.jobs.steps.JobCompiler.TransientCompilationError;
 import com.here.xyz.util.web.XyzWebClient.ErrorResponseException;
 import com.here.xyz.util.web.XyzWebClient.WebClientException;
+import java.io.EOFException;
+import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.http.HttpClient.Version;
@@ -52,6 +55,14 @@ public class TransientErrorsTest {
     assertTrue(TransientErrors.isTransient(new CompilationError("Unable to pin the version ref", errorResponse(429))));
     assertTrue(TransientErrors.isTransient(new WebClientException("Error sending the request", new SocketTimeoutException())));
     assertTrue(TransientErrors.isTransient(new TimeoutException()));
+    //How the JDK HTTP client reports a connection that was closed without a response
+    IOException closedConnection = new IOException("HTTP/1.1 header parser received no bytes",
+        new IOException("HTTP/1.1 header parser received no bytes", new EOFException("EOF reached while reading")));
+    assertTrue(TransientErrors.isTransient(new WebClientException("Error sending the request or receiving the response",
+        closedConnection)));
+    assertTrue(TransientErrors.isTransient(new CompilationError("Unable to pin the version ref",
+        new WebClientException("Error sending the request or receiving the response", new IOException("Connection reset")))));
+    assertTrue(TransientErrors.isTransient(new IllegalStateException("Unable to prepare the step", closedConnection)));
     AmazonServiceException throttling = new AmazonServiceException("Rate exceeded");
     throttling.setErrorCode("ThrottlingException");
     assertTrue(TransientErrors.isTransient(throttling));
@@ -64,6 +75,9 @@ public class TransientErrorsTest {
     assertFalse(TransientErrors.isTransient(errorResponse(404)));
     assertFalse(TransientErrors.isTransient(new CompilationError("Unable to pin the version ref", errorResponse(404))));
     assertFalse(TransientErrors.isTransient(new IllegalStateException("Unexpected state")));
+    assertFalse(TransientErrors.isTransient(new WebClientException("Error parsing the response",
+        new JsonParseException(null, "Unexpected character"))));
+    assertFalse(TransientErrors.isTransient(new IOException("No space left on device")));
   }
 
   @Test
