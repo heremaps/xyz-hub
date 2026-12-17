@@ -25,6 +25,8 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.google.common.io.ByteStreams;
+import com.here.xyz.util.openapi.MediaTypeRegistries;
+import com.here.xyz.util.openapi.OpenApiContracts;
 import com.here.xyz.util.openapi.OpenApiGenerator;
 import com.here.xyz.util.service.AbstractRouterBuilder;
 import io.vertx.core.Future;
@@ -61,11 +63,14 @@ public class JobRouter implements AbstractRouterBuilder {
     ObjectMapper om = new ObjectMapper(new YAMLFactory());
 
     try {
-      return OpenAPIContract.from(vertx, new JsonObject(om.readValue(CONTRACT_API, Map.class))).compose(contract -> {
+      return createContract(vertx, new JsonObject(om.readValue(CONTRACT_API, Map.class))).compose(contract -> {
         RouterBuilder rb = RouterBuilder.create(vertx, contract);
 
-        for (OpenAPIRoute route : rb.getRoutes())
+        for (OpenAPIRoute route : rb.getRoutes()) {
+          //No security handlers are registered for the contract's security schemes, the router must not require them
+          route.setDoSecurity(false);
           route.addHandler(createBodyHandler());
+        }
 
         initializeJobApi(rb);
 
@@ -80,6 +85,17 @@ public class JobRouter implements AbstractRouterBuilder {
     catch (JsonProcessingException e) {
       return Future.failedFuture(e);
     }
+  }
+
+  /**
+   * Creates the contract a router is built from: with the media types of Vert.x 4.5 and without the security requirements
+   * (no security handlers are registered, the routes get only the handlers added to them).
+   */
+  protected static Future<OpenAPIContract> createContract(Vertx vertx, JsonObject contract) {
+    return OpenAPIContract.builder(vertx)
+        .setContract(OpenApiContracts.withoutSecurityRequirements(contract))
+        .mediaTypeRegistry(MediaTypeRegistries.vertx4Default())
+        .build();
   }
 
   protected void initializeJobApi(RouterBuilder rb) {

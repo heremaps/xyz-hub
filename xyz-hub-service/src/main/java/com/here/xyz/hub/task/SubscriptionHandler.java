@@ -34,7 +34,6 @@ import com.here.xyz.models.hub.Subscription;
 import com.here.xyz.models.hub.Tag;
 import com.here.xyz.util.service.HttpException;
 import com.here.xyz.util.service.logging.LogUtil;
-import io.vertx.core.CompositeFuture;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.json.JsonObject;
@@ -129,7 +128,7 @@ public class SubscriptionHandler {
                     "Unable to store tag for space " + subscription.getSource() + " during subscription registration.");
               });
 
-          return CompositeFuture.all(spaceFuture, tagFuture)
+          return Future.all(spaceFuture, tagFuture)
               .map(subscription)
               .recover(
                   t -> Future.failedFuture(new HttpException(INTERNAL_SERVER_ERROR, "Subscription registration failed.", t.getCause())));

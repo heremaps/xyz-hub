@@ -226,7 +226,7 @@
       <groupId>io.vertx</groupId>
     </dependency>
     <dependency>
-      <artifactId>vertx-web-openapi</artifactId>
+      <artifactId>vertx-web-validation</artifactId>
       <groupId>io.vertx</groupId>
     </dependency>
     <dependency>

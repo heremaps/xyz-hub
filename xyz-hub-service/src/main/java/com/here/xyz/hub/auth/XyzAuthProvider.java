@@ -19,9 +19,7 @@
 
 package com.here.xyz.hub.auth;
 
-import io.vertx.core.AsyncResult;
 import io.vertx.core.Future;
-import io.vertx.core.Handler;
 import io.vertx.core.Vertx;
 import io.vertx.ext.auth.User;
 import io.vertx.ext.auth.authentication.Credentials;
@@ -45,25 +43,17 @@ public class XyzAuthProvider extends JWTAuthProviderImpl {
       .build();
 
   @Override
-  public void authenticate(Credentials credentials, Handler<AsyncResult<User>> resultHandler) {
+  public Future<User> authenticate(Credentials credentials) {
     TokenCredentials authInfo = (TokenCredentials) credentials;
     final String jwt = authInfo.getToken();
 
     User cachedUser = usersCache.get(jwt);
-    if (cachedUser != null) {
-      resultHandler.handle(Future.succeededFuture(cachedUser));
-      return;
-    }
+    if (cachedUser != null)
+      return Future.succeededFuture(cachedUser);
 
-    super.authenticate(authInfo, (authResult) -> {
-      if (authResult.failed()) {
-        resultHandler.handle(Future.failedFuture(authResult.cause()));
-        return;
-      }
-
-      final User user = authResult.result();
+    return super.authenticate(authInfo).map(user -> {
       usersCache.put(jwt, user);
-      resultHandler.handle(Future.succeededFuture(user));
+      return user;
     });
   }
 

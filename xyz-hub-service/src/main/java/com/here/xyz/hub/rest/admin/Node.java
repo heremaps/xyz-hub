@@ -132,7 +132,7 @@ public class Node {
       Service.webClient.get(port, ip, HealthApi.MAIN_HEALTCHECK_ENDPOINT)
           .timeout(TimeUnit.SECONDS.toMillis(HEALTH_TIMEOUT))
           .putHeader(Config.getHealthCheckHeaderName(), Config.getHealthCheckHeaderValue())
-          .send(ar -> {
+          .send().onComplete(ar -> {
             if (ar.succeeded()) {
               HttpResponse<Buffer> response = ar.result();
               if (onlyAliveCheck || response.statusCode() == 200) {

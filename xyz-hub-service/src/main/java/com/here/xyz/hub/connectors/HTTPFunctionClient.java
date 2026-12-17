@@ -32,6 +32,7 @@ import com.here.xyz.hub.Service;
 import com.here.xyz.hub.connectors.models.Connector;
 import com.here.xyz.hub.connectors.models.Connector.RemoteFunctionConfig;
 import com.here.xyz.hub.connectors.models.Connector.RemoteFunctionConfig.Http;
+import com.here.xyz.hub.util.HttpClients;
 import com.here.xyz.util.service.Core;
 import com.here.xyz.util.service.HttpException;
 import com.here.xyz.util.service.errors.DetailedHttpException;
@@ -43,6 +44,7 @@ import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpClientOptions;
 import io.vertx.core.http.HttpMethod;
+import io.vertx.core.http.PoolOptions;
 import io.vertx.core.http.RequestOptions;
 import io.vertx.core.net.impl.ConnectionBase;
 import java.net.URL;
@@ -60,15 +62,16 @@ public class HTTPFunctionClient extends RemoteFunctionClient {
   private volatile String url;
   private int requestTimeout;
 
-  private static HttpClient httpClient = Core.vertx.createHttpClient(
+  private static HttpClient httpClient = HttpClients.create(Core.vertx,
       new HttpClientOptions()
-        .setMaxPoolSize(Service.configuration.MAX_GLOBAL_HTTP_CLIENT_CONNECTIONS)
-        .setHttp2MaxPoolSize(Service.configuration.MAX_GLOBAL_HTTP_CLIENT_CONNECTIONS)
         .setTcpKeepAlive(Service.configuration.HTTP_CLIENT_TCP_KEEPALIVE)
         .setIdleTimeout(Service.configuration.HTTP_CLIENT_IDLE_TIMEOUT)
         .setTcpQuickAck(true)
         .setTcpFastOpen(true)
-        .setPipelining(Service.configuration.HTTP_CLIENT_PIPELINING))
+        .setPipelining(Service.configuration.HTTP_CLIENT_PIPELINING),
+      new PoolOptions()
+        .setHttp1MaxSize(Service.configuration.MAX_GLOBAL_HTTP_CLIENT_CONNECTIONS)
+        .setHttp2MaxSize(Service.configuration.MAX_GLOBAL_HTTP_CLIENT_CONNECTIONS))
       /*.connectionHandler(HTTPFunctionClient::newConnectionCreated)*/;
 
   HTTPFunctionClient(Connector connectorConfig) {
@@ -120,7 +123,7 @@ public class HTTPFunctionClient extends RemoteFunctionClient {
                   }
                   try {
                     validateHttpStatus(response.statusCode(), response.statusMessage());
-                    response.body(ar -> {
+                    response.body().onComplete(ar -> {
                       if (ar.failed())
                         handleFailure(fc.marker, callback, ar.cause());
                       else {

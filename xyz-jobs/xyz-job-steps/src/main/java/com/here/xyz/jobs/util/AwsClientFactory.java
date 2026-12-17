@@ -19,6 +19,7 @@
 
 package com.here.xyz.jobs.util;
 
+import com.here.xyz.util.service.NettyDefaults;
 import com.here.xyz.util.service.aws.AwsClientFactoryBase;
 import software.amazon.awssdk.services.cloudwatchevents.CloudWatchEventsClient;
 import software.amazon.awssdk.services.emrserverless.EmrServerlessClient;
@@ -40,6 +41,7 @@ public class AwsClientFactory extends AwsClientFactoryBase {
   }
 
   public static SfnAsyncClient asyncSfnClient() {
+    NettyDefaults.keepPooledAllocator();
     if (asyncSfnClient == null)
       asyncSfnClient = prepareClient(SfnAsyncClient.builder()).build();
     return asyncSfnClient;

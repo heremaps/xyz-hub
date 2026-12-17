@@ -35,6 +35,7 @@ import com.here.xyz.hub.connectors.ConfigUpdateThread;
 import com.here.xyz.hub.connectors.RemoteFunctionPreparation;
 import com.here.xyz.hub.rest.admin.MessageBroker;
 import com.here.xyz.hub.rest.admin.Node;
+import com.here.xyz.hub.util.HttpClients;
 import com.here.xyz.hub.util.metrics.GcDurationMetric;
 import com.here.xyz.hub.util.metrics.GlobalInflightRequestMemory;
 import com.here.xyz.hub.util.metrics.GlobalUsedRfcConnections;
@@ -47,7 +48,6 @@ import com.here.xyz.hub.util.metrics.net.ConnectionMetrics.HubMetricsFactory;
 import com.here.xyz.util.service.Core;
 import com.here.xyz.util.service.errors.ErrorManager;
 import io.vertx.core.AsyncResult;
-import io.vertx.core.CompositeFuture;
 import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -178,10 +178,9 @@ public class Service extends Core {
 
     VertxOptions vertxOptions = new VertxOptions()
         .setMetricsOptions(new MetricsOptions()
-            .setEnabled(true)
-            .setFactory(new HubMetricsFactory()));
+            .setEnabled(true));
 
-    initializeVertx(vertxOptions)
+    initializeVertx(vertxOptions, new HubMetricsFactory())
         .compose(Service::initializeGlobalRouter)
         .compose(Core::initializeConfig)
         .compose(Core::initializeLogger)
@@ -226,7 +225,7 @@ public class Service extends Core {
     tagConfigClient = TagConfigClient.getInstance();
     settingsConfigClient = SettingsConfigClient.getInstance();
 
-    webClient = WebClient.create(vertx, new WebClientOptions()
+    webClient = HttpClients.createWebClient(vertx, new WebClientOptions()
         .setUserAgent(XYZ_HUB_USER_AGENT)
         .setTcpKeepAlive(configuration.HTTP_CLIENT_TCP_KEEPALIVE)
         .setIdleTimeout(configuration.HTTP_CLIENT_IDLE_TIMEOUT)
@@ -268,21 +267,20 @@ public class Service extends Core {
     int numInstances = Runtime.getRuntime().availableProcessors();
     final DeploymentOptions options = new DeploymentOptions()
         .setConfig(config)
-        .setWorker(false)
         .setInstances(numInstances);
 
     final Promise<Void> sharedDataPromise = Promise.promise();
     final Future<Void> sharedDataFuture = sharedDataPromise.future();
 
     sharedDataFuture.compose(r -> {
-      final List<Future> futures = new ArrayList<>();
+      final List<Future<?>> futures = new ArrayList<>();
 
       verticlesClassNames.forEach(className -> {
         final Promise<AsyncResult<String>> deployVerticlePromise = Promise.promise();
         futures.add(deployVerticlePromise.future());
 
         logger.info("Deploying verticle: " + className);
-        vertx.deployVerticle(className, options, deployVerticleHandler -> {
+        vertx.deployVerticle(className, options).onComplete(deployVerticleHandler -> {
           if (deployVerticleHandler.failed()) {
             logger.warn("Unable to load verticle class:" + className, deployVerticleHandler.cause());
           }
@@ -290,7 +288,7 @@ public class Service extends Core {
         });
       });
 
-      return CompositeFuture.all(futures);
+      return Future.all(futures);
     }).onComplete(done -> {
       //At this point all verticles were initiated and all routers added as subrouter of globalRouter.
       vertx.eventBus().publish(SHARED_DATA, GLOBAL_ROUTER);
@@ -304,7 +302,8 @@ public class Service extends Core {
     }};
     //Shared data initialization
     vertx.sharedData()
-        .getAsyncMap(SHARED_DATA, asyncMapResult -> asyncMapResult.result().put(SHARED_DATA, sharedData, sharedDataPromise));
+        .<String, Hashtable<String, Object>>getAsyncMap(SHARED_DATA)
+        .onSuccess(map -> map.put(SHARED_DATA, sharedData).onComplete(ar -> sharedDataPromise.handle(ar)));
 
     Thread.setDefaultUncaughtExceptionHandler((thread, t) -> logger.error("Uncaught exception: ", t));
 

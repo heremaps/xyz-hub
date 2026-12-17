@@ -173,8 +173,14 @@
       <groupId>io.vertx</groupId>
     </dependency>
     <dependency>
-      <artifactId>vertx-web-openapi</artifactId>
+      <artifactId>vertx-web-validation</artifactId>
       <groupId>io.vertx</groupId>
+    </dependency>
+    <!-- Only for the services that load OpenAPI contracts (MediaTypeRegistries), not for the lambdas that use xyz-util -->
+    <dependency>
+      <artifactId>vertx-openapi</artifactId>
+      <groupId>io.vertx</groupId>
+      <optional>true</optional>
     </dependency>
 
     <!-- XYZ libraries -->

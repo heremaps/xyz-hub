@@ -156,7 +156,7 @@ public class Space extends com.here.xyz.models.hub.Space implements Cloneable {
 
   public static Future<Connector> resolveConnector(Marker marker, String connectorId) {
     Promise<Connector> p = Promise.promise();
-    resolveConnector(marker, connectorId, p);
+    resolveConnector(marker, connectorId, ar -> p.handle(ar));
     return p.future();
   }
 

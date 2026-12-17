@@ -34,10 +34,10 @@ import com.here.xyz.util.web.HubWebClient;
 import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Future;
 import io.vertx.core.VertxOptions;
-import io.vertx.core.impl.ConcurrentHashSet;
 import io.vertx.core.json.JsonObject;
 import java.util.Date;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import org.apache.commons.lang3.math.NumberUtils;
@@ -64,7 +64,7 @@ public class JobService extends Core {
     XyzSerializable.registerSubtypes(Maintain.class);
   }
 
-  private static Set<Consumer> jobFinalizationObservers = new ConcurrentHashSet<>();
+  private static Set<Consumer> jobFinalizationObservers = ConcurrentHashMap.newKeySet();
 
   public static void main(String[] args) {
     VertxOptions vertxOptions = new VertxOptions()
@@ -116,7 +116,6 @@ public class JobService extends Core {
   private static Future<Void> initializeService(JsonObject config) {
     final DeploymentOptions options = new DeploymentOptions()
         .setConfig(config)
-        .setWorker(false)
         .setInstances(Runtime.getRuntime().availableProcessors() * 2);
 
     loadPlugins();

@@ -34,7 +34,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
 import io.vertx.core.json.JsonObject;
-import io.vertx.core.json.jackson.JacksonCodec;
+import io.vertx.core.json.jackson.DatabindCodec;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -207,7 +207,7 @@ public abstract class ConnectorConfigClient implements Initializable {
 
     try (BufferedReader buffer = new BufferedReader(new InputStreamReader(input))) {
       final String connectorsFile = buffer.lines().collect(Collectors.joining("\n"));
-      final List<Connector> connectors = JacksonCodec.decodeValue(connectorsFile, new TypeReference<>() {});
+      final List<Connector> connectors = new DatabindCodec().fromString(connectorsFile, new TypeReference<List<Connector>>() {});
       final List<CompletableFuture<Void>> futures = new ArrayList<>();
 
       connectors.forEach(c -> {
