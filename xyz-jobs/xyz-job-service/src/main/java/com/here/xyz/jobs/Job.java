@@ -20,6 +20,7 @@
 package com.here.xyz.jobs;
 
 import static com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT;
+import static com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL;
 import static com.here.xyz.jobs.RuntimeInfo.State.CANCELLED;
 import static com.here.xyz.jobs.RuntimeInfo.State.CANCELLING;
 import static com.here.xyz.jobs.RuntimeInfo.State.FAILED;
@@ -48,6 +49,7 @@ import com.here.xyz.jobs.config.JobConfigClient;
 import com.here.xyz.jobs.config.JobConfigClient.FilteredValues;
 import com.here.xyz.jobs.datasets.DatasetDescription;
 import com.here.xyz.jobs.datasets.Files;
+import com.here.xyz.jobs.datasets.PinRecord;
 import com.here.xyz.jobs.datasets.streams.DynamicStream;
 import com.here.xyz.jobs.processes.ProcessDescription;
 import com.here.xyz.jobs.retriever.JobInputsRetriever;
@@ -73,6 +75,7 @@ import com.here.xyz.jobs.steps.outputs.Output;
 import com.here.xyz.jobs.steps.resources.ExecutionResource;
 import com.here.xyz.jobs.steps.resources.Load;
 import com.here.xyz.jobs.steps.resources.ResourcesRegistry.StaticLoad;
+import com.here.xyz.models.hub.Ref;
 import com.here.xyz.util.Async;
 import com.here.xyz.util.pagination.Page;
 import com.here.xyz.util.pagination.PagedDataRetriever;
@@ -132,10 +135,31 @@ public class Job implements XyzSerializable {
   /**
    * The claims of this job on its resources, computed at submit from the declarations of its steps and datasets.
    * It is null if the job has no plan (e.g., because one of its steps does not declare its claims).
-   * It is not changed after submit.
+   * It is not changed after submit, unless the job is compiled again right before its first start, see
+   * {@link com.here.xyz.jobs.steps.execution.JobExecutor#startExecution(Job, String)}.
    */
   @JsonView(Static.class)
   private AccessPlan accessPlan;
+  /**
+   * The versions that the source's refs were pinned to at the first compilation, see {@link JobCompiler#compile(Job)}.
+   * Only jobs of compilers that support to be compiled again right before the start have one (see
+   * {@link com.here.xyz.jobs.steps.compiler.JobCompilationInterceptor#supportsReplan()}). An empty record is stored as well.
+   */
+  @JsonView(Static.class)
+  @JsonInclude(NON_NULL)
+  private PinRecord pinRecord;
+  /**
+   * How many times in a row compiling this PENDING job again right before its first start failed with an error that is expected to
+   * go away, see {@link com.here.xyz.jobs.steps.execution.JobExecutor#startExecution(Job, String)}. A replan without such an error
+   * resets it. It is 0, and not stored, for all other jobs. The admin view of the job shows it, the public view does not.
+   */
+  @JsonView(Static.class)
+  private int transientReplanFailures;
+  /**
+   * True on the copy of a stored job that is compiled again right before its first start, see {@link #replan()}.
+   */
+  @JsonIgnore
+  private boolean replan;
   @JsonView(Static.class)
   private List<StaticLoad> calculatedResourceLoads;
   @JsonView({Internal.class, Static.class})
@@ -207,13 +231,7 @@ public class Job implements XyzSerializable {
     Set<String> replacedStepIds = getStatus().getState() == NOT_READY && getSteps() != null
         ? getSteps().stepStream().map(Step::getId).collect(Collectors.toSet())
         : Set.of();
-    return JobCompiler.getInstance().compile(this)
-        .compose(stepGraph -> {
-          setSteps(stepGraph);
-          getStatus().setOverallStepCount((int) stepGraph.stepStream().count());
-          Input.activateInputsCache(getId());
-          return prepare().compose(v -> validate()).compose(isReady -> computeAccessPlan().map(isReady));
-        })
+    return compileAndValidate()
         .compose(isReady -> {
           if (isPipeline() || isReady) {
             State previousState = getStatus().getState();
@@ -232,6 +250,88 @@ public class Job implements XyzSerializable {
             return store().onSuccess(v -> deleteReplacedSteps(replacedStepIds)).map(false);
           }
         });
+  }
+
+  /**
+   * Compiles the steps of this job (see {@link JobCompiler#compile(Job)}), prepares and validates them and computes the access plan
+   * of this job. Used by the submission and by the replan.
+   *
+   * @return Whether the steps are ready for the execution
+   */
+  private Future<Boolean> compileAndValidate() {
+    return JobCompiler.getInstance().compile(this)
+        .compose(stepGraph -> {
+          setSteps(stepGraph);
+          getStatus().setOverallStepCount((int) stepGraph.stepStream().count());
+          Input.activateInputsCache(getId());
+          return prepare().compose(v -> validate()).compose(isReady -> computeAccessPlan().map(isReady));
+        });
+  }
+
+  /**
+   * @return Whether this job is a copy of a stored job that is compiled again right before its first start, see {@link #replan()}
+   */
+  @JsonIgnore
+  public boolean isReplan() {
+    return replan;
+  }
+
+  /**
+   * @return Whether this job is compiled again right before its first start: it has a pin record, was never switched to RUNNING (so
+   *  also a resumed job is not compiled again, even if its execution ID was not stored), has no execution ID and its compiler still
+   *  supports it. If the compiler of the job can not be determined, the job is started without replan.
+   */
+  @JsonIgnore
+  public boolean isReplannable() {
+    if (pinRecord == null || getExecutionId() != null || getStatus().getStartedAt() > 0)
+      return false;
+    return JobCompiler.getInstance().supportsReplan(this);
+  }
+
+  /**
+   * Compiles, prepares and validates a copy of this job as it is stored, against the source versions of its pin record, and computes
+   * the access plan of the copy. {@link #isReplan()} is true on the copy and {@link Step#isReplan()} on its new steps.
+   * This job instance is not changed and nothing is stored, see {@link #adoptReplan(Job)} and {@link #storeReplanned(Set)}.
+   *
+   * @return The replanned copy of this job, with its non-final steps in state PENDING. The future fails if the new steps are not
+   *  ready for the execution. Like at the submission, the readiness of a pipeline is not checked, and as there, a step that is not
+   *  ready fails the start, because it can not be switched from NOT_READY to PENDING.
+   */
+  public Future<Job> replan() {
+    Job copy = XyzSerializable.fromMap(toMap(Static.class), Job.class);
+    copy.replan = true;
+    copy.calculatedResourceLoads = null;
+    return copy.compileAndValidate()
+        .compose(isReady -> {
+          if (!isReady && !copy.isPipeline())
+            return Future.failedFuture(new IllegalStateException("The steps of the replanned job are not ready for the execution."));
+          copy.nonFinalSteps().forEach(step -> step.getStatus().setState(PENDING));
+          return Future.succeededFuture(copy);
+        });
+  }
+
+  /**
+   * Takes over the steps, the step count, the access plan and the resource loads of the replanned copy of this job.
+   * Nothing is stored.
+   *
+   * @param replanned The copy of this job returned by {@link #replan()}
+   */
+  public void adoptReplan(Job replanned) {
+    setSteps(replanned.getSteps());
+    getStatus().setOverallStepCount(replanned.getStatus().getOverallStepCount());
+    setAccessPlan(replanned.getAccessPlan());
+    setCalculatedResourceLoads(replanned.calculatedResourceLoads);
+  }
+
+  /**
+   * Stores this job after it took over its replan (see {@link #adoptReplan(Job)}) and deletes the stored steps of its previous step
+   * graph. Must only be called after the state of the job was switched from PENDING by a conditional write, so that only the
+   * request that started the job stores its replan.
+   *
+   * @param replacedStepIds The IDs of the steps of the step graph before the replan
+   */
+  public Future<Void> storeReplanned(Set<String> replacedStepIds) {
+    return store().onSuccess(v -> deleteReplacedSteps(replacedStepIds));
   }
 
   /**
@@ -675,6 +775,35 @@ public class Job implements XyzSerializable {
     return JobConfigClient.getInstance().updateStatus(this, expectedPreviousState);
   }
 
+  /**
+   * Stores the status, the access plan and the resource loads of this job in one write, conditional on the stored state, so that
+   * the start checks of other jobs see the access plan and the loads that belong to the stored state.
+   *
+   * @param expectedPreviousState The state that the stored job must have, see {@link JobConfigClient#updateStatus(Job, State)}
+   */
+  public Future<Void> storeStatusWithAccessPlan(State expectedPreviousState) {
+    logger.info("[{}] Store Job-Status with the access plan: {}", getId(), getStatus().getState());
+    return JobConfigClient.getInstance().updateStatusAndAccessPlan(this, expectedPreviousState);
+  }
+
+  /**
+   * Stores why this PENDING job has to wait, together with the access plan of its replanned copy, in one write that is conditional on
+   * the stored state being PENDING. The step graph and the resource loads are not stored, so they stay the ones before the replan.
+   * If the write succeeds, this job instance takes over the reason and the access plan.
+   *
+   * @param replanned The copy of this job returned by {@link #replan()}
+   * @param pendingReason Why the replanned job has to wait
+   * @return A future which fails if the write failed, e.g., because the stored state is not PENDING anymore (see
+   *  {@link JobConfigClient#isStateConflict(Throwable)})
+   */
+  public Future<Void> storePendingReasonWithAccessPlan(Job replanned, PendingReason pendingReason) {
+    return JobConfigClient.getInstance().updatePendingReasonAndAccessPlan(replanned, pendingReason)
+        .onSuccess(v -> {
+          getStatus().setPendingReason(pendingReason);
+          setAccessPlan(replanned.getAccessPlan());
+        });
+  }
+
   public Future<Void> storeUpdatedStep(Step<?> step) {
     logger.info("[{}] StoreUpdatedStep: {}", step.getGlobalStepId(), step.getStatus().getState());
     return JobConfigClient.getInstance().updateStep(this, step);
@@ -1013,6 +1142,40 @@ public class Job implements XyzSerializable {
 
   private void setAccessPlan(AccessPlan accessPlan) {
     this.accessPlan = accessPlan;
+  }
+
+  @JsonView(Static.class)
+  public PinRecord getPinRecord() {
+    return pinRecord;
+  }
+
+  public void setPinRecord(PinRecord pinRecord) {
+    this.pinRecord = pinRecord;
+  }
+
+  @JsonView(Static.class)
+  public int getTransientReplanFailures() {
+    return transientReplanFailures;
+  }
+
+  public void setTransientReplanFailures(int transientReplanFailures) {
+    this.transientReplanFailures = transientReplanFailures;
+  }
+
+  /**
+   * Looks up the submitted ref by its pinned value. If the source reads the same resource with several refs that were pinned to the
+   * same version (e.g., <code>HEAD</code> and the number that HEAD resolved to), the lookup can not tell them apart and returns the
+   * first of them in sorted order (see {@link PinRecord#getSubmittedRef(String, Ref)}). So for such a source, a rule that depends on
+   * whether a dataset was submitted with <code>HEAD</code> applies to none of these datasets, and {@link #getPinRecord()} shows only
+   * that both refs were submitted.
+   *
+   * @param key The resource key of a dataset of the source (e.g., the space ID)
+   * @param versionRef The version ref of the dataset as the compiler sees it, which is the pinned ref for jobs with a pin record
+   * @return The ref as it was submitted, or the specified ref if it was not pinned
+   */
+  public Ref getSubmittedVersionRef(String key, Ref versionRef) {
+    Ref submittedRef = pinRecord == null ? null : pinRecord.getSubmittedRef(key, versionRef);
+    return submittedRef != null ? submittedRef : versionRef;
   }
 
   public String getDescription() {
