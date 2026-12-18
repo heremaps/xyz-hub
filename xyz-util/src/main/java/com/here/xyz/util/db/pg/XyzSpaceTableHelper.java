@@ -272,6 +272,22 @@ public class XyzSpaceTableHelper {
           .withNamedParameter("startValue", startValue);
   }
 
+  /**
+   * Sets the number of values a session preallocates from the sequence of the column {@code i} (the {@code BIGSERIAL} of both
+   * table layouts). With a cache, concurrent writers no longer lock the one sequence page for every row. The values of a cache
+   * that a session does not use are lost, and sessions hand out their blocks of values in parallel, so {@code i} gets gaps and
+   * no longer follows the insert order across sessions. Sessions which hold cached values keep using them after a change.
+   * The statement does nothing if the sequence does not exist.
+   *
+   * @param cache The number of values to preallocate, 1 (the default of a new space table) for no cache
+   */
+  public static SQLQuery buildSetISequenceCacheQuery(String schema, String table, int cache) {
+    return new SQLQuery("ALTER SEQUENCE IF EXISTS ${schema}.${sequence} CACHE ${{cache}}")
+        .withVariable(SCHEMA, schema)
+        .withVariable("sequence", sequenceName(table, "i"))
+        .withQueryFragment("cache", Integer.toString(cache));
+  }
+
   public static String getTableNameForSpaceId(String spaceId, boolean hashed) {
     if (spaceId == null || spaceId.length() == 0)
       return null;

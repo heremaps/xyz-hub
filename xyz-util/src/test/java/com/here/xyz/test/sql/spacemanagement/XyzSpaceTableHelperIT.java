@@ -49,6 +49,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 public class XyzSpaceTableHelperIT extends SQLITBase {
     private final String SCHEMA = "public";
@@ -246,6 +248,34 @@ public class XyzSpaceTableHelperIT extends SQLITBase {
             result.next();
             return result.getBoolean(1);
         }
+    }
+
+    /**
+     * A new space table of either layout gets the sequence of i without a cache. The cache query changes that sequence.
+     */
+    @ParameterizedTest
+    @EnumSource(TableLayout.class)
+    public void setTheCacheOfTheSequenceOfI(TableLayout layout) throws Exception {
+        String table = newTable(layout == OLD_LAYOUT ? "o" : "n");
+        try (DataSourceProvider dsp = getDataSourceProvider()) {
+            SQLQuery.batchOf(XyzSpaceTableHelper.buildCreateSpaceTableQueries(SCHEMA, table, List.of(), table, layout)).writeBatch(dsp);
+            Assertions.assertEquals(1, iSequenceCache(dsp, table));
+
+            XyzSpaceTableHelper.buildSetISequenceCacheQuery(SCHEMA, table, 1000).write(dsp);
+            Assertions.assertEquals(1000, iSequenceCache(dsp, table));
+
+            XyzSpaceTableHelper.buildSetISequenceCacheQuery(SCHEMA, table, 1).write(dsp);
+            Assertions.assertEquals(1, iSequenceCache(dsp, table));
+        }
+    }
+
+    private long iSequenceCache(DataSourceProvider dsp, String table) throws SQLException {
+        return new SQLQuery("SELECT seqcache FROM pg_sequence WHERE seqrelid = pg_get_serial_sequence(#{table}, 'i')::REGCLASS")
+            .withNamedParameter("table", SCHEMA + ".\"" + table + "\"")
+            .run(dsp, rs -> {
+                Assertions.assertTrue(rs.next(), "No sequence for i in " + table);
+                return rs.getLong(1);
+            });
     }
 
     private String newTable(String suffix) {
