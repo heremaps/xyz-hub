@@ -154,8 +154,10 @@ public class WriterCapacityReconciler {
 
   /**
    * One cycle for the provided running jobs.
+   *
+   * @return The number of clusters with the tag {@value #RAISED_AT_TAG} after the cycle, -1 if the clusters could not be described
    */
-  synchronized void runCycle(List<Job> runningJobs) {
+  synchronized int runCycle(List<Job> runningJobs) {
     long now = clock.millis();
     Leases leases = WriterCapacityLeases.fromJobs(runningJobs, now, maxLeaseMillis);
     logLeases(leases);
@@ -166,7 +168,7 @@ public class WriterCapacityReconciler {
     }
     catch (Exception e) {
       logger.error("WriterCapacity could not describe the clusters {}, retrying in the next cycle.", clusters.keySet(), e);
-      return;
+      return -1;
     }
     int raised = 0;
     for (String clusterId : clusters.keySet()) {
@@ -182,13 +184,13 @@ public class WriterCapacityReconciler {
       }
       catch (Exception e) {
         raisedFloors.remove(clusterId);
-        if (isRetryable(e))
-          logger.warn("WriterCapacity could not change cluster={}, retrying in the next cycle. Reason: {}", clusterId, e.getMessage());
-        else
-          logger.error("WriterCapacity could not change cluster={}, retrying in the next cycle.", clusterId, e);
+        if (state.tags().containsKey(RAISED_AT_TAG))
+          raised++;
+        logger.error("WriterCapacity cycle failed for cluster={}, retrying in the next cycle.", clusterId, e);
       }
     }
     logger.info("WriterCapacity cycle clusters={} raised={} leases={}", clusters.size(), raised, leases.activeCount());
+    return raised;
   }
 
   /**
@@ -217,13 +219,16 @@ public class WriterCapacityReconciler {
       return tagged;
     }
     skippedLoggedAt.remove(clusterId);
+    Long noLeaseSince = trackWithoutLease(clusterId, tagged, leases, now);
 
     if (!AVAILABLE.equals(state.status())) {
       raisedFloors.remove(clusterId);
-      long since = notAvailableSince.computeIfAbsent(clusterId, id -> now);
-      if (now - since >= NOT_AVAILABLE_WARNING_MILLIS)
+      long notAvailable = notAvailableSince.computeIfAbsent(clusterId, id -> now);
+      if (now - notAvailable >= NOT_AVAILABLE_WARNING_MILLIS)
         logger.warn("WriterCapacity cluster={} status={} since {} minutes, it is left as it is until it is available.", clusterId,
-            state.status(), Duration.ofMillis(now - since).toMinutes());
+            state.status(), Duration.ofMillis(now - notAvailable).toMinutes());
+      if (tagged)
+        logRaised(state, leases, now, noLeaseSince);
       return tagged;
     }
     notAvailableSince.remove(clusterId);
@@ -231,24 +236,30 @@ public class WriterCapacityReconciler {
     if (state.maxCapacity() <= 0) {
       raisedFloors.remove(clusterId);
       logger.error("WriterCapacity cluster={} has no Serverless v2 scaling configuration.", clusterId);
+      if (tagged)
+        logRaised(state, leases, now, noLeaseSince);
       return tagged;
     }
 
     double target = Math.min(raisedMinCapacity, state.maxCapacity());
     if (!leases.isEmpty()) {
-      withoutLeaseSince.remove(clusterId);
       if (state.minCapacity() >= target)
         raisedFloors.put(clusterId, target);
       else {
         raisedFloors.remove(clusterId);
-        //The tag is set first: a raised cluster without the tag would never be restored
-        if (!tagged) {
-          client.addTag(state.arn(), RAISED_AT_TAG, Instant.ofEpochMilli(now).truncatedTo(ChronoUnit.SECONDS).toString());
-          tagged = true;
+        try {
+          //The tag is set first: a raised cluster without the tag would never be restored
+          if (!tagged) {
+            client.addTag(state.arn(), RAISED_AT_TAG, Instant.ofEpochMilli(now).truncatedTo(ChronoUnit.SECONDS).toString());
+            tagged = true;
+          }
+          client.setScaling(clusterId, target, state.maxCapacity());
+          logger.info("WriterCapacity raise cluster={} minCapacity={}->{} maxCapacity={} leases={}", clusterId,
+              acu(state.minCapacity()), acu(target), acu(state.maxCapacity()), leases.size());
         }
-        client.setScaling(clusterId, target, state.maxCapacity());
-        logger.info("WriterCapacity raise cluster={} minCapacity={}->{} maxCapacity={} leases={}", clusterId, acu(state.minCapacity()),
-            acu(target), acu(state.maxCapacity()), leases.size());
+        catch (Exception e) {
+          logChangeFailure(clusterId, e);
+        }
       }
       if (tagged)
         logRaised(state, leases, now, null);
@@ -256,13 +267,24 @@ public class WriterCapacityReconciler {
     }
 
     raisedFloors.remove(clusterId);
-    long since = withoutLeaseSince.computeIfAbsent(clusterId, id -> now);
     if (!tagged)
       return false;
-    if (now - since < graceMillis) {
-      logRaised(state, leases, now, since);
+    //Logged in every cycle, also when the restore below fails, so that a cluster that stays raised is noticed
+    logRaised(state, leases, now, noLeaseSince);
+    if (now - noLeaseSince < graceMillis)
+      return true;
+    try {
+      restore(state, target);
+      return false;
+    }
+    catch (Exception e) {
+      logChangeFailure(clusterId, e);
       return true;
     }
+  }
+
+  private void restore(ClusterState state, double target) {
+    String clusterId = state.id();
     double normalMinCapacity = clusters.get(clusterId);
     if (state.minCapacity() == target) {
       client.setScaling(clusterId, normalMinCapacity, state.maxCapacity());
@@ -280,7 +302,28 @@ public class WriterCapacityReconciler {
       logger.warn("WriterCapacity cluster={} minCapacity={} left as set by hand, removed the tag {}.", clusterId,
           acu(state.minCapacity()), RAISED_AT_TAG);
     }
-    return false;
+  }
+
+  /**
+   * Starts or keeps the time since which a cluster with the tag {@value #RAISED_AT_TAG} has had no lease.
+   * The time starts only while the cluster has the tag, so a raise that another node of the service has just made gets the full grace
+   * period.
+   *
+   * @return The time since which the cluster has had no lease, null if it has a lease or no tag
+   */
+  private Long trackWithoutLease(String clusterId, boolean tagged, List<WriterCapacityLease> leases, long now) {
+    if (!leases.isEmpty() || !tagged) {
+      withoutLeaseSince.remove(clusterId);
+      return null;
+    }
+    return withoutLeaseSince.computeIfAbsent(clusterId, id -> now);
+  }
+
+  private void logChangeFailure(String clusterId, Exception e) {
+    if (isRetryable(e))
+      logger.warn("WriterCapacity could not change cluster={}, retrying in the next cycle. Reason: {}", clusterId, e.getMessage());
+    else
+      logger.error("WriterCapacity could not change cluster={}, retrying in the next cycle.", clusterId, e);
   }
 
   private void logRaised(ClusterState state, List<WriterCapacityLease> leases, long now, Long withoutLeaseSince) {
@@ -288,9 +331,16 @@ public class WriterCapacityReconciler {
         .map(lease -> lease.key() + "(owner=" + lease.owner() + ",process=" + lease.processType() + ",inputBytes=" + lease.inputBytes()
             + ")")
         .collect(Collectors.joining(";"));
-    logger.info("WriterCapacity raised cluster={} leases={} raisedHours={} minutesWithoutLease={} jobs={}", state.id(), leases.size(),
-        raisedHours(state.tags().get(RAISED_AT_TAG), now),
-        withoutLeaseSince == null ? "-" : Duration.ofMillis(now - withoutLeaseSince).toMinutes(), jobs);
+    logRaised(state.id(), leases.size(), raisedHours(state.tags().get(RAISED_AT_TAG), now),
+        withoutLeaseSince == null ? "-" : Long.toString(Duration.ofMillis(now - withoutLeaseSince).toMinutes()), jobs);
+  }
+
+  /**
+   * Logs the line for a cluster with the tag {@value #RAISED_AT_TAG}, once per cycle. Package-private for the tests.
+   */
+  void logRaised(String clusterId, int leaseCount, String raisedHours, String minutesWithoutLease, String jobs) {
+    logger.info("WriterCapacity raised cluster={} leases={} raisedHours={} minutesWithoutLease={} jobs={}", clusterId, leaseCount,
+        raisedHours, minutesWithoutLease, jobs);
   }
 
   private void logLeases(Leases leases) {
