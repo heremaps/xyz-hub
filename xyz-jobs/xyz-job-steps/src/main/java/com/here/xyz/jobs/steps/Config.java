@@ -89,6 +89,12 @@ public class Config extends BaseConfig {
    */
   public Integer FEATURE_WRITER_IMPORT_MAX_TASKS_PER_DB;
 
+  /**
+   * The value of max_parallel_maintenance_workers for the database session that builds the index of a CreateIndex step.
+   * Unset or negative: no SET is sent, the database's value applies.
+   */
+  public Integer CREATE_INDEX_MAX_PARALLEL_MAINTENANCE_WORKERS;
+
   public List<String> stepPlugins() {
     return fromCommaSeparatedList(STEP_PLUGINS);
   }

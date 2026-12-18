@@ -20,6 +20,7 @@
 package com.here.xyz.jobs.steps.impl;
 
 import com.fasterxml.jackson.annotation.JsonView;
+import com.here.xyz.jobs.steps.Config;
 import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.execution.StepException;
 import com.here.xyz.jobs.steps.impl.tools.ResourceAndTimeCalculator;
@@ -133,12 +134,15 @@ public class CreateIndex extends SpaceBasedStep<CreateIndex> {
       NOTE: In case of resume, no cleanup needed, in any case, sending the index creation query again will work
       as it is using the "CREATE INDEX IF NOT EXISTS" semantics
        */
-      logger.info("[{}] Creating the index {} for space {} ...", getGlobalStepId(), index, getSpaceId());
+      Integer maintenanceWorkers = maintenanceWorkersSetting();
+      logger.info("[{}] Creating the index {} for space {} (max_parallel_maintenance_workers: {}) ...", getGlobalStepId(), index,
+          getSpaceId(), maintenanceWorkers == null || maintenanceWorkers < 0 ? "database value" : maintenanceWorkers);
       SQLQuery indexCreationQuery = null;
       if (index instanceof SystemIndex)
         indexCreationQuery = buildSpaceTableIndexQuery(getSchema(db()), getRootTableName(space()), index);
       else if (index instanceof OnDemandIndex onDemandIndex)
         indexCreationQuery = buildOnDemandIndexCreationQuery(onDemandIndex);
+      indexCreationQuery = withMaintenanceWorkers(indexCreationQuery, maintenanceWorkers);
 
       runWriteQueryAsync(indexCreationQuery, db(),
           ResourceAndTimeCalculator.getInstance().calculateNeededIndexAcus(getUncompressedUploadBytesEstimation(), index));
@@ -151,6 +155,27 @@ public class CreateIndex extends SpaceBasedStep<CreateIndex> {
   @Override
   protected boolean onAsyncFailure() {
     return true;
+  }
+
+  /**
+   * Prepends a SET LOCAL of max_parallel_maintenance_workers to the index creation query.
+   * The build runs in the database session that asyncify() opens through dblink, so the setting has to travel in the query
+   * text. A SET on the JDBC connection would not reach the build. SET LOCAL ends with the build's transaction.
+   *
+   * @param indexCreationQuery The query that builds the index
+   * @param maintenanceWorkers The value to set, null or negative to send no SET
+   * @return The query with the SET in front, or the provided query itself if no SET is sent
+   */
+  public static SQLQuery withMaintenanceWorkers(SQLQuery indexCreationQuery, Integer maintenanceWorkers) {
+    //A negative value is not valid in PostgreSQL and would fail every build, so it is treated as unset
+    if (maintenanceWorkers == null || maintenanceWorkers < 0)
+      return indexCreationQuery;
+    return new SQLQuery("SET LOCAL max_parallel_maintenance_workers = " + maintenanceWorkers + ";\n${{indexCreationQuery}}")
+        .withQueryFragment("indexCreationQuery", indexCreationQuery);
+  }
+
+  private static Integer maintenanceWorkersSetting() {
+    return Config.instance == null ? null : Config.instance.CREATE_INDEX_MAX_PARALLEL_MAINTENANCE_WORKERS;
   }
 
   private SQLQuery buildOnDemandIndexCreationQuery(OnDemandIndex onDemandIndex) throws WebClientException, SQLException,
