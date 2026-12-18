@@ -116,6 +116,31 @@ public class Config extends com.here.xyz.jobs.steps.Config {
    */
   public String JOB_PLUGINS;
 
+  /**
+   * The RDS clusters whose writer minimum capacity the job service may raise for imports that request it
+   * (see {@link com.here.xyz.jobs.steps.Config#WRITER_CAPACITY_MIN_INPUT_BYTES}), each with the minimum capacity (in ACUs) it is
+   * restored to afterward. The expected format is a JSON object, e.g. {@code {"cluster-id": 0.5}}.
+   * Unset or empty: the job service changes no cluster.
+   */
+  public Map<String, Double> WRITER_CAPACITY_CLUSTERS;
+
+  /**
+   * The minimum capacity (in ACUs) the job service raises the writer of a cluster to while an import that requested it runs. Capped at
+   * the cluster's maximum capacity. It has to be the value of {@link #EMPTY_LAYER_IMPORT_MIN_WRITER_ACU} of the step Lambda.
+   */
+  public double WRITER_CAPACITY_RAISED_MIN_ACU = 128;
+
+  /**
+   * The minutes a raised cluster keeps the raised minimum capacity after its last import that requested it has ended.
+   */
+  public int WRITER_CAPACITY_RESTORE_GRACE_MINUTES = 10;
+
+  /**
+   * The hours after which the request of an import does not keep the minimum capacity raised anymore, also if the import is still
+   * running.
+   */
+  public int WRITER_CAPACITY_MAX_LEASE_HOURS = 120;
+
   public List<String> jobPlugins() {
     return fromCommaSeparatedList(JOB_PLUGINS);
   }

@@ -26,6 +26,7 @@ import com.here.xyz.jobs.processes.Maintain;
 import com.here.xyz.jobs.steps.StepGraph;
 import com.here.xyz.jobs.steps.execution.CleanUpExecutor;
 import com.here.xyz.jobs.steps.execution.JobExecutor;
+import com.here.xyz.jobs.steps.execution.capacity.WriterCapacityReconciler;
 import com.here.xyz.jobs.steps.inputs.Input;
 import com.here.xyz.jobs.steps.outputs.Output;
 import com.here.xyz.util.service.Core;
@@ -110,6 +111,7 @@ public class JobService extends Core {
 
   private static Future<Void> startCleanUpThread(Void v) {
     CleanUpExecutor.getInstance().start();
+    WriterCapacityReconciler.getInstance().start();
     return Future.succeededFuture();
   }
 
