@@ -143,6 +143,27 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
   @JsonView({Internal.class, Static.class})
   private Boolean expressImport;
 
+  /**
+   * Whether this import requests the raised minimum capacity of its database writer, see {@link #decideWriterCapacityRequest()}.
+   * The job service reads it from the job store.
+   */
+  @JsonView({Internal.class, Static.class})
+  private boolean writerCapacityRequested;
+
+  //When the import has requested the raised writer capacity (epoch ms), 0 if it did not request it.
+  //NOTE: status.startedAt can not be used instead, it gets reset by every RUNNING heartbeat of a STATE_CHECK.
+  @JsonView({Internal.class, Static.class})
+  private long writerCapacityRequestedAt = 0;
+
+  @JsonView({Internal.class, Static.class})
+  private String writerClusterId;
+
+  @JsonView({Internal.class, Static.class})
+  private long inputByteSize = -1;
+
+  @JsonView({Internal.class, Static.class})
+  private int inputFileCount = -1;
+
   //Compilers can decide max allowed import size. Set default to 200G for normal use-case
   @JsonIgnore
   private long maxInputBytesForNonEmptyImport = 200l * 1024 * 1024 * 1024;
@@ -278,6 +299,113 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
     return limit != null && limit > 0 && useFeatureWriter() && !useExpressImport() ? limit : null;
   }
 
+  public boolean isWriterCapacityRequested() {
+    return writerCapacityRequested;
+  }
+
+  public void setWriterCapacityRequested(boolean writerCapacityRequested) {
+    this.writerCapacityRequested = writerCapacityRequested;
+  }
+
+  public TaskedImportFilesToSpace withWriterCapacityRequested(boolean writerCapacityRequested) {
+    setWriterCapacityRequested(writerCapacityRequested);
+    return this;
+  }
+
+  public long getWriterCapacityRequestedAt() {
+    return writerCapacityRequestedAt;
+  }
+
+  public void setWriterCapacityRequestedAt(long writerCapacityRequestedAt) {
+    this.writerCapacityRequestedAt = writerCapacityRequestedAt;
+  }
+
+  public TaskedImportFilesToSpace withWriterCapacityRequestedAt(long writerCapacityRequestedAt) {
+    setWriterCapacityRequestedAt(writerCapacityRequestedAt);
+    return this;
+  }
+
+  public String getWriterClusterId() {
+    return writerClusterId;
+  }
+
+  public void setWriterClusterId(String writerClusterId) {
+    this.writerClusterId = writerClusterId;
+  }
+
+  public TaskedImportFilesToSpace withWriterClusterId(String writerClusterId) {
+    setWriterClusterId(writerClusterId);
+    return this;
+  }
+
+  public long getInputByteSize() {
+    return inputByteSize;
+  }
+
+  public void setInputByteSize(long inputByteSize) {
+    this.inputByteSize = inputByteSize;
+  }
+
+  public TaskedImportFilesToSpace withInputByteSize(long inputByteSize) {
+    setInputByteSize(inputByteSize);
+    return this;
+  }
+
+  public int getInputFileCount() {
+    return inputFileCount;
+  }
+
+  public void setInputFileCount(int inputFileCount) {
+    this.inputFileCount = inputFileCount;
+  }
+
+  public TaskedImportFilesToSpace withInputFileCount(int inputFileCount) {
+    setInputFileCount(inputFileCount);
+    return this;
+  }
+
+  /**
+   * Decides whether this import requests the raised minimum capacity of its database writer and records the decision together with
+   * the input size and the writer's cluster. The job service raises the writer's minimum capacity while such an import (and the index
+   * steps of its layer) runs, see {@link Config#WRITER_CAPACITY_MIN_INPUT_BYTES}.
+   * The size is taken from the actual inputs, not from {@link #getUncompressedUploadBytesEstimation()}, which returns the estimation
+   * a compiler may have set instead.
+   * A resume makes the decision again.
+   */
+  private void decideWriterCapacityRequest() throws WebClientException {
+    List<Input> inputs = loadInputs(UploadUrl.class);
+    Long minInputBytes = Config.instance == null ? null : Config.instance.WRITER_CAPACITY_MIN_INPUT_BYTES;
+    inputByteSize = estimatedUncompressedInputBytes(inputs);
+    inputFileCount = inputs.size();
+    writerCapacityRequested = requestsWriterCapacity(useFeatureWriter(), inputByteSize, minInputBytes);
+    writerClusterId = writerCapacityRequested ? dbWriter().getClusterId() : null;
+    writerCapacityRequestedAt = writerCapacityRequested ? Core.currentTimeMillis() : 0;
+    infoLog(STEP_EXECUTE, "Writer capacity request: requested=" + writerCapacityRequested + " inputBytes=" + inputByteSize
+        + " files=" + inputFileCount + " threshold=" + minInputBytes + " cluster=" + writerClusterId);
+  }
+
+  /**
+   * @return The estimated uncompressed size of all {@link UploadUrl} inputs, see {@link UploadUrl#getEstimatedUncompressedByteSize()}
+   */
+  static long estimatedUncompressedInputBytes(List<? extends Input> inputs) {
+    return inputs.stream()
+        .filter(input -> input instanceof UploadUrl)
+        .mapToLong(input -> ((UploadUrl) input).getEstimatedUncompressedByteSize())
+        .sum();
+  }
+
+  /**
+   * An import into an empty layer (not written with the FeatureWriter) requests the raised writer capacity if its estimated
+   * uncompressed input has at least the configured size.
+   *
+   * @param featureWriter Whether the import writes with the FeatureWriter, i.e., into a layer with data or into a composite layer
+   * @param inputBytes The estimated uncompressed size of the inputs
+   * @param minInputBytes The configured minimum size, null or a value {@code <= 0} if no import requests it
+   */
+  static boolean requestsWriterCapacity(boolean featureWriter, long inputBytes, Long minInputBytes) {
+    return !featureWriter && minInputBytes != null && minInputBytes > 0 && inputBytes >= minInputBytes;
+  }
+
   @Override
   protected void prepareLazyTables() throws WebClientException, TooManyResourcesClaimed {
     materializeTablesOrFail(space(), FULL);
@@ -285,6 +413,7 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
 
   @Override
   protected void prepareExecution(boolean resume) throws SQLException, TooManyResourcesClaimed, WebClientException {
+    decideWriterCapacityRequest();
     if (!resume) {
       //Fresh execution => retrieve a new version
       targetVersion = getOrIncreaseVersionSequence();

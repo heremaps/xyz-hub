@@ -81,6 +81,13 @@ public class Config extends BaseConfig {
   public String STEP_PLUGINS;
 
   /**
+   * The estimated uncompressed input size (in bytes) from which an import into an empty layer requests the raised minimum capacity of
+   * its database writer. The job service raises the minimum capacity of the writer for such an import and restores it afterward.
+   * Unset or <= 0: no import requests it.
+   */
+  public Long WRITER_CAPACITY_MIN_INPUT_BYTES;
+
+  /**
    * The maximum number of task queries that may run on one database instance at the same time, up to which an import that
    * writes with the FeatureWriter (PLV8) starts additional tasks. The task queries of all tasked steps and jobs on the database
    * are counted. Unset or <= 0: no limit.
