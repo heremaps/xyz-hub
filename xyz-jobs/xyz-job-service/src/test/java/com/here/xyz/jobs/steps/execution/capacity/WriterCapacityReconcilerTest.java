@@ -46,6 +46,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.services.rds.model.InvalidDbClusterStateException;
+import software.amazon.awssdk.services.rds.model.RdsException;
 
 class WriterCapacityReconcilerTest {
   private static final Instant START = Instant.parse("2026-01-01T00:00:00Z");
@@ -56,6 +57,8 @@ class WriterCapacityReconcilerTest {
   private FakeClusters clusters;
   private MutableClock clock;
   private WriterCapacityReconciler reconciler;
+  //The cluster and minutesWithoutLease of every "WriterCapacity raised" line
+  private List<String> raisedLines;
 
   @BeforeAll
   static void initConfig() {
@@ -67,6 +70,7 @@ class WriterCapacityReconcilerTest {
     clusters = new FakeClusters();
     clusters.add(CLUSTER, NORMAL, MAX);
     clock = new MutableClock(START);
+    raisedLines = new ArrayList<>();
     reconciler = reconciler(Map.of(CLUSTER, NORMAL));
   }
 
@@ -211,7 +215,9 @@ class WriterCapacityReconcilerTest {
   @Test
   void retriesAfterAnInvalidClusterState() {
     clusters.failNextScaling = true;
-    reconciler.runCycle(List.of(lease("job1")));
+    //The tag is set before the failed change, so the cluster counts as raised
+    assertEquals(1, reconciler.runCycle(List.of(lease("job1"))));
+    assertEquals(List.of(CLUSTER + " -"), raisedLines);
     assertEquals(NORMAL, clusters.get(CLUSTER).min);
     assertTrue(clusters.get(CLUSTER).tags.containsKey(RAISED_AT_TAG));
 
@@ -221,6 +227,60 @@ class WriterCapacityReconcilerTest {
     //The tag keeps the time of the first attempt
     assertEquals(START.toString(), clusters.get(CLUSTER).tags.get(RAISED_AT_TAG));
     assertEquals(1, clusters.calls.stream().filter(call -> call.startsWith("addTag")).count());
+  }
+
+  @Test
+  void aFailingRestoreKeepsLoggingTheRaisedCluster() {
+    reconciler.runCycle(List.of(lease("job1")));
+    clusters.calls.clear();
+    clusters.scalingFailure = RdsException.builder().statusCode(403).message("Not authorized to perform rds:ModifyDBCluster").build();
+
+    for (int minute = 0; minute <= 40; minute++) {
+      assertEquals(1, reconciler.runCycle(List.of()), "Minute " + minute);
+      clock.advance(Duration.ofMinutes(1));
+    }
+    assertEquals(CLUSTER + " 40", raisedLines.get(raisedLines.size() - 1));
+    assertEquals(RAISED, clusters.get(CLUSTER).min);
+    assertTrue(clusters.get(CLUSTER).tags.containsKey(RAISED_AT_TAG));
+    assertEquals(List.of(), clusters.calls);
+  }
+
+  @Test
+  void aClusterThatStaysNotAvailableKeepsLoggingTheRaisedCluster() {
+    reconciler.runCycle(List.of(lease("job1")));
+    clusters.calls.clear();
+    clusters.get(CLUSTER).status = "modifying";
+
+    for (int minute = 0; minute <= 40; minute++) {
+      assertEquals(1, reconciler.runCycle(List.of()), "Minute " + minute);
+      clock.advance(Duration.ofMinutes(1));
+    }
+    assertEquals(CLUSTER + " 40", raisedLines.get(raisedLines.size() - 1));
+    assertEquals(List.of(), clusters.calls);
+
+    //The grace period has passed while the cluster was not available
+    clusters.get(CLUSTER).status = "available";
+    assertEquals(0, reconciler.runCycle(List.of()));
+    assertEquals(List.of("setScaling " + CLUSTER + " 0.5-256.0", "removeTag " + CLUSTER + " " + RAISED_AT_TAG), clusters.calls);
+  }
+
+  @Test
+  void aRaiseByAnotherNodeGetsTheFullGracePeriod() {
+    reconciler.runCycle(List.of());
+    clock.advance(Duration.ofMinutes(30));
+    reconciler.runCycle(List.of());
+
+    //Another node of the service raises the cluster for a lease that this node has not seen
+    clusters.get(CLUSTER).min = RAISED;
+    clusters.get(CLUSTER).tags.put(RAISED_AT_TAG, clock.instant().toString());
+    reconciler.runCycle(List.of());
+    clock.advance(Duration.ofMinutes(9));
+    reconciler.runCycle(List.of());
+    assertEquals(List.of(), clusters.calls);
+
+    clock.advance(Duration.ofMinutes(1));
+    reconciler.runCycle(List.of());
+    assertEquals("setScaling " + CLUSTER + " 0.5-256.0", clusters.calls.get(0));
   }
 
   @Test
@@ -288,7 +348,13 @@ class WriterCapacityReconcilerTest {
   }
 
   private WriterCapacityReconciler reconciler(Map<String, Double> listedClusters) {
-    return new WriterCapacityReconciler(clusters, clock, listedClusters, RAISED, 10, 120);
+    return new WriterCapacityReconciler(clusters, clock, listedClusters, RAISED, 10, 120) {
+      @Override
+      void logRaised(String clusterId, int leaseCount, String raisedHours, String minutesWithoutLease, String jobs) {
+        raisedLines.add(clusterId + " " + minutesWithoutLease);
+        super.logRaised(clusterId, leaseCount, raisedHours, minutesWithoutLease, jobs);
+      }
+    };
   }
 
   private Job lease(String jobId) {
@@ -321,6 +387,7 @@ class WriterCapacityReconcilerTest {
     final List<String> calls = new ArrayList<>();
     final List<List<String>> describedIds = new ArrayList<>();
     boolean failNextScaling;
+    RuntimeException scalingFailure;
 
     void add(String id, double min, double max) {
       clusters.put(id, new FakeCluster(id, min, max));
@@ -343,6 +410,8 @@ class WriterCapacityReconcilerTest {
 
     @Override
     public void setScaling(String clusterId, double minCapacity, double maxCapacity) {
+      if (scalingFailure != null)
+        throw scalingFailure;
       if (failNextScaling) {
         failNextScaling = false;
         throw InvalidDbClusterStateException.builder().message("The cluster is being modified").build();
