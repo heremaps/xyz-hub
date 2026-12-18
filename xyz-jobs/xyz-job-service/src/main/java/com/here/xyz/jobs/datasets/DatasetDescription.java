@@ -120,6 +120,16 @@ public abstract class DatasetDescription implements Typed {
     return Future.succeededFuture();
   }
 
+  /**
+   * A map, identified by its ID, read at its version ref.
+   * <p>
+   * Its version ref is not pinned (see {@link #pin(PinRecord)}): the Hub resolves version refs only for spaces, and nothing in the job
+   * service defines which versioned resource the ID of a map refers to. Resolving the ID as a space ID would pin the version of a space
+   * that happens to have that ID, or fail if there is none. None of the compilers of the job service reads a map.
+   * A compiler that supports the replan (see {@link com.here.xyz.jobs.steps.compiler.JobCompilationInterceptor#supportsReplan()}) and
+   * reads a map has to pin it itself, e.g., with a subclass that overrides {@link #pin(PinRecord)}. Otherwise, each compilation of its
+   * jobs resolves the ref again.
+   */
   public static class Map extends Identifiable implements VersionedSource<Map> {
     private Ref versionRef = new Ref(Ref.HEAD);
 

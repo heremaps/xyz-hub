@@ -67,6 +67,7 @@ public class JobCompiler {
    * @return The compiled steps of the job
    */
   public Future<StepGraph> compile(Job job) {
+    //Not supportsReplan(job): a submission without exactly one matching compiler must fail synchronously, without the start-path warning
     if (job.getPinRecord() == null && (job.getSteps() != null || !findInterceptor(job).supportsReplan()))
       return compileWithInterceptor(job);
     PinRecord pins = job.getPinRecord() != null ? job.getPinRecord() : new PinRecord();
@@ -175,7 +176,8 @@ public class JobCompiler {
   /**
    * An error of a compilation that is expected to go away, e.g., an HTTP 5xx or 429 response of a platform API.
    * In a replan of a job right before its first start, the job stays PENDING and the replan is repeated by the next check of the
-   * pending jobs. At submit, it fails the submission like any unexpected error.
+   * pending jobs, up to a limit of failures in a row (see {@code MAX_TRANSIENT_REPLAN_FAILURES} of the job service's config).
+   * At submit, it fails the submission like any unexpected error.
    */
   public static class TransientCompilationError extends RuntimeException {
 
