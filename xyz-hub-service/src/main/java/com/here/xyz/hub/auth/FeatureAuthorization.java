@@ -38,8 +38,16 @@ import com.here.xyz.models.hub.jwt.AttributeMap;
 import com.here.xyz.util.service.HttpException;
 import com.here.xyz.util.service.logging.LogUtil;
 import io.vertx.ext.web.RoutingContext;
+import com.here.xyz.models.hub.FeatureModificationList.IfExists;
+import com.here.xyz.models.hub.FeatureModificationList.IfNotExists;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Stream;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 public class FeatureAuthorization extends Authorization {
+  private static final Logger logger = LogManager.getLogger();
 
   @SuppressWarnings("unchecked")
   public static <X extends FeatureTask> void authorize(X task, Callback<X> callback) {
@@ -115,6 +123,103 @@ public class FeatureAuthorization extends Authorization {
     final XyzHubActionMatrix requestRights = conditionalOpRights(task.space, task.modifyOp, FeatureApi.eraseContent(task.context));
 
     evaluateRights(requestRights, tokenRights, task, callback);
+  }
+
+  /**
+   * Rejects a conditional operation before any feature of its space is loaded if the token has no feature right on the space.
+   * The full check ({@link #authorize}) needs the loaded features to know which entries create, update or delete, so it runs
+   * after loading. Until then, the responses (404 for a missing feature, 409 for a version conflict, 400 for an invalid
+   * input) depend on the stored features, which a caller without rights on the space must not learn.
+   */
+  public static void authorizeFeatureAccess(ConditionalOperation task, Callback<ConditionalOperation> callback) {
+    if (task.getJwt().skipAuth || task.space.isShared()) {
+      callback.call(task);
+      return;
+    }
+
+    if (hasAnyFeatureRight(task.space, getXyzHubMatrix(getJWT(task.context)))) {
+      callback.call(task);
+      return;
+    }
+
+    logger.warn(task.getMarker(), "The token has no feature rights on space {}", task.space.getId());
+    callback.exception(new HttpException(FORBIDDEN, "Insufficient rights. The token has no feature rights on the space."));
+  }
+
+  /**
+   * Rejects a conditional operation before its features are loaded if the token can't perform any of the actions that the
+   * strategies of an entry allow: updateFeatures for PATCH, MERGE or REPLACE, deleteFeatures for DELETE and createFeatures
+   * for CREATE, or readFeatures if an entry only retains or fails. An erase needs deleteFeatures. Otherwise, a token with
+   * some feature right on the space could learn from the responses (404 or 409) whether a feature exists and its version.
+   * The full check ({@link #authorize}) still runs after loading and decides on what each entry actually does.
+   */
+  public static void authorizeStrategies(ConditionalOperation task, Callback<ConditionalOperation> callback) {
+    if (task.getJwt().skipAuth || task.space.isShared()) {
+      callback.call(task);
+      return;
+    }
+
+    if (strategiesAllowed(task.space, task.modifyOp, FeatureApi.eraseContent(task.context),
+        getXyzHubMatrix(getJWT(task.context)))) {
+      callback.call(task);
+      return;
+    }
+
+    logger.warn(task.getMarker(), "The token has none of the feature rights the request needs on space {}", task.space.getId());
+    callback.exception(new HttpException(FORBIDDEN, "Insufficient rights. The token has none of the feature rights the request needs on the space."));
+  }
+
+  /**
+   * Whether the token may perform at least one of the actions that the strategies of each entry allow.
+   *
+   * @param space The space
+   * @param modifyOp The operation with the entries and their strategies
+   * @param eraseContent Whether the request erases the content of the space
+   * @param tokenRights The rights of the token
+   * @return true if every entry, and an erase, is covered by a right of the token
+   */
+  static boolean strategiesAllowed(Space space, ModifyOp<?, ?> modifyOp, boolean eraseContent, ActionMatrix tokenRights) {
+    if (tokenRights == null)
+      return false;
+    final XyzHubAttributeMap spaceAttributes = XyzHubAttributeMap.forValues(space.getOwner(), space.getId(), space.getPackages());
+    if (eraseContent && !tokenRights.matches(new XyzHubActionMatrix().deleteFeatures(spaceAttributes)))
+      return false;
+    if (modifyOp == null)
+      return true;
+    for (ModifyOp.Entry<?> entry : modifyOp.entries) {
+      List<XyzHubActionMatrix> allowed = new ArrayList<>();
+      if (entry.ifExists == IfExists.PATCH || entry.ifExists == IfExists.MERGE || entry.ifExists == IfExists.REPLACE)
+        allowed.add(new XyzHubActionMatrix().updateFeatures(spaceAttributes));
+      else if (entry.ifExists == IfExists.DELETE)
+        allowed.add(new XyzHubActionMatrix().deleteFeatures(spaceAttributes));
+      if (entry.ifNotExists == IfNotExists.CREATE)
+        allowed.add(new XyzHubActionMatrix().createFeatures(spaceAttributes));
+      //An entry that only retains or fails still tells whether the feature exists
+      if (allowed.isEmpty())
+        allowed.add(new XyzHubActionMatrix().readFeatures(spaceAttributes));
+      if (allowed.stream().noneMatch(tokenRights::matches))
+        return false;
+    }
+    return true;
+  }
+
+  /**
+   * Whether the token has at least one of the rights to read, create, update or delete the features of the space.
+   *
+   * @param space The space
+   * @param tokenRights The rights of the token
+   * @return true if at least one of the feature rights matches the space
+   */
+  static boolean hasAnyFeatureRight(Space space, ActionMatrix tokenRights) {
+    if (tokenRights == null)
+      return false;
+    final XyzHubAttributeMap spaceAttributes = XyzHubAttributeMap.forValues(space.getOwner(), space.getId(), space.getPackages());
+    return Stream.<XyzHubActionMatrix>of(
+            new XyzHubActionMatrix().readFeatures(spaceAttributes),
+            new XyzHubActionMatrix().createFeatures(spaceAttributes),
+            new XyzHubActionMatrix().updateFeatures(spaceAttributes),
+            new XyzHubActionMatrix().deleteFeatures(spaceAttributes))
+        .anyMatch(tokenRights::matches);
   }
 
   /**
