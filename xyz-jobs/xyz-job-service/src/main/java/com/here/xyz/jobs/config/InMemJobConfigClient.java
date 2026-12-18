@@ -269,6 +269,19 @@ public class InMemJobConfigClient extends JobConfigClient {
     return Future.succeededFuture();
   }
 
+  @Override
+  public synchronized Future<Void> updateTransientReplanFailures(Job job, int transientReplanFailures) {
+    Job storedJob = copy(jobMap.get(job.getId()));
+    if (storedJob == null || storedJob.getStatus().getState() != State.PENDING)
+      return Future.failedFuture(stateConflict(job, State.PENDING));
+
+    storedJob.setTransientReplanFailures(transientReplanFailures);
+    //Like the DynamoJobConfigClient, keep the stored update time (the deserialization of the copy may have touched the status)
+    storedJob.getStatus().setUpdatedAt(jobMap.get(job.getId()).getStatus().getUpdatedAt());
+    jobMap.put(job.getId(), storedJob);
+    return Future.succeededFuture();
+  }
+
   private static ConditionalCheckFailedException stateConflict(Job job, State expectedPreviousState) {
     return new ConditionalCheckFailedException("The state of job " + job.getId() + " is not " + expectedPreviousState);
   }

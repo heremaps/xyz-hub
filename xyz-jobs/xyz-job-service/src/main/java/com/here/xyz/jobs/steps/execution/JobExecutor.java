@@ -144,7 +144,10 @@ public abstract class JobExecutor implements Initializable {
    * against that plan, so a newer job that conflicts only with the new plan may start next to it.
    * A {@link CompilationError} of the replan fails the job, a transient error (see {@link TransientErrors}) keeps it PENDING, so that
    * the next check of the pending jobs repeats the replan. The pending reason of an earlier check is removed then, as it does not
-   * tell why the job waits anymore.
+   * tell why the job waits anymore. The transient errors in a row are counted in {@link Job#getTransientReplanFailures()}, which is
+   * stored in a write that is conditional on the stored state being PENDING. The transient error that reaches
+   * {@link Config#MAX_TRANSIENT_REPLAN_FAILURES} fails the job. A replan that completes without a transient error resets the number,
+   * also if the job has to wait then.
    * <p>
    * Accepted risk, without a safeguard in the code: a replanned job that waits is stored with its old step graph and its new access
    * plan. If such a job is started later without a replan, which happens only if its compiler does not support the replan anymore
@@ -252,7 +255,9 @@ public abstract class JobExecutor implements Initializable {
         .compose(replanned -> findFusedGraph(replanned).map(fusedGraph -> fusedGraph == null ? replanned : replanned.withSteps(fusedGraph)))
         .compose(replanned -> !hasStepsToExecute(replanned) ? Future.succeededFuture(replanned)
             : findPendingReason(replanned).compose(reason -> reason == null ? Future.succeededFuture(replanned)
-                : recordPendingReasonWithAccessPlan(job, replanned, reason).map((Job) null)))
+                : recordPendingReasonWithAccessPlan(job, replanned, reason)
+                    .compose(v -> resetTransientReplanFailures(job))
+                    .map((Job) null)))
         .recover(t -> handleReplanFailure(job, t));
   }
 
@@ -284,21 +289,86 @@ public abstract class JobExecutor implements Initializable {
    *  otherwise the failed future, so the job is failed like for any other error during its start
    */
   private static Future<Job> handleReplanFailure(Job job, Throwable t) {
-    if (TransientErrors.isTransient(t)) {
-      logger.warn("[{}] Job stays PENDING, because compiling it again right before its start failed with an error that is expected "
-          + "to go away. It is tried again at the next check of the pending jobs.", job.getId(), t);
-      return removePendingReason(job).map((Job) null);
-    }
+    if (TransientErrors.isTransient(t))
+      return handleTransientReplanFailure(job, t).map((Job) null);
 
     CompilationError compilationError = findCompilationError(t);
     if (compilationError == null)
       return Future.failedFuture(t);
 
     logger.error("[{}] The job could not be compiled again right before its start.", job.getId(), t);
+    return failReplannedJob(job, "The job could not be compiled again right before its start.", compilationError.getMessage());
+  }
+
+  /**
+   * Counts the transient error of the replan, see {@link Job#getTransientReplanFailures()}. Below
+   * {@link Config#MAX_TRANSIENT_REPLAN_FAILURES} failures in a row, the job stays PENDING, so that the next check of the pending jobs
+   * repeats the replan. The failure that reaches the limit fails the job. If the job is not PENDING anymore, nothing is changed.
+   */
+  private static Future<Void> handleTransientReplanFailure(Job job, Throwable t) {
+    int failures = job.getTransientReplanFailures() + 1;
+    int maxFailures = Config.instance.MAX_TRANSIENT_REPLAN_FAILURES;
+    return storeTransientReplanFailures(job, failures)
+        .compose(pending -> {
+          if (!pending)
+            return Future.succeededFuture();
+          if (failures < maxFailures) {
+            logger.warn("[{}] Job stays PENDING, because compiling it again right before its start failed with an error that is "
+                + "expected to go away ({} of {} attempts in a row). It is tried again at the next check of the pending jobs.",
+                job.getId(), failures, maxFailures, t);
+            return removePendingReason(job);
+          }
+          String lastError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+          String errorMessage = "The job could not be compiled again right before its start: " + failures + " attempts in a row "
+              + "failed with a transient error. Last error: " + lastError;
+          logger.error("[{}] {}", job.getId(), errorMessage, t);
+          return failReplannedJob(job, errorMessage, lastError).mapEmpty();
+        });
+  }
+
+  /**
+   * Stores the number of transient replan failures of the job, in a write that is conditional on the stored state being PENDING.
+   * Failures are only logged, the returned future always succeeds.
+   *
+   * @return A future with false if the job is not PENDING anymore, otherwise true (also if the write failed for another reason)
+   */
+  private static Future<Boolean> storeTransientReplanFailures(Job job, int failures) {
+    return Future.succeededFuture()
+        .compose(v -> JobConfigClient.getInstance().updateTransientReplanFailures(job, failures))
+        .map(v -> {
+          job.setTransientReplanFailures(failures);
+          return true;
+        })
+        .recover(t -> {
+          if (JobConfigClient.isStateConflict(t)) {
+            logger.info("[{}] Did not store the number of transient replan failures of the job, because its state is not PENDING "
+                + "anymore.", job.getId());
+            return Future.succeededFuture(false);
+          }
+          logger.warn("[{}] Could not store the number of transient replan failures of the job.", job.getId(), t);
+          return Future.succeededFuture(true);
+        });
+  }
+
+  /**
+   * Resets the stored number of transient replan failures of the job after a replan without a transient error, if it is not 0.
+   * Failures are only logged, the returned future always succeeds.
+   */
+  private static Future<Void> resetTransientReplanFailures(Job job) {
+    if (job.getTransientReplanFailures() == 0)
+      return Future.succeededFuture();
+    return storeTransientReplanFailures(job, 0).mapEmpty();
+  }
+
+  /**
+   * Fails the job whose replan failed, with a write that is conditional on the stored state being PENDING.
+   * Failures are only logged, the returned future always succeeds.
+   */
+  private static Future<Job> failReplannedJob(Job job, String errorMessage, String errorCause) {
     job.getStatus()
         .withState(FAILED)
-        .withErrorMessage("The job could not be compiled again right before its start.")
-        .withErrorCause(compilationError.getMessage());
+        .withErrorMessage(errorMessage)
+        .withErrorCause(errorCause);
     return job.storeStatus(PENDING)
         .transform(ar -> {
           if (ar.failed())
@@ -342,6 +412,8 @@ public abstract class JobExecutor implements Initializable {
     int previousStepCount = job.getStatus().getOverallStepCount();
     job.adoptReplan(replanned);
     job.recountSucceededSteps();
+    //The replan completed without a transient error, the reset is stored together with the replanned job
+    job.setTransientReplanFailures(0);
     logger.info("[{}] Compiled the job again right before its start. Steps before: {}, steps now: {}", job.getId(), previousStepCount,
         job.getStatus().getOverallStepCount());
     return hasStepsToExecute(job)

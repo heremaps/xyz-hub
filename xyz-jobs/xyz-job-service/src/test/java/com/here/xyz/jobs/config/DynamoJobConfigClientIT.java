@@ -440,6 +440,37 @@ public class DynamoJobConfigClientIT {
     assertEquals(itemBefore, rawItem(job.getId()));
   }
 
+  @Test
+  public void updateTransientReplanFailuresOnlyWritesTheNumber() throws Exception {
+    Job job = storeJobForConditions("_transientFailures", PENDING, PENDING);
+    Map<String, Object> itemBefore = rawItem(job.getId());
+    assertFalse(itemBefore.containsKey("transientReplanFailures"), "0 must not be stored");
+
+    await(client.updateTransientReplanFailures(job, 3));
+
+    Map<String, Object> itemAfter = rawItem(job.getId());
+    assertTrue(itemAfter.containsKey("transientReplanFailures"));
+    //This includes the update time of the status
+    assertEquals(itemBefore, without(itemAfter, "transientReplanFailures"), "Nothing else of the job item must change");
+    assertEquals(3, await(client.loadJob(job.getId())).getTransientReplanFailures());
+
+    //0 removes the number
+    await(client.updateTransientReplanFailures(job, 0));
+    assertEquals(itemBefore, rawItem(job.getId()));
+    assertEquals(0, await(client.loadJob(job.getId())).getTransientReplanFailures());
+  }
+
+  @Test
+  public void updateTransientReplanFailuresFailsIfTheJobIsNotPending() throws Exception {
+    Job job = storeJobForConditions("_transientFailuresRunning", RUNNING, RUNNING);
+    Map<String, Object> itemBefore = rawItem(job.getId());
+
+    ExecutionException conflict = assertThrows(ExecutionException.class, () -> await(client.updateTransientReplanFailures(job, 1)));
+
+    assertTrue(JobConfigClient.isStateConflict(conflict), "Unexpected error: " + conflict);
+    assertEquals(itemBefore, rawItem(job.getId()));
+  }
+
   /**
    * Reads the job item directly from the table, without deserializing it.
    */

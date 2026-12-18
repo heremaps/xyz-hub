@@ -149,6 +149,13 @@ public class Job implements XyzSerializable {
   @JsonInclude(NON_NULL)
   private PinRecord pinRecord;
   /**
+   * How many times in a row compiling this PENDING job again right before its first start failed with an error that is expected to
+   * go away, see {@link com.here.xyz.jobs.steps.execution.JobExecutor#startExecution(Job, String)}. A replan without such an error
+   * resets it. It is 0, and not stored, for all other jobs. The admin view of the job shows it, the public view does not.
+   */
+  @JsonView(Static.class)
+  private int transientReplanFailures;
+  /**
    * True on the copy of a stored job that is compiled again right before its first start, see {@link #replan()}.
    */
   @JsonIgnore
@@ -1144,6 +1151,15 @@ public class Job implements XyzSerializable {
 
   public void setPinRecord(PinRecord pinRecord) {
     this.pinRecord = pinRecord;
+  }
+
+  @JsonView(Static.class)
+  public int getTransientReplanFailures() {
+    return transientReplanFailures;
+  }
+
+  public void setTransientReplanFailures(int transientReplanFailures) {
+    this.transientReplanFailures = transientReplanFailures;
   }
 
   /**

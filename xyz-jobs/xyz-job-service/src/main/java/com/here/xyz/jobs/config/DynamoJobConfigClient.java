@@ -68,6 +68,7 @@ public class DynamoJobConfigClient extends JobConfigClient {
   //The attribute names of the job item, as in Job#toMap(Static.class)
   private static final String ACCESS_PLAN = "accessPlan";
   private static final String CALCULATED_RESOURCE_LOADS = "calculatedResourceLoads";
+  private static final String TRANSIENT_REPLAN_FAILURES = "transientReplanFailures";
   public static final int MAX_RESOURCE_KEYS = 256;
   public static final IndexDefinition JOB_ID_GSI = new IndexDefinition("jobId");
   public static final IndexDefinition STATE_GSI = new IndexDefinition("state");
@@ -517,6 +518,22 @@ public class DynamoJobConfigClient extends JobConfigClient {
               + (accessPlan != null ? ", #accessPlan = :accessPlan" : " REMOVE #accessPlan"))
           .withConditionExpression("#state = :pending")
           .withNameMap(Map.of("#status", "status", "#pendingReason", "pendingReason", "#state", "state", "#accessPlan", ACCESS_PLAN))
+          .withValueMap(valueMap));
+      return null;
+    });
+  }
+
+  @Override
+  public Future<Void> updateTransientReplanFailures(Job job, int transientReplanFailures) {
+    return dynamoClient.executeQueryAsync(() -> {
+      final Map<String, Object> valueMap = new HashMap<>(Map.of(":pending", PENDING.toString()));
+      if (transientReplanFailures != 0)
+        valueMap.put(":failures", transientReplanFailures);
+      jobTable.updateItem(new UpdateItemSpec()
+          .withPrimaryKey("id", job.getId())
+          .withUpdateExpression(transientReplanFailures != 0 ? "SET #failures = :failures" : "REMOVE #failures")
+          .withConditionExpression("#state = :pending")
+          .withNameMap(Map.of("#failures", TRANSIENT_REPLAN_FAILURES, "#state", "state"))
           .withValueMap(valueMap));
       return null;
     });

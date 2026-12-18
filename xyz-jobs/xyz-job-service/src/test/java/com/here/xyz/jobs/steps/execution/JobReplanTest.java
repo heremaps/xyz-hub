@@ -90,6 +90,11 @@ import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.NotImplementedException;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -141,6 +146,8 @@ public class JobReplanTest {
     previousConfigClient = configClientField().get(null);
     JobCompiler.registerCompilationInterceptor(ReplanCompiler.class);
     JobCompiler.registerCompilationInterceptor(PlainCompiler.class);
+    JobCompiler.registerCompilationInterceptor(AmbiguousCompiler.class);
+    JobCompiler.registerCompilationInterceptor(OtherAmbiguousCompiler.class);
     previousSchedulerState = JobExecutor.loadSchedulerState().result();
   }
 
@@ -148,6 +155,8 @@ public class JobReplanTest {
   public static void tearDown() throws Exception {
     JobCompiler.deregisterCompilationInterceptor(ReplanCompiler.class);
     JobCompiler.deregisterCompilationInterceptor(PlainCompiler.class);
+    JobCompiler.deregisterCompilationInterceptor(AmbiguousCompiler.class);
+    JobCompiler.deregisterCompilationInterceptor(OtherAmbiguousCompiler.class);
     configClientField().set(null, previousConfigClient);
     com.here.xyz.jobs.steps.Config.instance.HUB_ENDPOINT = previousHubEndpoint;
     hub.close();
@@ -430,11 +439,17 @@ public class JobReplanTest {
     Job storedJob = load(job);
     assertEquals(PENDING, storedJob.getStatus().getState());
     assertEquals(oldStepIds, stepIds(storedJob));
-    assertEquals(List.of(), client.writes(job));
+    assertEquals(List.of(transientFailures(1)), client.writes(job));
     assertEquals(PENDING, job.getStatus().getState());
+    assertEquals(1, storedJob.getTransientReplanFailures());
+    assertEquals(1, job.getTransientReplanFailures());
+    //The admin view shows the number, the public view does not
+    assertTrue(XyzSerializable.serialize(storedJob, XyzSerializable.Internal.class).contains("\"transientReplanFailures\":1"));
+    assertFalse(storedJob.toMap(XyzSerializable.Public.class).containsKey("transientReplanFailures"));
 
     //The next check compiles the job again and starts it
     behaviours.put(job.getId(), j -> graph(step(layer, READ_HEAD)));
+    client.clear();
     startUntilExecution(storedJob);
 
     assertEquals(2, compilations(job).size());
@@ -444,6 +459,144 @@ public class JobReplanTest {
     assertEquals(List.of(REPLANNED_RUNNING_SWITCH, "storeJob " + sorted(newStepIds), "deleteStepConfigs " + sorted(oldStepIds),
         START_FAILED), client.writes(job));
     assertFailed(startedJob, START_FAILURE);
+    //The replan without a transient error reset the number, it was stored with the replanned job
+    assertEquals(0, startedJob.getTransientReplanFailures());
+  }
+
+  @Test
+  public void theTenthTransientErrorInARowFailsTheJob() throws Exception {
+    String layer = layer("transientLimit");
+    Job job = storeJob("_transientLimit", ReplanCompiler.DESCRIPTION, PENDING, 100, layer, Claim.readHead(layer), true,
+        step(layer, READ_HEAD));
+    Set<String> oldStepIds = stepIds(job);
+    behaviours.put(job.getId(), j -> {
+      throw new TransientCompilationError("The platform API answered with 502.");
+    });
+
+    for (int attempt = 1; attempt < 10; attempt++) {
+      client.clear();
+      await(JobExecutor.getInstance().startExecution(load(job), null));
+
+      Job storedJob = load(job);
+      assertEquals(PENDING, storedJob.getStatus().getState());
+      assertEquals(attempt, storedJob.getTransientReplanFailures());
+      assertEquals(List.of(transientFailures(attempt)), client.writes(job));
+    }
+    client.clear();
+    Job lastStart = load(job);
+    await(JobExecutor.getInstance().startExecution(lastStart, null));
+
+    assertEquals(10, compilations(job).size());
+    Job storedJob = load(job);
+    assertFailed(storedJob, "The job could not be compiled again right before its start: 10 attempts in a row failed with a transient "
+        + "error. Last error: The platform API answered with 502.");
+    assertEquals("The platform API answered with 502.", storedJob.getStatus().getErrorCause());
+    assertEquals(10, storedJob.getTransientReplanFailures());
+    assertEquals(oldStepIds, stepIds(storedJob));
+    assertEquals(List.of(transientFailures(10), "updateStatus FAILED<-PENDING"), client.writes(job));
+    assertEquals(FAILED, lastStart.getStatus().getState());
+  }
+
+  @Test
+  public void theLimitOfTransientErrorsInARowIsConfigurable() throws Exception {
+    String layer = layer("transientLimitConfig");
+    Job job = storeJob("_transientLimitConfig", ReplanCompiler.DESCRIPTION, PENDING, 100, layer, Claim.readHead(layer), true,
+        step(layer, READ_HEAD));
+    behaviours.put(job.getId(), j -> {
+      throw new TransientCompilationError("The platform API answered with 502.");
+    });
+    client.clear();
+    int previousLimit = Config.instance.MAX_TRANSIENT_REPLAN_FAILURES;
+    Config.instance.MAX_TRANSIENT_REPLAN_FAILURES = 2;
+    try {
+      await(JobExecutor.getInstance().startExecution(job, null));
+      assertEquals(PENDING, load(job).getStatus().getState());
+
+      await(JobExecutor.getInstance().startExecution(load(job), null));
+    }
+    finally {
+      Config.instance.MAX_TRANSIENT_REPLAN_FAILURES = previousLimit;
+    }
+
+    Job storedJob = load(job);
+    assertFailed(storedJob, "The job could not be compiled again right before its start: 2 attempts in a row failed with a transient "
+        + "error. Last error: The platform API answered with 502.");
+    assertEquals(List.of(transientFailures(1), transientFailures(2), "updateStatus FAILED<-PENDING"), client.writes(job));
+  }
+
+  @Test
+  public void aReplanThatHasToWaitResetsTheTransientErrors() throws Exception {
+    String layer = layer("transientWait");
+    Job blocker = storeJob("_transientWait_blocker", PlainCompiler.DESCRIPTION, RUNNING, 100, layer, Claim.readHead(layer), false,
+        step(layer, READ_HEAD));
+    Job job = storeJob("_transientWait", ReplanCompiler.DESCRIPTION, PENDING, 200, layer, Claim.readHead(layer), true,
+        Map.of("transientReplanFailures", 3), step(layer, READ_HEAD));
+    //With the new plan, the job has to wait for the blocker
+    behaviours.put(job.getId(), j -> graph(step(layer, WRITE_ABOVE)));
+    client.clear();
+
+    await(JobExecutor.getInstance().startExecution(job, null));
+
+    Job storedJob = load(job);
+    assertEquals(PENDING, storedJob.getStatus().getState());
+    assertEquals(Kind.RUNNING_CONFLICT.name(), storedJob.getStatus().getPendingReason().getKind());
+    assertEquals(0, storedJob.getTransientReplanFailures());
+    assertEquals(0, job.getTransientReplanFailures());
+    assertEquals(List.of(PENDING_REASON_WITH_ACCESS_PLAN, transientFailures(0)), client.writes(job));
+
+    //So the next transient error is the first one in a row
+    blocker.getStatus().setState(SUCCEEDED);
+    await(blocker.storeStatus(RUNNING));
+    behaviours.put(job.getId(), j -> {
+      throw new TransientCompilationError("The platform API answered with 503.");
+    });
+    client.clear();
+
+    await(JobExecutor.getInstance().startExecution(storedJob, null));
+
+    assertEquals(1, load(job).getTransientReplanFailures());
+    assertEquals(List.of(transientFailures(1), "updatePendingReason"), client.writes(job));
+  }
+
+  @Test
+  public void aStartedReplanResetsTheTransientErrors() throws Exception {
+    String layer = layer("transientStart");
+    Job job = storeJob("_transientStart", ReplanCompiler.DESCRIPTION, PENDING, 100, layer, Claim.readHead(layer), true,
+        Map.of("transientReplanFailures", 3), step(layer, READ_HEAD));
+    Set<String> oldStepIds = stepIds(job);
+    behaviours.put(job.getId(), j -> graph(step(layer, READ_HEAD)));
+    client.clear();
+
+    startUntilExecution(job);
+
+    Job startedJob = load(job);
+    assertEquals(0, startedJob.getTransientReplanFailures());
+    assertEquals(List.of(REPLANNED_RUNNING_SWITCH, "storeJob " + sorted(stepIds(startedJob)), "deleteStepConfigs " + sorted(oldStepIds),
+        START_FAILED), client.writes(job));
+  }
+
+  @Test
+  public void aTransientErrorOfAJobThatIsNotPendingAnymoreChangesNothing() throws Exception {
+    String layer = layer("transientConcurrent");
+    //One failure before the limit
+    Job job = storeJob("_transientConcurrent", ReplanCompiler.DESCRIPTION, PENDING, 100, layer, Claim.readHead(layer), true,
+        Map.of("transientReplanFailures", 9), step(layer, READ_HEAD));
+    behaviours.put(job.getId(), j -> {
+      //Another node starts the job while it is compiled again
+      startConcurrently(j);
+      throw new TransientCompilationError("The platform API answered with 503.");
+    });
+    client.clear();
+
+    await(JobExecutor.getInstance().startExecution(job, null));
+
+    Job storedJob = load(job);
+    assertEquals(RUNNING, storedJob.getStatus().getState());
+    assertEquals(9, storedJob.getTransientReplanFailures());
+    assertEquals(9, job.getTransientReplanFailures());
+    //The conditional write of the number failed, so the job is not failed
+    assertEquals(List.of(RUNNING_SWITCH, transientFailures(10)), client.writes(job));
+    assertEquals(PENDING, job.getStatus().getState());
   }
 
   @Test
@@ -559,6 +712,52 @@ public class JobReplanTest {
   }
 
   @Test
+  public void aJobWithAPinRecordButNoCompilerStartsWithoutReplan() throws Exception {
+    //E.g., the compiler of the job was removed after its submission
+    assertStartsWithoutReplan("_noCompiler", PREFIX + " job without compiler");
+  }
+
+  @Test
+  public void aJobWithAPinRecordAndSeveralCompilersStartsWithoutReplan() throws Exception {
+    assertStartsWithoutReplan("_ambiguous", AmbiguousCompiler.DESCRIPTION);
+  }
+
+  /**
+   * Checks that a stored PENDING job with a pin record, for which the compiler can not be determined, is started without replan, and
+   * that this is logged as a warning.
+   */
+  private void assertStartsWithoutReplan(String suffix, String description) throws Exception {
+    String layer = layer(suffix);
+    Job job = storeJob(suffix, description, PENDING, 100, layer, Claim.readHead(layer), true, step(layer, READ_HEAD));
+    Set<String> stepIds = stepIds(job);
+    client.clear();
+    CapturingAppender appender = new CapturingAppender();
+    org.apache.logging.log4j.core.Logger compilerLogger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger(
+        JobCompiler.class);
+    appender.start();
+    compilerLogger.addAppender(appender);
+    try {
+      startUntilExecution(job);
+
+      //The logging is asynchronous
+      long deadline = System.currentTimeMillis() + 10_000;
+      while (appender.warnings(job).isEmpty() && System.currentTimeMillis() < deadline)
+        Thread.sleep(50);
+      assertEquals(List.of("[" + job.getId() + "] Could not determine whether the compiler of the job supports a replan. Starting the "
+          + "job without replan."), appender.warnings(job));
+    }
+    finally {
+      compilerLogger.removeAppender(appender);
+      appender.stop();
+    }
+    assertTrue(compilations(job).isEmpty());
+    Job startedJob = load(job);
+    assertEquals(stepIds, stepIds(startedJob));
+    assertEquals(List.of(RUNNING_SWITCH, START_FAILED), client.writes(job));
+    assertFailed(startedJob, START_FAILURE);
+  }
+
+  @Test
   public void aResumedJobWithoutExecutionIdIsNotCompiledAgain() throws Exception {
     String layer = layer("resumedWithoutExecutionId");
     Job job = storeJob("_resumedWithoutExecutionId", ReplanCompiler.DESCRIPTION, PENDING, 100, layer, Claim.readHead(layer), true,
@@ -596,7 +795,7 @@ public class JobReplanTest {
     assertEquals(PENDING, storedJob.getStatus().getState());
     assertNull(storedJob.getStatus().getPendingReason());
     assertNull(job.getStatus().getPendingReason());
-    assertEquals(List.of("updatePendingReason"), client.writes(job));
+    assertEquals(List.of(transientFailures(1), "updatePendingReason"), client.writes(job));
   }
 
   @Test
@@ -616,10 +815,11 @@ public class JobReplanTest {
     Job storedJob = load(job);
     assertEquals(PENDING, storedJob.getStatus().getState());
     assertEquals(oldStepIds, stepIds(storedJob));
-    assertEquals(List.of(), client.writes(job));
+    assertEquals(List.of(transientFailures(1)), client.writes(job));
 
     //The next check compiles the job again and starts it
     client.failRunningJobsLoads(null);
+    client.clear();
     startUntilExecution(storedJob);
 
     assertEquals(2, compilations(job).size());
@@ -872,9 +1072,16 @@ public class JobReplanTest {
   private record Compilation(Job job, boolean replan, Map<String, String> sourceRefs) {}
 
   /**
+   * @return How {@link RecordingConfigClient} records the write of the number of transient replan failures
+   */
+  private static String transientFailures(int transientReplanFailures) {
+    return "updateTransientReplanFailures " + transientReplanFailures;
+  }
+
+  /**
    * Records the writes per job ID, in order: storeJob with the step IDs, updateStatus with the new and the expected state,
-   * updatePendingReason, updatePendingReasonAndAccessPlan and deleteStepConfigs with the step IDs. Writes that fail because of a state
-   * conflict are recorded as well.
+   * updatePendingReason, updatePendingReasonAndAccessPlan, updateTransientReplanFailures with the number and deleteStepConfigs with
+   * the step IDs. Writes that fail because of a state conflict are recorded as well.
    */
   private static class RecordingConfigClient extends InMemJobConfigClient {
     private final Map<String, List<String>> writes = new ConcurrentHashMap<>();
@@ -934,6 +1141,12 @@ public class JobReplanTest {
     public synchronized Future<Void> updatePendingReasonAndAccessPlan(Job job, PendingReason pendingReason) {
       record(job.getId(), PENDING_REASON_WITH_ACCESS_PLAN);
       return super.updatePendingReasonAndAccessPlan(job, pendingReason);
+    }
+
+    @Override
+    public synchronized Future<Void> updateTransientReplanFailures(Job job, int transientReplanFailures) {
+      record(job.getId(), transientFailures(transientReplanFailures));
+      return super.updateTransientReplanFailures(job, transientReplanFailures);
     }
 
     @Override
@@ -1025,6 +1238,50 @@ public class JobReplanTest {
     @Override
     public CompilationStepGraph compile(Job job) {
       return compileAndRecord(job);
+    }
+  }
+
+  /**
+   * Supports the replan and chooses the same jobs as {@link OtherAmbiguousCompiler}, so no compiler can be determined for them.
+   */
+  public static class AmbiguousCompiler extends ReplanCompiler {
+    static final String DESCRIPTION = PREFIX + " ambiguous job";
+
+    @Override
+    public boolean chooseMe(Job job) {
+      return DESCRIPTION.equals(job.getDescription());
+    }
+  }
+
+  /**
+   * See {@link AmbiguousCompiler}.
+   */
+  public static class OtherAmbiguousCompiler extends AmbiguousCompiler {}
+
+  /**
+   * Captures the log events of a logger.
+   */
+  private static class CapturingAppender extends AbstractAppender {
+    private final List<LogEvent> events = new CopyOnWriteArrayList<>();
+
+    CapturingAppender() {
+      super(JobReplanTest.class.getSimpleName() + "-" + randomAlpha(5), null, null, true, Property.EMPTY_ARRAY);
+    }
+
+    @Override
+    public void append(LogEvent event) {
+      events.add(event.toImmutable());
+    }
+
+    /**
+     * @return The messages of the warnings about the job
+     */
+    List<String> warnings(Job job) {
+      return events.stream()
+          .filter(event -> event.getLevel() == Level.WARN)
+          .map(event -> event.getMessage().getFormattedMessage())
+          .filter(message -> message.contains(job.getId()))
+          .toList();
     }
   }
 }

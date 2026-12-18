@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -77,6 +78,8 @@ public class JobPinningTest {
   private static volatile boolean stepsReady;
   //Whether the opt-in compiler supports the replan
   private static volatile boolean optIn = true;
+  //If set, the compilers throw it after they recorded the source refs
+  private static volatile RuntimeException compilerFailure;
   //Job ID -> the refs of the source datasets of each compilation (dataset name -> ref)
   private static final Map<String, List<Map<String, String>>> compiledRefs = new ConcurrentHashMap<>();
   private static StubHub hub;
@@ -116,6 +119,7 @@ public class JobPinningTest {
     JobExecutor.applySchedulerState(new SchedulerStatePatch(PAUSED, null, null, null));
     stepsReady = true;
     optIn = true;
+    compilerFailure = null;
   }
 
   @AfterEach
@@ -224,6 +228,23 @@ public class JobPinningTest {
     assertNull(compiledRefs.get(job.getId()));
   }
 
+  @Test
+  public void failingCompilerLeavesTheSubmittedRefsInTheSource() throws Exception {
+    String roadId = PREFIX + "_f_road", laneId = PREFIX + "_f_lane";
+    hub.setHead(roadId, 10);
+    hub.setTag(laneId, "t1", 5);
+    Job job = newJob("_f", OptInCompiler.DESCRIPTION, Map.of("road", space(roadId, Ref.HEAD), "lane", space(laneId, "t1")));
+    compilerFailure = new IllegalStateException("The compiler failed.");
+
+    ExecutionException e = assertThrows(ExecutionException.class, () -> await(job.submit()));
+
+    assertSame(compilerFailure, e.getCause());
+    //The compiler failed behind the swap, it got the pinned source
+    assertEquals(List.of(Map.of("road", "10", "lane", "5")), compiledRefs.get(job.getId()));
+    assertEquals(Map.of("road", "HEAD", "lane", "t1"), refs(job.getSource()));
+    assertEquals(Map.of(roadId, Map.of("HEAD", new Ref(10)), laneId, Map.of("t1", new Ref(5))), job.getPinRecord().toMap());
+  }
+
   private static Job newJob(String idSuffix, String description, Map<String, DatasetDescription> datasets) {
     return new Job().withId(PREFIX + idSuffix).withDescription(description)
         .withSource(new Datasets().withDatasets(new LinkedHashMap<>(datasets))).withTarget(new Files<>()).create();
@@ -251,6 +272,8 @@ public class JobPinningTest {
 
   private static CompilationStepGraph compileAndRecord(Job job) {
     compiledRefs.computeIfAbsent(job.getId(), id -> Collections.synchronizedList(new ArrayList<>())).add(refs(job.getSource()));
+    if (compilerFailure != null)
+      throw compilerFailure;
     return (CompilationStepGraph) new CompilationStepGraph()
         .addExecution(stepsReady ? new ReadyTestStep() : new SimpleTestStep<>("param"));
   }

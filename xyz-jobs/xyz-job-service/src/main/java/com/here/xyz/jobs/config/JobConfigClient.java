@@ -206,6 +206,18 @@ public abstract class JobConfigClient implements Initializable {
   public abstract Future<Void> updatePendingReasonAndAccessPlan(Job job, PendingReason pendingReason);
 
   /**
+   * Updates only the number of transient replan failures of the specified job ({@link Job#getTransientReplanFailures()}).
+   * Like {@link #updatePendingReason(Job, PendingReason)}, the update is conditional on the job's stored state being PENDING and does
+   * not change the status' update time, nor any other part of the job.
+   *
+   * @param job The job of which to update the number
+   * @param transientReplanFailures The new number, 0 removes the stored one
+   * @return A future which succeeds if the update was performed and fails if there was an error or the stored state of the job was
+   *  not PENDING (see {@link #isStateConflict(Throwable)})
+   */
+  public abstract Future<Void> updateTransientReplanFailures(Job job, int transientReplanFailures);
+
+  /**
    * Updates only one step of the specified job without overwriting the whole job configuration.
    * A step that is stored in a final state already is not overwritten.
    * @param job The job of which to update one step
