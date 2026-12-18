@@ -76,4 +76,20 @@ class XyzSpaceTableHelperTest {
     assertTrue(sql.contains("set_config('lock_timeout', '1''0ms', true)"), sql);
     assertFalse(sql.contains("ta'ble"), sql);
   }
+
+  @Test
+  void setsTheCacheOfTheSequenceOfI() {
+    String sql = XyzSpaceTableHelper.buildSetISequenceCacheQuery("public", "test-table", 1000).substitute().text();
+    assertTrue(sql.endsWith(" ALTER SEQUENCE IF EXISTS \"public\".\"test-table_i_seq\" CACHE 1000"), sql);
+  }
+
+  @ParameterizedTest
+  @EnumSource(TableLayout.class)
+  void spaceTablesCreateTheSequenceOfIWithoutACache(TableLayout layout) {
+    String sql = XyzSpaceTableHelper.buildCreateSpaceTableQueries("public", "test-table", "logical-space", layout).stream()
+        .map(query -> query.substitute().text())
+        .collect(Collectors.joining("\n"));
+    assertTrue(sql.contains("i BIGSERIAL"), sql);
+    assertFalse(sql.contains("CACHE"), sql);
+  }
 }

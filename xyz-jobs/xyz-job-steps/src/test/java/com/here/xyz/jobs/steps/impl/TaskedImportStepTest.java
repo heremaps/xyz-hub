@@ -636,6 +636,7 @@ public class TaskedImportStepTest extends StepTest {
 
       String triggerDefinition = loadImportTriggerDefinition(rootTable);
       Assertions.assertNotNull(triggerDefinition, "The resume has to recreate the dropped import trigger");
+      Assertions.assertEquals(1000, loadISequenceCache(rootTable), "The import into an empty layer has to cache the sequence of i");
       Assertions.assertTrue(triggerDefinition.endsWith("tasked_import_from_s3_trigger_for_empty_layer('ANONYMOUS', '"
               + targetVersion + "', 'false')"), "The import trigger has to use the version persisted in the task items, but is: "
               + triggerDefinition);
@@ -648,6 +649,7 @@ public class TaskedImportStepTest extends StepTest {
       Assertions.assertEquals(targetVersion, statsAfter.getMaxVersion().getValue());
       checkStatistics(40, resumedStep.loadUserOutputs());
       Assertions.assertNull(loadImportTriggerDefinition(rootTable), "The import trigger has to be dropped after the import");
+      Assertions.assertEquals(1, loadISequenceCache(rootTable), "The cache of the sequence of i has to be removed after the import");
     }
     finally {
       deleteAllJobTables(List.of(step.getId()));
@@ -687,6 +689,7 @@ public class TaskedImportStepTest extends StepTest {
 
       Assertions.assertNull(loadImportTriggerDefinition(rootTable),
               "A step which got finalized while resetting its task items must not recreate the import trigger");
+      Assertions.assertEquals(1, loadISequenceCache(rootTable), "A finalized step must not leave the cache of the sequence of i");
       Assertions.assertEquals(40L, getStatistics(SPACE_ID).getCount().getValue());
     }
     finally {
@@ -735,6 +738,21 @@ public class TaskedImportStepTest extends StepTest {
       statement.setString(1, "public.\"" + rootTable + "\"");
       try (ResultSet rs = statement.executeQuery()) {
         return rs.next() ? rs.getString(1) : null;
+      }
+    }
+  }
+
+  /**
+   * @return The number of values a session preallocates from the sequence of the column i of the root table
+   */
+  private long loadISequenceCache(String rootTable) throws SQLException {
+    try (Connection connection = getTestDatabaseConnection();
+         PreparedStatement statement = connection.prepareStatement(
+                 "SELECT seqcache FROM pg_sequence WHERE seqrelid = pg_get_serial_sequence(?, 'i')::REGCLASS")) {
+      statement.setString(1, "public.\"" + rootTable + "\"");
+      try (ResultSet rs = statement.executeQuery()) {
+        Assertions.assertTrue(rs.next(), "The root table has no sequence for i");
+        return rs.getLong(1);
       }
     }
   }

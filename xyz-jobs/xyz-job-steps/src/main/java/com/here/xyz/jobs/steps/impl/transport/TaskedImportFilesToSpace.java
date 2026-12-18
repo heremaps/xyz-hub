@@ -83,6 +83,8 @@ import java.util.Optional;
 public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportFilesToSpace, ImportInput, ImportOutput> {
   private static final long MAX_INPUT_BYTES_FOR_KEEP_INDICES = 1l * 1024 * 1024 * 1024;
   private static final int MIN_FEATURE_COUNT_IN_TARGET_TABLE_FOR_KEEP_INDICES = 5_000_000;
+  //Values of the sequence of i which each session of an import into an empty layer preallocates
+  private static final int EMPTY_LAYER_IMPORT_I_SEQUENCE_CACHE = 1000;
   private static final boolean EXPRESS_IMPORT_ENABLED =
       !"false".equalsIgnoreCase(System.getenv("EXPRESS_IMPORT_ENABLED"));
 
@@ -338,15 +340,26 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
       //Pre-create two spare history partitions to avoid concurrency issue with hub requests. (also for resumes)
       createSpareHistoryPartitions(targetVersion);
     }
-    else if (!format.equals(FAST_IMPORT_INTO_EMPTY)) {
-      //Import into an empty, non-composite, layer - the targetVersion gets persisted in the trigger.
-      //NOTE: The trigger is (re)created on every resume as well, because it might have been dropped in between,
-      //e.g., together with the outdated script version its trigger function belongs to.
-      infoLog(STEP_EXECUTE, "ensureDbResources - Import into empty layer detected! Create Trigger with targetVersion "
-              + targetVersion + ".");
-      runWriteQuerySync(getQueryBuilder().buildCreateImportTriggerForEmptyLayers(space().getOwner(), targetVersion, retainMetadata),
-              db(), 0);
+    else {
+      //Import into an empty layer: only the import tasks write, each loading its file in one transaction, so their values of i
+      //interleave and commit out of order anyway. With a cache, they do not all lock the one sequence page for every row.
+      //finalCleanUp() removes the cache, so that the writes after the import get values of i in their insert order again.
+      runWriteQuerySync(buildSetISequenceCacheQuery(EMPTY_LAYER_IMPORT_I_SEQUENCE_CACHE), db(), 0);
+
+      if (!format.equals(FAST_IMPORT_INTO_EMPTY)) {
+        //Import into an empty, non-composite, layer - the targetVersion gets persisted in the trigger.
+        //NOTE: The trigger is (re)created on every resume as well, because it might have been dropped in between,
+        //e.g., together with the outdated script version its trigger function belongs to.
+        infoLog(STEP_EXECUTE, "ensureDbResources - Import into empty layer detected! Create Trigger with targetVersion "
+                + targetVersion + ".");
+        runWriteQuerySync(getQueryBuilder().buildCreateImportTriggerForEmptyLayers(space().getOwner(), targetVersion, retainMetadata),
+                db(), 0);
+      }
     }
+  }
+
+  private SQLQuery buildSetISequenceCacheQuery(int cache) throws WebClientException {
+    return XyzSpaceTableHelper.buildSetISequenceCacheQuery(getSchema(db()), getRootTableName(space()), cache);
   }
 
   private void createSpareHistoryPartitions(long version) throws SQLException, TooManyResourcesClaimed, WebClientException {
@@ -366,8 +379,11 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
 
   @Override
   protected void finalCleanUp(boolean noTasksCreated) throws WebClientException, SQLException, TooManyResourcesClaimed {
-    if(!useFeatureWriter())
+    if(!useFeatureWriter()) {
+      //Before the trigger, so that a missing trigger also means that the cache is removed
+      runWriteQuerySync(buildSetISequenceCacheQuery(1), db(), 0);
       runWriteQuerySync(getQueryBuilder().buildTriggerCleanUpStatement(), db(), 0);
+    }
 
     //Currently the temporary tables are only used for the import into non-empty layers (feature writer).
     //Only for failed steps there will be remaining tmp_tables. We keep the tables for a possible resume of the job.
