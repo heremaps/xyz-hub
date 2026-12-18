@@ -44,6 +44,7 @@ import com.here.xyz.jobs.steps.Config;
 import com.here.xyz.jobs.steps.S3DataFile;
 import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.execution.StepException;
+import com.here.xyz.jobs.steps.execution.db.WriterCapacityMetric;
 import com.here.xyz.jobs.steps.impl.tools.ResourceAndTimeCalculator;
 import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.ImportInput;
 import com.here.xyz.jobs.steps.impl.transport.tasks.outputs.ImportOutput;
@@ -75,6 +76,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.DoubleSupplier;
 
 /**
  * This step imports a set of user provided inputs and imports their data into a specified space. This step produces exactly one output of
@@ -165,6 +167,9 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
 
   @JsonView({Internal.class, Static.class})
   private int inputFileCount = -1;
+
+  @JsonIgnore
+  private boolean writerCapacityReachedLogged;
 
   //Compilers can decide max allowed import size. Set default to 200G for normal use-case
   @JsonIgnore
@@ -406,6 +411,88 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
    */
   static boolean requestsWriterCapacity(boolean featureWriter, long inputBytes, Long minInputBytes) {
     return !featureWriter && minInputBytes != null && minInputBytes > 0 && inputBytes >= minInputBytes;
+  }
+
+  /**
+   * The hard limit of {@link Config#EMPTY_LAYER_IMPORT_THREAD_COUNT}. A higher limit needs a change of the task claim path, which holds
+   * the step lock until the claim's commit.
+   */
+  static final int MAX_EMPTY_LAYER_IMPORT_THREAD_COUNT = 64;
+
+  /**
+   * The concurrency limits of an import.
+   *
+   * @param maxThreadCount The limit the ramp-up grows to
+   * @param initialThreadCount The limit at the start of the ramp-up
+   * @param writerCapacityReached Whether the import runs with the task count for a writer with the raised capacity
+   */
+  record EmptyLayerConcurrency(int maxThreadCount, int initialThreadCount, boolean writerCapacityReached) {}
+
+  /**
+   * An import that has requested the raised writer capacity runs with {@link Config#EMPTY_LAYER_IMPORT_THREAD_COUNT} tasks (at most
+   * {@link #MAX_EMPTY_LAYER_IMPORT_THREAD_COUNT}), and without ramp-up if {@link Config#EMPTY_LAYER_IMPORT_NO_RAMP_UP} is set, once the
+   * minimum capacity and the current capacity of its writer are at least {@link Config#EMPTY_LAYER_IMPORT_MIN_WRITER_ACU}.
+   * Otherwise, it keeps the default limits. The current capacity is only read if all other conditions are met.
+   *
+   * @param leased Whether the import has requested the raised writer capacity for a known cluster
+   * @param writerMinUnits The minimum capacity of the writer's cluster
+   * @param writerCurrentUnits Reads the current capacity of the writer, -1 if it is unknown
+   * @param threadCount The setting {@link Config#EMPTY_LAYER_IMPORT_THREAD_COUNT}
+   * @param noRampUp The setting {@link Config#EMPTY_LAYER_IMPORT_NO_RAMP_UP}
+   * @param minWriterAcu The setting {@link Config#EMPTY_LAYER_IMPORT_MIN_WRITER_ACU}
+   * @param defaultMax The default limit the ramp-up grows to
+   * @param defaultInitial The default limit at the start of the ramp-up
+   */
+  static EmptyLayerConcurrency emptyLayerConcurrency(boolean leased, double writerMinUnits, DoubleSupplier writerCurrentUnits,
+      Integer threadCount, Boolean noRampUp, Integer minWriterAcu, int defaultMax, int defaultInitial) {
+    boolean writerCapacityReached = leased
+        && threadCount != null && threadCount > 0
+        && minWriterAcu != null && minWriterAcu > 0
+        && writerMinUnits >= minWriterAcu
+        && writerCurrentUnits.getAsDouble() >= minWriterAcu;
+    if (!writerCapacityReached)
+      return new EmptyLayerConcurrency(defaultMax, defaultInitial, false);
+    int maxThreadCount = Math.min(threadCount, MAX_EMPTY_LAYER_IMPORT_THREAD_COUNT);
+    return new EmptyLayerConcurrency(maxThreadCount, Boolean.TRUE.equals(noRampUp) ? maxThreadCount : defaultInitial, true);
+  }
+
+  @Override
+  protected int getMaxThreadCount() {
+    return currentConcurrency().maxThreadCount();
+  }
+
+  @Override
+  protected int getInitialThreadCount() {
+    return currentConcurrency().initialThreadCount();
+  }
+
+  /**
+   * The concurrency limits valid right now, see {@link #emptyLayerConcurrency(boolean, double, DoubleSupplier, Integer, Boolean, Integer,
+   * int, int)}. Evaluated on every call, so that the limits follow the writer's capacity.
+   */
+  private EmptyLayerConcurrency currentConcurrency() {
+    int defaultMax = super.getMaxThreadCount();
+    int defaultInitial = super.getInitialThreadCount();
+    EmptyLayerConcurrency defaults = new EmptyLayerConcurrency(defaultMax, defaultInitial, false);
+    if (!writerCapacityRequested || writerClusterId == null || Config.instance == null)
+      return defaults;
+    try {
+      Config config = Config.instance;
+      double writerMinUnits = dbWriter().getMinUnits();
+      EmptyLayerConcurrency concurrency = emptyLayerConcurrency(true, writerMinUnits,
+          () -> WriterCapacityMetric.currentWriterUnits(writerClusterId), config.EMPTY_LAYER_IMPORT_THREAD_COUNT,
+          config.EMPTY_LAYER_IMPORT_NO_RAMP_UP, config.EMPTY_LAYER_IMPORT_MIN_WRITER_ACU, defaultMax, defaultInitial);
+      if (concurrency.writerCapacityReached() && !writerCapacityReachedLogged) {
+        writerCapacityReachedLogged = true;
+        infoLog(STEP_EXECUTE, "Writer capacity reached: cluster=" + writerClusterId + " minCapacity=" + writerMinUnits
+            + " maxThreadCount=" + concurrency.maxThreadCount() + " initialThreadCount=" + concurrency.initialThreadCount());
+      }
+      return concurrency;
+    }
+    catch (WebClientException e) {
+      warnLog(STEP_EXECUTE, "Could not check the writer capacity, keeping the default concurrency. Reason: " + e.getMessage());
+      return defaults;
+    }
   }
 
   @Override
