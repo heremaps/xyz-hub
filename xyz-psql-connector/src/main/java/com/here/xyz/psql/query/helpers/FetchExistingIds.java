@@ -45,8 +45,7 @@ public class FetchExistingIds extends QueryRunner<FetchIdsInput, List<String>> {
    */
   @Override
   protected SQLQuery buildQuery(FetchIdsInput input) throws SQLException, ErrorResponseException {
-    List<List<String>> idGroups = HashLeafIdGroups.load(getDataSourceProvider(), isUseReadReplica(), getSchema(), input.targetTable,
-        input.idsToFetch);
+    List<List<String>> idGroups = loadIdGroups(input);
     if (idGroups == null)
       return new SQLQuery("SELECT id FROM ${schema}.${table} WHERE id = ANY(#{ids})")
           .withVariable(SCHEMA, getSchema())
@@ -60,6 +59,13 @@ public class FetchExistingIds extends QueryRunner<FetchIdsInput, List<String>> {
           .withVariable(TABLE, input.targetTable)
           .withQueryFragment("ids", HashLeafIdGroups.buildIdListFilter(group, "ids_g" + arms.size())));
     return HashLeafIdGroups.unionAll(arms);
+  }
+
+  /**
+   * @return The ids to fetch grouped by the leaf of the head of the target table, or null to keep one filter over all ids
+   */
+  protected List<List<String>> loadIdGroups(FetchIdsInput input) {
+    return HashLeafIdGroups.load(getDataSourceProvider(), isUseReadReplica(), getSchema(), input.targetTable, input.idsToFetch);
   }
 
   @Override

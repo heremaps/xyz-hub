@@ -25,6 +25,7 @@ import com.here.xyz.util.db.SQLQuery;
 import com.here.xyz.util.db.datasource.DataSourceProvider;
 import com.here.xyz.util.runtime.FunctionRuntime;
 import java.sql.Array;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -85,6 +86,16 @@ public class HashLeafIdGroups {
    */
   public static List<List<String>> load(DataSourceProvider dataSourceProvider, boolean useReplica, String schema, String rootTable,
       Collection<String> ids) {
+    return load(dataSourceProvider, schema, rootTable, ids,
+        distinctIds -> buildGroupingQuery(schema, rootTable, distinctIds).run(dataSourceProvider, HashLeafIdGroups::readLeafIds,
+            useReplica));
+  }
+
+  /**
+   * {@link #load(DataSourceProvider, boolean, String, String, Collection)} with the grouping query run by {@code leafQuery}
+   */
+  static List<List<String>> load(DataSourceProvider dataSourceProvider, String schema, String rootTable, Collection<String> ids,
+      LeafQuery leafQuery) {
     if (ids == null || ids.size() < 2)
       return null;
 
@@ -103,19 +114,7 @@ public class HashLeafIdGroups {
 
     LeafIds leafIds;
     try {
-      leafIds = buildGroupingQuery(schema, rootTable, distinctIds).run(dataSourceProvider, rs -> {
-        int leaves = 0;
-        Map<String, Integer> remainderOfId = new HashMap<>();
-        while (rs.next()) {
-          leaves++;
-          int remainder = rs.getInt("remainder");
-          Array leafIdArray = rs.getArray("ids");
-          if (leafIdArray != null)
-            for (String id : (String[]) leafIdArray.getArray())
-              remainderOfId.putIfAbsent(id, remainder);
-        }
-        return new LeafIds(leaves, remainderOfId);
-      }, useReplica);
+      leafIds = leafQuery.run(distinctIds);
     }
     catch (SQLException e) {
       logger.warn("{} Could not group the ids by hash partition for the table {}.{}, reading them with one filter.",
@@ -123,14 +122,25 @@ public class HashLeafIdGroups {
       return null;
     }
 
-    if (leafIds.leaves() == 0) {
+    if (leafIds.leaves() == 0)
       NOT_HASHED.put(cacheKey, true);
+    return groups(distinctIds, leafIds.leaves(), leafIds.remainderOfId());
+  }
+
+  /**
+   * @param distinctIds The distinct requested ids, in the order of the request
+   * @param leaves The number of leaves of the head, 0 if the head is not hash-partitioned
+   * @param remainderOfId The remainder of the leaf of each requested id that falls into a leaf
+   * @return The ids grouped by remainder as described for {@link #load(DataSourceProvider, boolean, String, String, Collection)},
+   *  or null if there is no leaf, if all ids fall into one leaf or if an id falls into no leaf
+   */
+  static List<List<String>> groups(Set<String> distinctIds, int leaves, Map<String, Integer> remainderOfId) {
+    if (leaves == 0)
       return null;
-    }
 
     Map<Integer, List<String>> groups = new TreeMap<>();
     for (String id : distinctIds) {
-      Integer remainder = leafIds.remainderOfId().get(id);
+      Integer remainder = remainderOfId.get(id);
       if (remainder == null)
         //A head that lacks the leaf of this id. The id can still have rows in a history partition, so keep today's filter.
         return null;
@@ -138,6 +148,20 @@ public class HashLeafIdGroups {
     }
 
     return groups.size() < 2 ? null : new ArrayList<>(groups.values());
+  }
+
+  private static LeafIds readLeafIds(ResultSet rs) throws SQLException {
+    int leaves = 0;
+    Map<String, Integer> remainderOfId = new HashMap<>();
+    while (rs.next()) {
+      leaves++;
+      int remainder = rs.getInt("remainder");
+      Array leafIdArray = rs.getArray("ids");
+      if (leafIdArray != null)
+        for (String id : (String[]) leafIdArray.getArray())
+          remainderOfId.putIfAbsent(id, remainder);
+    }
+    return new LeafIds(leaves, remainderOfId);
   }
 
   /**
@@ -194,5 +218,17 @@ public class HashLeafIdGroups {
     return "\"" + identifier.replace("\"", "\"\"") + "\"";
   }
 
-  private record LeafIds(int leaves, Map<String, Integer> remainderOfId) {}
+  /**
+   * Runs the grouping query of {@link #buildGroupingQuery(String, String, Collection)} for the distinct requested ids.
+   */
+  @FunctionalInterface
+  interface LeafQuery {
+    LeafIds run(Set<String> distinctIds) throws SQLException;
+  }
+
+  /**
+   * @param leaves The number of leaves of the head, 0 if the head is not hash-partitioned
+   * @param remainderOfId The remainder of the leaf of each requested id that falls into a leaf
+   */
+  record LeafIds(int leaves, Map<String, Integer> remainderOfId) {}
 }

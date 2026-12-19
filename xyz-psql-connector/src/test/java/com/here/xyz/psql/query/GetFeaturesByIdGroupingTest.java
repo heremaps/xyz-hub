@@ -24,27 +24,24 @@ import static com.here.xyz.util.db.ConnectorParameters.TableLayout.NEW_LAYOUT;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.here.xyz.events.GetFeaturesByIdEvent;
 import com.here.xyz.events.LoadFeaturesEvent;
 import com.here.xyz.models.hub.Ref;
-import com.here.xyz.psql.query.helpers.HashLeafIdGroups;
+import com.here.xyz.psql.query.helpers.FetchExistingIds;
+import com.here.xyz.psql.query.helpers.FetchExistingIds.FetchIdsInput;
 import com.here.xyz.util.db.SQLQuery;
-import com.here.xyz.util.db.datasource.DataSourceProvider;
-import com.here.xyz.util.db.datasource.DatabaseSettings;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.regex.Pattern;
-import java.util.stream.IntStream;
-import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 
 /**
- * The read by ids on a hash-partitioned head: one arm per group of ids, and today's query wherever the ids are not grouped.
+ * The read by ids and {@link FetchExistingIds} on a hash-partitioned head: one arm per group of ids, and today's query wherever the
+ * ids are not grouped.
  */
 class GetFeaturesByIdGroupingTest {
   private static final List<String> IDS = List.of("a", "b", "c", "d", "e");
@@ -100,37 +97,22 @@ class GetFeaturesByIdGroupingTest {
   }
 
   @Test
-  void idListFilter() {
-    assertEquals("FALSE", HashLeafIdGroups.buildIdListFilter(List.of(), "ids_g0").text());
-    SQLQuery filter = HashLeafIdGroups.buildIdListFilter(List.of("x", "y"), "ids_g3");
-    assertEquals("id IN (#{ids_g3_0}, #{ids_g3_1})", filter.text());
-    assertEquals(Map.of("ids_g3_0", "x", "ids_g3_1", "y"), filter.getNamedParameters());
+  void groupedFetchExistingIdsHasOneArmPerGroup() throws Exception {
+    SQLQuery query = new GroupedFetchExistingIds(GROUPS).build();
+    String text = query.text();
+    assertEquals(1, occurrences(text, " UNION ALL "), text);
+    assertTrue(text.contains("WHERE id IN (?, ?)") && text.contains("WHERE id IN (?, ?, ?)"), text);
+    assertFalse(text.contains("= ANY("), text);
+    //Each id is bound once, in the arm of its group
+    assertEquals(List.of("b", "d", "a", "c", "e"), query.parameters());
   }
 
   @Test
-  void idsAreNotGroupedOutsideTheLimitsWithoutTouchingTheDatabase() {
-    DataSourceProvider unusable = new DataSourceProvider(null) {
-      @Override
-      public DataSource getReader() {
-        throw new IllegalStateException("The database must not be used");
-      }
-
-      @Override
-      public DataSource getWriter() {
-        throw new IllegalStateException("The database must not be used");
-      }
-
-      @Override
-      public DatabaseSettings getDatabaseSettings() {
-        throw new IllegalStateException("The database must not be used");
-      }
-
-      @Override
-      public void close() {}
-    };
-    List<String> tooMany = IntStream.rangeClosed(0, HashLeafIdGroups.MAX_GROUPED_IDS).mapToObj(i -> "id" + i).toList();
-    for (List<String> ids : List.of(List.<String>of(), List.of("a"), List.of("a", "a"), tooMany))
-      assertNull(HashLeafIdGroups.load(unusable, true, "public", "t", ids), ids.size() + " ids");
+  void withoutGroupsFetchExistingIdsIsTodays() throws Exception {
+    SQLQuery query = new GroupedFetchExistingIds(null).build();
+    assertEquals("/*labels({\"queryId\":\"test\"})*/ SELECT id FROM \"public\".\"t\" WHERE id = ANY(?)", query.text());
+    assertEquals(1, query.parameters().size());
+    assertArrayEquals(IDS.toArray(), (Object[]) query.parameters().get(0));
   }
 
   private static void assertTodaysFilter(SQLQuery query) {
@@ -178,6 +160,35 @@ class GetFeaturesByIdGroupingTest {
     int loads();
 
     SQLQuery build() throws Exception;
+  }
+
+  private static class GroupedFetchExistingIds extends FetchExistingIds {
+    private final FetchIdsInput input;
+    private final List<List<String>> groups;
+
+    GroupedFetchExistingIds(List<List<String>> groups) throws Exception {
+      this(new FetchIdsInput("t", IDS), groups);
+    }
+
+    private GroupedFetchExistingIds(FetchIdsInput input, List<List<String>> groups) throws Exception {
+      super(input);
+      this.input = input;
+      this.groups = groups;
+    }
+
+    @Override
+    protected List<List<String>> loadIdGroups(FetchIdsInput input) {
+      return groups;
+    }
+
+    @Override
+    protected String getSchema() {
+      return "public";
+    }
+
+    SQLQuery build() throws Exception {
+      return buildQuery(input).withQueryId("test").substitute();
+    }
   }
 
   private static GetFeatures<?, ?> getFeaturesById(GetFeaturesByIdEvent event, List<List<String>> groups) {
