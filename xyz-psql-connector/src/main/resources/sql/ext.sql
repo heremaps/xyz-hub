@@ -374,13 +374,15 @@ $BODY$
 			RETURN bboxx;
 		ELSE
 			IF (SELECT relkind FROM pg_class WHERE oid = to_regclass(format('%I.%I', schema, space_id))) = 'p' THEN
-				/** A partitioned table has no storage of its own: combine the estimated extents of its leaves (NULL without statistics) */
+				/** A partitioned table has no storage of its own: combine the estimated extents of its leaves (NULL without statistics).
+				    ST_Extent skips the NULLs. A filter on the extent would be pushed down to the scan of pg_class and call
+				    ST_EstimatedExtent for tables without the column geo. */
 				SELECT ST_Extent(e::geometry) INTO bboxx FROM (
 					SELECT ST_EstimatedExtent(n.nspname, c.relname, 'geo') AS e
 					FROM xyz_tree_leaves(to_regclass(format('%I.%I', schema, space_id))) l
 						JOIN pg_class c ON c.oid = l
 						JOIN pg_namespace n ON n.oid = c.relnamespace
-				) leaf_extents WHERE e IS NOT NULL;
+				) leaf_extents;
 			ELSE
 				EXECUTE
 					format( 'select ST_EstimatedExtent('''||schema||''','''||space_id||''', ''geo'')') INTO bboxx;
