@@ -26,10 +26,12 @@ import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HEAD_TABLE_SUFFIX;
 import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.hashedHeadLeafName;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.here.xyz.XyzSerializable;
 import com.here.xyz.events.GetStatisticsEvent;
+import com.here.xyz.events.GetStorageStatisticsEvent;
 import com.here.xyz.events.PropertiesQuery;
 import com.here.xyz.events.SearchForFeaturesEvent;
 import com.here.xyz.models.geojson.coordinates.BBox;
@@ -38,11 +40,14 @@ import com.here.xyz.models.hub.Space;
 import com.here.xyz.psql.query.EraseSpace;
 import com.here.xyz.psql.query.GetFastStatistics;
 import com.here.xyz.psql.query.GetStatistics;
+import com.here.xyz.psql.query.GetStorageStatistics;
 import com.here.xyz.psql.query.helpers.GetTablesWithComment;
 import com.here.xyz.psql.query.helpers.GetTablesWithComment.GetTablesWithCommentInput;
 import com.here.xyz.responses.ErrorResponse;
 import com.here.xyz.responses.StatisticsResponse;
 import com.here.xyz.responses.StatisticsResponse.PropertyStatistics;
+import com.here.xyz.responses.StorageStatistics;
+import com.here.xyz.responses.StorageStatistics.SpaceByteSizes;
 import com.here.xyz.responses.XyzError;
 import com.here.xyz.responses.XyzResponse;
 import com.here.xyz.util.db.SQLQuery;
@@ -55,6 +60,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -74,6 +80,7 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
   private static final String HASHED = PREFIX + "_h";
   private static final int ROWS = 20_000;
   private static final List<String> spaces = new ArrayList<>();
+  private static final List<String> detachedHeads = new ArrayList<>();
 
   @BeforeAll
   public static void setup() throws Exception {
@@ -90,6 +97,9 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
 
   @AfterAll
   public static void tearDown() throws Exception {
+    //A detached head has to go first, its default of the column i depends on the sequence of the root
+    for (String head : detachedHeads)
+      execute("DROP TABLE IF EXISTS " + qualified(head));
     for (String space : spaces)
       invokeDeleteTestSpace(defaultTestConnectorParams, space, Map.of(TABLE_NAME, space));
   }
@@ -230,6 +240,38 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
     XyzResponse response = searchNonIndexedProperty(table);
     assertTrue(response instanceof FeatureCollection, response.getClass().getSimpleName());
     assertEquals(1, ((FeatureCollection) response).getFeatures().size());
+  }
+
+  @Test
+  public void storageStatisticsSumTheLeaves() throws Exception {
+    StorageStatistics statistics = storageStatistics(SINGLE, HASHED);
+    assertEquals(Set.of(SINGLE, HASHED), statistics.getByteSizes().keySet());
+    SpaceByteSizes single = statistics.getByteSizes().get(SINGLE), hashed = statistics.getByteSizes().get(HASHED);
+    for (SpaceByteSizes sizes : List.of(single, hashed)) {
+      assertTrue(sizes.getContentBytes().getValue() > 0, sizes.getContentBytes().getValue().toString());
+      assertTrue(sizes.getSearchablePropertiesBytes().getValue() > 0);
+      assertNotNull(sizes.getHistoryBytes());
+    }
+    assertEquals(single.getContentBytes().getValue(), hashed.getContentBytes().getValue(), single.getContentBytes().getValue() * 0.2);
+  }
+
+  @Test
+  public void storageStatisticsOfADetachedHead() throws Exception {
+    String table = createSpace(PREFIX + "_dh", true);
+    insertRows(table, 1, 1_000);
+    detachedHeads.add(head(table));
+    execute("ALTER TABLE " + qualified(table) + " DETACH PARTITION " + qualified(head(table)));
+    SpaceByteSizes sizes = storageStatistics(table).getByteSizes().get(table);
+    assertTrue(sizes.getContentBytes().getValue() > 0, sizes.getContentBytes().getValue().toString());
+  }
+
+  static StorageStatistics storageStatistics(String... tables) throws Exception {
+    GetStorageStatistics query = new GetStorageStatistics(new GetStorageStatisticsEvent()
+        .withSpaceIds(List.of(tables))
+        .withSpaceIdToTableName(Stream.of(tables).collect(Collectors.toMap(table -> table, table -> table)))
+        .withConnectorParams(defaultTestConnectorParams));
+    query.setDataSourceProvider(LAMBDA.dataSourceProvider);
+    return query.run();
   }
 
   static XyzResponse searchNonIndexedProperty(String table) throws Exception {
