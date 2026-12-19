@@ -25,11 +25,16 @@ import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HASHED_HEAD_LEAF_COUNT
 import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HEAD_TABLE_SUFFIX;
 import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.hashedHeadLeafName;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.here.xyz.events.GetStatisticsEvent;
 import com.here.xyz.models.hub.Space;
 import com.here.xyz.psql.query.EraseSpace;
+import com.here.xyz.psql.query.GetFastStatistics;
 import com.here.xyz.psql.query.helpers.GetTablesWithComment;
 import com.here.xyz.psql.query.helpers.GetTablesWithComment.GetTablesWithCommentInput;
+import com.here.xyz.responses.StatisticsResponse;
 import com.here.xyz.util.db.SQLQuery;
 import com.here.xyz.util.db.pg.XyzSpaceTableHelper;
 import java.sql.Connection;
@@ -125,6 +130,58 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
     }
   }
 
+  @Test
+  public void fastStatisticsOfAHashedHead() throws Exception {
+    StatisticsResponse statistics = fastStatistics(HASHED);
+    assertTrue(statistics.getByteSize().getValue() > 0, "byteSize " + statistics.getByteSize().getValue());
+    assertEquals(statistics.getByteSize().getValue(), statistics.getDataSize().getValue());
+    //Below the threshold of 300,000 rows the count is exact
+    assertEquals(ROWS, statistics.getCount().getValue().longValue());
+    assertFalse(statistics.getCount().getEstimated());
+  }
+
+  @Test
+  public void fastStatisticsOfASingleHeadAreTodays() throws Exception {
+    StatisticsResponse statistics = fastStatistics(SINGLE);
+    assertTrue(statistics.getByteSize().getValue() > 0);
+    assertEquals(ROWS, statistics.getCount().getValue().longValue());
+    assertFalse(statistics.getCount().getEstimated());
+    //One statement, so that a concurrent autovacuum cannot change the size in between
+    assertEquals("true", queryString(("SELECT (table_size = pg_total_relation_size(%1$s))::TEXT "
+        + "FROM calculate_space_statistics(%1$s, NULL, 'DEFAULT')").formatted(regclass(head(SINGLE)))));
+  }
+
+  @Test
+  public void tableCountAboveTheThresholdIsEstimatedFromTheLeaves() throws Exception {
+    //The parent's own reltuples is -1, which would make it count all rows
+    assertEquals(-1, queryLong("SELECT reltuples::BIGINT FROM pg_class WHERE oid = " + regclass(head(HASHED))));
+    String count = "SELECT table_count || ':' || is_estimated FROM fetch_table_count(%s, 1000)";
+    String[] hashed = queryString(count.formatted(regclass(head(HASHED)))).split(":");
+    assertEquals("true", hashed[1]);
+    assertEquals(ROWS, Long.parseLong(hashed[0]), ROWS * 0.05);
+    assertEquals("true:true", queryString(("SELECT (a.table_count = round(c.reltuples))::TEXT || ':' || a.is_estimated "
+        + "FROM fetch_table_count(%1$s, 1000) a, pg_class c WHERE c.oid = %1$s").formatted(regclass(head(SINGLE)))));
+  }
+
+  @Test
+  public void fastStatisticsOfAnEmptyHashedHead() throws Exception {
+    String table = createSpace(PREFIX + "_e", true);
+    analyzeLeaves(table);
+    StatisticsResponse statistics = fastStatistics(table);
+    assertEquals(0, statistics.getCount().getValue().longValue());
+    assertFalse(statistics.getCount().getEstimated());
+  }
+
+  static StatisticsResponse fastStatistics(String table) throws Exception {
+    GetFastStatistics query = new GetFastStatistics(new GetStatisticsEvent()
+        .withSpace(table)
+        .withParams(Map.of(TABLE_NAME, table))
+        .withConnectorParams(defaultTestConnectorParams)
+        .withFastMode(true));
+    query.setDataSourceProvider(LAMBDA.dataSourceProvider);
+    return query.run();
+  }
+
   static String createSpace(String table, boolean hashed) throws Exception {
     spaces.add(table);
     invokeCreateTestSpace(defaultTestConnectorParams, new Space().withId(table), Map.of(TABLE_NAME, table));
@@ -208,5 +265,9 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
     List<String> rows = queryStrings(sql);
     assertEquals(1, rows.size(), sql);
     return rows.get(0);
+  }
+
+  static long queryLong(String sql) throws SQLException {
+    return Long.parseLong(queryString(sql));
   }
 }

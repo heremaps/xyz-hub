@@ -205,14 +205,14 @@ BEGIN
 	--min_version is always 0 here, the Hub computes the real lower bound (see FeatureTaskHandler)
 	IF space_ext_table IS NULL THEN
 		EXECUTE format(
-		    'SELECT 0::BIGINT, MAX(version), pg_total_relation_size(%1$L) FROM %1$s',
+		    'SELECT 0::BIGINT, MAX(version), xyz_tree_total_relation_size(%1$L) FROM %1$s',
 		    space_table
 		) INTO min_version, max_version, table_size;
 
 		RETURN QUERY SELECT table_size, A.table_count, A.is_estimated, min_version, max_version
 		FROM fetch_table_count(space_table) A;
 	ELSE
-		EXECUTE format('SELECT 0::BIGINT, MAX(version), pg_total_relation_size(%1$L) FROM %1$s',
+		EXECUTE format('SELECT 0::BIGINT, MAX(version), xyz_tree_total_relation_size(%1$L) FROM %1$s',
 			(CASE context
 				WHEN 'SUPER' THEN space_ext_table
 				ELSE space_table
@@ -225,7 +225,7 @@ BEGIN
 		    WHEN 'EXTENSION' THEN RETURN QUERY SELECT table_size, A.table_count, A.is_estimated, min_version, max_version
 				FROM fetch_table_count(space_table) A;
 		    WHEN 'DEFAULT' THEN
-				table_size = table_size + pg_total_relation_size(space_ext_table);
+				table_size = table_size + xyz_tree_total_relation_size(space_ext_table);
 				RETURN QUERY
 					SELECT table_size, SUM(C.table_count)::BIGINT, BOOL_OR(C.is_estimated), min_version, max_version
 					FROM(
@@ -252,7 +252,8 @@ CREATE OR REPLACE FUNCTION fetch_table_count(
 RETURNS TABLE(table_count bigint, is_estimated boolean) AS
 $BODY$
 BEGIN
-	SELECT reltuples INTO table_count FROM pg_class WHERE oid = space_table;
+	--Summed over the leaves, so that it stays current for a partitioned head, which autovacuum never analyzes
+	table_count := xyz_tree_reltuples(space_table);
 
 	--TODO: table_count = -1 => limit query runtime to max 2sec
 
