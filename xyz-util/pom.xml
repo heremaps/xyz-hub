@@ -60,7 +60,8 @@
     <!--
       Runs the ITs of the lazy space tables (group lazy-space-tables) and the lock timeout ITs of the history partition
       creation (group history-partition-lock-timeout), which need postgres only, with -DskipTests=false, like the other
-      modules. HashedHeadIT (group hashed-head) covers the hashed-head fixture and the SQL helpers over the partition tree. The other ITs of this module stay unbound: the Hub*TestSuiteIT classes need the full stack, and the rest
+      modules. HashedHeadIT (group hashed-head) covers the hashed-head fixture and the SQL helpers over the partition
+      tree. The other ITs of this module stay unbound: the Hub*TestSuiteIT classes need the full stack, and the rest
       have not run in a build so far.
     -->
     <profile>
