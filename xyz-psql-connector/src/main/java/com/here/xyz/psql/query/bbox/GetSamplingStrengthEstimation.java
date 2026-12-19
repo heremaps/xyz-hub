@@ -20,6 +20,7 @@
 package com.here.xyz.psql.query.bbox;
 
 import static com.here.xyz.psql.query.GetFeaturesByBBox.getTileFromBbox;
+import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HEAD_TABLE_SUFFIX;
 import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.SCHEMA;
 
 import com.here.xyz.connectors.ErrorResponseException;
@@ -64,12 +65,17 @@ public class GetSamplingStrengthEstimation<E extends GetFeaturesByBBoxEvent> ext
      + "   from iindata ii "
      + "   group by tid "
      + " ) "
-     + " SELECT max(estim)::INTEGER AS rcount, max(rtup) AS rtuples FROM iiidata ";
-  private String rTuples;
+     + " SELECT max(estim)::INTEGER AS rcount, max(rtup) AS rtuples, %3$s AS headtuples FROM iiidata ";
+  //The rows of the head: of a single head its own reltuples, of a partitioned head the sum over its leaves (-1 if one was never analyzed)
+  private static String headTuplesSql =
+      "xyz_tree_reltuples( coalesce( to_regclass('${schema}.${headPartition}'), '${schema}.${headTable}'::regclass ) )::BIGINT";
+  private TableTuples tableTuples;
   private String tableCacheKey;
 
+  private record TableTuples(String rTuples, long headTuples) {}
+
   private static class TupleTime {
-    private static Map<String, String> rTuplesMap = new ConcurrentHashMap<>();
+    private static Map<String, TableTuples> rTuplesMap = new ConcurrentHashMap<>();
     private long expireTs = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(15);
     private boolean expired() {
       return System.currentTimeMillis() > expireTs;
@@ -86,9 +92,9 @@ public class GetSamplingStrengthEstimation<E extends GetFeaturesByBBoxEvent> ext
     if (tTime.expired())
       tTime = new TupleTime();
     tableCacheKey = getSchema() + "." + getDefaultTable(event);
-    rTuples = TupleTime.rTuplesMap.get(tableCacheKey);
+    tableTuples = TupleTime.rTuplesMap.get(tableCacheKey);
 
-    return buildEstimateSamplingStrengthQuery(event, event.getBbox(), rTuples);
+    return buildEstimateSamplingStrengthQuery(event, event.getBbox(), tableTuples == null ? null : tableTuples.rTuples());
   }
 
   @Override
@@ -96,11 +102,12 @@ public class GetSamplingStrengthEstimation<E extends GetFeaturesByBBoxEvent> ext
     if (rs.next()) {
       SamplingStrengthEstimation result = new SamplingStrengthEstimation();
       result.rCount = rs.getInt("rcount");
-      if (rTuples == null) {
-        rTuples = rs.getString("rtuples");
-        TupleTime.rTuplesMap.put(tableCacheKey, rTuples);
+      if (tableTuples == null) {
+        tableTuples = new TableTuples(rs.getString("rtuples"), rs.getLong("headtuples"));
+        TupleTime.rTuplesMap.put(tableCacheKey, tableTuples);
       }
-      result.rTuples = rTuples;
+      result.rTuples = tableTuples.rTuples();
+      result.headTuples = tableTuples.headTuples();
       return result;
     }
     throw new RuntimeException("No values were returned for SamplingStrengthEstimation");
@@ -108,6 +115,10 @@ public class GetSamplingStrengthEstimation<E extends GetFeaturesByBBoxEvent> ext
 
   public static class SamplingStrengthEstimation {
     public String rTuples;
+    /**
+     * The estimated row count of the head, summed over its leaves if it is partitioned; -1 if unknown
+     */
+    public long headTuples;
     public int rCount;
   }
 
@@ -143,9 +154,12 @@ public class GetSamplingStrengthEstimation<E extends GetFeaturesByBBoxEvent> ext
       sb.append((flag++ > 0 ? "," : "") + DhString.format(requestedTileBoundsSql, b.minLon(), b.minLat(), b.maxLon(), b.maxLat()));
 
     String estimateSubSql = relTuples == null ? estWithPgClass : DhString.format(estWithoutPgClass, relTuples);
+    //The head's rows are cached together with relTuples
+    String headTuplesSubSql = relTuples == null ? headTuplesSql : "NULL::BIGINT";
 
-    return new SQLQuery(DhString.format(estimateCountByBboxesSql, sb.toString(), estimateSubSql))
+    return new SQLQuery(DhString.format(estimateCountByBboxesSql, sb.toString(), estimateSubSql, headTuplesSubSql))
         .withVariable(SCHEMA, getSchema())
-        .withVariable("headTable", getDefaultTable((E) event));
+        .withVariable("headTable", getDefaultTable((E) event))
+        .withVariable("headPartition", getDefaultTable((E) event) + HEAD_TABLE_SUFFIX);
   }
 }

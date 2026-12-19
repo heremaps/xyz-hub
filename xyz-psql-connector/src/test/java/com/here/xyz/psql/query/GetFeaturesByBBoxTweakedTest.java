@@ -22,33 +22,20 @@ package com.here.xyz.psql.query;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 
 class GetFeaturesByBBoxTweakedTest {
 
   @Test
-  void aSingleHeadIsVeryLargeFrom350MRows() {
-    assertFalse(GetFeaturesByBBoxTweaked.isVeryLargeSpace("349999999~t_head"));
-    assertTrue(GetFeaturesByBBoxTweaked.isVeryLargeSpace("350000000~t_head"));
-    assertFalse(GetFeaturesByBBoxTweaked.isVeryLargeSpace("-1~t_head"));
+  void aHeadIsVeryLargeFrom350MRows() {
+    assertFalse(GetFeaturesByBBoxTweaked.isVeryLargeSpace(349_999_999L));
+    assertTrue(GetFeaturesByBBoxTweaked.isVeryLargeSpace(350_000_000L));
+    //16 leaves of 22M rows each, see GetSamplingStrengthEstimation
+    assertTrue(GetFeaturesByBBoxTweaked.isVeryLargeSpace(16 * 22_000_000L));
   }
 
   @Test
-  void theRowsOfAllLeavesAreSummed() {
-    //16 leaves of 22M rows each, none of them above the threshold on its own
-    String leaves = IntStream.range(0, 16).mapToObj(remainder -> "22000000~t_head_h" + remainder).collect(Collectors.joining(","));
-    assertTrue(GetFeaturesByBBoxTweaked.isVeryLargeSpace(leaves));
-    assertFalse(GetFeaturesByBBoxTweaked.isVeryLargeSpace(leaves.replace("22000000~", "21000000~")));
-  }
-
-  @Test
-  void missingOrMalformedEstimatesAreNotVeryLarge() {
-    assertFalse(GetFeaturesByBBoxTweaked.isVeryLargeSpace(null));
-    assertFalse(GetFeaturesByBBoxTweaked.isVeryLargeSpace(""));
-    assertFalse(GetFeaturesByBBoxTweaked.isVeryLargeSpace("t_head"));
-    assertFalse(GetFeaturesByBBoxTweaked.isVeryLargeSpace("many~t_head"));
-    assertFalse(GetFeaturesByBBoxTweaked.isVeryLargeSpace("99999999999999999999~t_head"));
+  void anUnknownRowCountIsNotVeryLarge() {
+    assertFalse(GetFeaturesByBBoxTweaked.isVeryLargeSpace(-1));
   }
 }

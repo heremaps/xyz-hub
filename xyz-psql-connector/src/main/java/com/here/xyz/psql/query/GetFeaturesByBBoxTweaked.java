@@ -43,11 +43,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 public class GetFeaturesByBBoxTweaked<E extends GetFeaturesByBBoxEvent, R extends XyzResponse> extends GetFeaturesByBBox<E, R> {
-  private static final Pattern RTUPLES_COUNT = Pattern.compile("(?:^|,)(-?\\d+)~");
   private boolean isMvtRequested;
   private boolean resultIsPartial;
 
@@ -121,28 +118,13 @@ public class GetFeaturesByBBoxTweaked<E extends GetFeaturesByBBoxEvent, R extend
   }
 
   /**
-   * @param rTuples The row estimates of the partitions of the head (one entry for a single head) as
-   *  {@code <count>~<table>,<count>~<table>,...}, see {@link GetSamplingStrengthEstimation}
-   * @return Whether the sum of the row estimates reaches 350M rows
+   * @param headTuples The estimated row count of the head, summed over its leaves if it is partitioned (-1 if unknown),
+   *  see {@link SamplingStrengthEstimation#headTuples}
+   * @return Whether the head has 350M rows or more
    */
-  static boolean isVeryLargeSpace( String rTuples )
+  static boolean isVeryLargeSpace( long headTuples )
   { long tresholdVeryLargeSpace = 350000000L; // 350M Objects
-
-    if( rTuples == null ) return false;
-
-    Matcher counts = RTUPLES_COUNT.matcher(rTuples);
-    long sum = 0;
-    boolean found = false;
-
-    try {
-      while (counts.find()) {
-        sum += Long.parseLong(counts.group(1));
-        found = true;
-      }
-    }
-    catch( NumberFormatException ignored) { return false; }
-
-    return found && tresholdVeryLargeSpace <= sum;
+    return tresholdVeryLargeSpace <= headTuples;
   }
 
   public static Map<String, Object> getTweakParams(GetFeaturesByBBoxEvent event) {
@@ -194,7 +176,7 @@ public class GetFeaturesByBBoxTweaked<E extends GetFeaturesByBBoxEvent, R extend
 
     HashMap<String, Object> hmap = new HashMap<>();
 
-    hmap.put("sortByHashedValue", isVeryLargeSpace(estimationResult.rTuples));
+    hmap.put("sortByHashedValue", isVeryLargeSpace(estimationResult.headTuples));
 
     boolean bDefaultSelectionHandling = (tweakParams.get(TweaksSQL.ENSURE_DEFAULT_SELECTION) == Boolean.TRUE );
 

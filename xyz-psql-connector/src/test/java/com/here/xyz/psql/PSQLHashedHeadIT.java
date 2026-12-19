@@ -30,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.here.xyz.XyzSerializable;
+import com.here.xyz.events.GetFeaturesByBBoxEvent;
 import com.here.xyz.events.GetStatisticsEvent;
 import com.here.xyz.events.GetStorageStatisticsEvent;
 import com.here.xyz.events.PropertiesQuery;
@@ -41,6 +42,8 @@ import com.here.xyz.psql.query.EraseSpace;
 import com.here.xyz.psql.query.GetFastStatistics;
 import com.here.xyz.psql.query.GetStatistics;
 import com.here.xyz.psql.query.GetStorageStatistics;
+import com.here.xyz.psql.query.bbox.GetSamplingStrengthEstimation;
+import com.here.xyz.psql.query.bbox.GetSamplingStrengthEstimation.SamplingStrengthEstimation;
 import com.here.xyz.psql.query.helpers.GetTablesWithComment;
 import com.here.xyz.psql.query.helpers.GetTablesWithComment.GetTablesWithCommentInput;
 import com.here.xyz.responses.ErrorResponse;
@@ -79,6 +82,7 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
   private static final String SINGLE = PREFIX + "_s";
   private static final String HASHED = PREFIX + "_h";
   private static final int ROWS = 20_000;
+  private static final int HISTORY_ROWS = 5_000;
   private static final List<String> spaces = new ArrayList<>();
   private static final List<String> detachedHeads = new ArrayList<>();
 
@@ -88,11 +92,13 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
     createSpace(HASHED, true);
     for (String table : List.of(SINGLE, HASHED)) {
       insertRows(table, 1, ROWS);
+      insertHistoryRows(table, ROWS + 1, ROWS + HISTORY_ROWS);
       createHistoryPartitions(table, 2);
     }
     //VACUUM as well, so that autovacuum does not change the sizes while the tests compare them
     execute("VACUUM ANALYZE " + qualified(SINGLE));
     vacuumAnalyzeLeaves(HASHED);
+    execute("VACUUM ANALYZE " + qualified(HASHED + "_p0"));
   }
 
   @AfterAll
@@ -243,6 +249,30 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
   }
 
   @Test
+  public void veryLargeSpaceCheckReadsTheRowsOfTheHeadOnly() throws Exception {
+    for (String table : List.of(SINGLE, HASHED)) {
+      //The history rows are analyzed as well, so that a sum over the children of the root would include them
+      assertEquals(HISTORY_ROWS, queryLong("SELECT reltuples::BIGINT FROM pg_class WHERE oid = " + regclass(table + "_p0")), table);
+      SamplingStrengthEstimation estimation = samplingStrengthEstimation(table);
+      assertEquals(ROWS, estimation.headTuples, ROWS * 0.05, table);
+      assertTrue(estimation.rTuples.contains(HISTORY_ROWS + "~" + table + "_p0"), estimation.rTuples);
+    }
+    assertEquals(queryLong("SELECT reltuples::BIGINT FROM pg_class WHERE oid = " + regclass(head(SINGLE))),
+        samplingStrengthEstimation(SINGLE).headTuples);
+  }
+
+  static SamplingStrengthEstimation samplingStrengthEstimation(String table) throws Exception {
+    GetFeaturesByBBoxEvent event = new GetFeaturesByBBoxEvent();
+    event.setSpace(table);
+    event.setParams(Map.of(TABLE_NAME, table));
+    event.setConnectorParams(defaultTestConnectorParams);
+    event.setBbox(new BBox(0, 0, 10, 10));
+    GetSamplingStrengthEstimation<GetFeaturesByBBoxEvent> query = new GetSamplingStrengthEstimation<>(event);
+    query.setDataSourceProvider(LAMBDA.dataSourceProvider);
+    return query.run();
+  }
+
+  @Test
   public void storageStatisticsSumTheLeaves() throws Exception {
     StorageStatistics statistics = storageStatistics(SINGLE, HASHED);
     assertEquals(Set.of(SINGLE, HASHED), statistics.getByteSizes().keySet());
@@ -327,6 +357,18 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
               jsonb_build_object('cat', g %% 10, 'n', g, '@ns:com:here:xyz',
                   jsonb_build_object('createdAt', 0, 'updatedAt', 0, 'tags', jsonb_build_array('a')))),
             ST_Force3D(ST_SetSRID(ST_MakePoint(random() * 10, random() * 10), 4326))
+          FROM generate_series(%d, %d) g
+        """.formatted(qualified(table), from, to));
+  }
+
+  /**
+   * Inserts rows of version 1 which were replaced in version 2, so that they go into the history partition _p0.
+   */
+  static void insertHistoryRows(String table, int from, int to) throws SQLException {
+    execute("""
+        INSERT INTO %s (id, version, next_version, operation, author, jsondata, geo)
+          SELECT 'f' || g, 1, 2, 'I', 'test', jsonb_build_object('id', 'f' || g, 'type', 'Feature', 'properties',
+              jsonb_build_object('n', g)), ST_Force3D(ST_SetSRID(ST_MakePoint(random() * 10, random() * 10), 4326))
           FROM generate_series(%d, %d) g
         """.formatted(qualified(table), from, to));
   }
