@@ -327,6 +327,24 @@ LANGUAGE sql STABLE STRICT
 PARALLEL SAFE;
 
 /**
+ * Lists the history partitions of a space table (the root), ordered by the lower bound of their version range.
+ * These are the direct range partitions of the root whose upper bound is a number. The head partition's upper bound is
+ * MAXVALUE, so it is never listed, and neither is any partition of the head.
+ */
+CREATE OR REPLACE FUNCTION xyz_history_partitions(root REGCLASS) RETURNS TABLE(partition REGCLASS, range_min BIGINT, range_max BIGINT) AS
+$BODY$
+    SELECT c.oid::REGCLASS, bound[1]::BIGINT, bound[2]::BIGINT
+    FROM pg_inherits i
+      JOIN pg_class c ON c.oid = i.inhrelid
+      CROSS JOIN LATERAL regexp_match(pg_get_expr(c.relpartbound, c.oid),
+          '^FOR VALUES FROM \(''(-?\d+)''\) TO \(''(-?\d+)''\)$') bound
+    WHERE i.inhparent = root AND bound IS NOT NULL
+    ORDER BY 2;
+$BODY$
+LANGUAGE sql STABLE STRICT
+PARALLEL SAFE;
+
+/**
  *  register code of requirerd js libs in gobalThis
  *  select require( 'libmod1', 'libmod2', 'libmod3' )
  *  select require(variadic array['libmod1','libmod2','libmod3'] )

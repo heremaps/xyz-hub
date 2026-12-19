@@ -254,6 +254,27 @@ public class HashedHeadIT extends SQLITBase {
     assertNull(queryString("SELECT xyz_tree_reltuples(NULL)::TEXT"));
     assertEquals(0, queryLong("SELECT count(*) FROM xyz_tree_leaves(NULL)"));
     assertEquals(0, queryLong("SELECT count(*) FROM xyz_hash_leaves(NULL)"));
+    assertEquals(0, queryLong("SELECT count(*) FROM xyz_history_partitions(NULL)"));
+  }
+
+  @Test
+  public void historyPartitions() throws Exception {
+    String single = PREFIX + "_hs", hashed = PREFIX + "_hh";
+    createSpaceTable(single);
+    createSpaceTable(hashed);
+    replaceHead(hashed, false);
+    String history = "SELECT c.relname || ':' || h.range_min || ':' || h.range_max FROM xyz_history_partitions(%s) h "
+        + "JOIN pg_class c ON c.oid = h.partition";
+    for (String table : List.of(single, hashed)) {
+      assertEquals(List.of(table + "_p0:0:100000"), queryStrings(history.formatted(regclass(table))));
+      for (int partitionNo = 2; partitionNo > 0; partitionNo--)
+        execute("SELECT xyz_create_history_partition('" + SCHEMA + "', '" + table + "', " + partitionNo + ", 100000)");
+      //Ordered by the range, never the head or a partition of it
+      assertEquals(List.of(table + "_p0:0:100000", table + "_p1:100000:200000", table + "_p2:200000:300000"),
+          queryStrings(history.formatted(regclass(table))));
+      assertEquals(List.of(), queryStrings(history.formatted(regclass(head(table)))));
+    }
+    assertEquals(List.of(), queryStrings(history.formatted(regclass(PLAIN))));
   }
 
   private static void createSpaceTable(String table) throws SQLException {

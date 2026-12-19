@@ -1,0 +1,212 @@
+/*
+ * Copyright (C) 2017-2026 HERE Europe B.V.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * License-Filename: LICENSE
+ */
+
+package com.here.xyz.psql;
+
+import static com.here.xyz.models.hub.Space.TABLE_NAME;
+import static com.here.xyz.util.Random.randomAlpha;
+import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HASHED_HEAD_LEAF_COUNT;
+import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HEAD_TABLE_SUFFIX;
+import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.hashedHeadLeafName;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import com.here.xyz.models.hub.Space;
+import com.here.xyz.psql.query.EraseSpace;
+import com.here.xyz.psql.query.helpers.GetTablesWithComment;
+import com.here.xyz.psql.query.helpers.GetTablesWithComment.GetTablesWithCommentInput;
+import com.here.xyz.util.db.SQLQuery;
+import com.here.xyz.util.db.pg.XyzSpaceTableHelper;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
+/**
+ * Tests the code that reads statistics, sizes and history partitions from the catalog on a space whose head is hash-partitioned
+ * by id (the fixture of {@link XyzSpaceTableHelper}), next to a space with today's single head and the same rows.
+ * The hashed space's leaves are analyzed one by one, as autovacuum does, so its partitioned head keeps reltuples = -1.
+ */
+public class PSQLHashedHeadIT extends PSQLAbstractIT {
+  private static final String SCHEMA = "public";
+  private static final String PREFIX = "psqlhashedheadit_" + randomAlpha(5).toLowerCase(Locale.ROOT);
+  private static final String SINGLE = PREFIX + "_s";
+  private static final String HASHED = PREFIX + "_h";
+  private static final int ROWS = 20_000;
+  private static final List<String> spaces = new ArrayList<>();
+
+  @BeforeAll
+  public static void setup() throws Exception {
+    createSpace(SINGLE, false);
+    createSpace(HASHED, true);
+    for (String table : List.of(SINGLE, HASHED)) {
+      insertRows(table, 1, ROWS);
+      createHistoryPartitions(table, 2);
+    }
+    execute("ANALYZE " + qualified(SINGLE));
+    analyzeLeaves(HASHED);
+  }
+
+  @AfterAll
+  public static void tearDown() throws Exception {
+    for (String space : spaces)
+      invokeDeleteTestSpace(defaultTestConnectorParams, space, Map.of(TABLE_NAME, space));
+  }
+
+  @Test
+  public void deleteChangesetsDropsOnlyHistoryPartitions() throws Exception {
+    for (boolean hashed : List.of(false, true)) {
+      String table = createSpace(PREFIX + "_dc" + (hashed ? "h" : "s"), hashed);
+      createHistoryPartitions(table, 2);
+      execute("SELECT xyz_delete_changesets('" + SCHEMA + "', '" + table + "', 100000, 150000)");
+      assertEquals(Stream.concat(Stream.of(table + "_p1", table + "_p2"), treeBelowRoot(table, hashed).stream()).sorted().toList(),
+          partitionsBelowRoot(table));
+    }
+  }
+
+  @Test
+  public void isSpaceTableOnlyForTheRoots() throws Exception {
+    String isSpaceTable = "SELECT xyz_is_space_table('" + SCHEMA + "', '%s')::TEXT";
+    for (String table : List.of(SINGLE, HASHED)) {
+      assertEquals("true", queryString(isSpaceTable.formatted(table)), table);
+      for (String partition : partitionsBelowRoot(table))
+        assertEquals("false", queryString(isSpaceTable.formatted(partition)), partition);
+    }
+  }
+
+  @Test
+  public void tablesWithCommentListOnlyTheRoots() throws Exception {
+    String comment = PREFIX + "_comment";
+    List<String> tables = List.of(createSpace(PREFIX + "_cs", false), createSpace(PREFIX + "_ch", true));
+    for (String table : tables) {
+      //The same comment on every table of the tree, so that only the check of partitions can tell them apart
+      for (String partition : Stream.concat(Stream.of(table), partitionsBelowRoot(table).stream()).toList())
+        execute("COMMENT ON TABLE " + qualified(partition) + " IS '" + comment + "'");
+    }
+    GetTablesWithComment query = new GetTablesWithComment(new GetTablesWithCommentInput(comment, true, Integer.MAX_VALUE, 100_000));
+    query.setDataSourceProvider(LAMBDA.dataSourceProvider);
+    assertEquals(tables.stream().sorted().toList(), query.run().stream().sorted().toList());
+  }
+
+  @Test
+  public void dropOtherHistoryPartitions() throws Exception {
+    for (boolean keepNewest : List.of(true, false)) {
+      for (boolean hashed : List.of(false, true)) {
+        String table = createSpace(PREFIX + "_do" + (keepNewest ? "n" : "f") + (hashed ? "h" : "s"), hashed);
+        createHistoryPartitions(table, 2);
+        execute(EraseSpace.buildDropOtherHistoryPartitionsQuery(SCHEMA, table, keepNewest));
+        assertEquals(Stream.concat(Stream.of(table + (keepNewest ? "_p2" : "_p0")), treeBelowRoot(table, hashed).stream()).sorted()
+            .toList(), partitionsBelowRoot(table));
+      }
+    }
+  }
+
+  static String createSpace(String table, boolean hashed) throws Exception {
+    spaces.add(table);
+    invokeCreateTestSpace(defaultTestConnectorParams, new Space().withId(table), Map.of(TABLE_NAME, table));
+    if (hashed)
+      for (SQLQuery query : XyzSpaceTableHelper.buildReplaceEmptyHeadWithHashedHeadQueries(SCHEMA, table, HASHED_HEAD_LEAF_COUNT, true))
+        execute(query.substitute().text());
+    return table;
+  }
+
+  static void insertRows(String table, int from, int to) throws SQLException {
+    execute("""
+        INSERT INTO %s (id, version, operation, author, jsondata, geo)
+          SELECT 'f' || g, 1, 'I', 'test', jsonb_build_object('id', 'f' || g, 'type', 'Feature', 'properties',
+              jsonb_build_object('cat', g %% 10, 'n', g, '@ns:com:here:xyz',
+                  jsonb_build_object('createdAt', 0, 'updatedAt', 0, 'tags', jsonb_build_array('a')))),
+            ST_Force3D(ST_SetSRID(ST_MakePoint(random() * 10, random() * 10), 4326))
+          FROM generate_series(%d, %d) g
+        """.formatted(qualified(table), from, to));
+  }
+
+  /**
+   * Creates the history partitions _p1 to _p{count}; _p0 exists from the creation of the space.
+   */
+  static void createHistoryPartitions(String table, int count) throws SQLException {
+    for (int partitionNo = 1; partitionNo <= count; partitionNo++)
+      execute("SELECT xyz_create_history_partition('" + SCHEMA + "', '" + table + "', " + partitionNo + ", 100000)");
+  }
+
+  static void analyzeLeaves(String table) throws SQLException {
+    for (int remainder = 0; remainder < HASHED_HEAD_LEAF_COUNT; remainder++)
+      execute("ANALYZE " + qualified(hashedHeadLeafName(table, remainder)));
+  }
+
+  /**
+   * @return The head and, for a hashed head, its leaves
+   */
+  static List<String> treeBelowRoot(String table, boolean hashed) {
+    return Stream.concat(Stream.of(head(table)), hashed
+        ? IntStream.range(0, HASHED_HEAD_LEAF_COUNT).mapToObj(remainder -> hashedHeadLeafName(table, remainder)) : Stream.empty())
+        .toList();
+  }
+
+  /**
+   * @return The names of all tables below the root in the partition tree, sorted
+   */
+  static List<String> partitionsBelowRoot(String table) throws SQLException {
+    return queryStrings("SELECT c.relname FROM pg_partition_tree(" + regclass(table) + ") t JOIN pg_class c ON c.oid = t.relid "
+        + "WHERE t.level > 0").stream().sorted().toList();
+  }
+
+  static String head(String table) {
+    return table + HEAD_TABLE_SUFFIX;
+  }
+
+  static String qualified(String table) {
+    return "\"" + SCHEMA + "\".\"" + table + "\"";
+  }
+
+  static String regclass(String table) {
+    return "'" + qualified(table) + "'::REGCLASS";
+  }
+
+  static void execute(String sql) throws SQLException {
+    try (Connection connection = LAMBDA.dataSourceProvider.getWriter().getConnection();
+        Statement statement = connection.createStatement()) {
+      statement.execute(sql);
+    }
+  }
+
+  static List<String> queryStrings(String sql) throws SQLException {
+    try (Connection connection = LAMBDA.dataSourceProvider.getWriter().getConnection();
+        Statement statement = connection.createStatement(); ResultSet result = statement.executeQuery(sql)) {
+      List<String> rows = new ArrayList<>();
+      while (result.next())
+        rows.add(result.getString(1));
+      return rows;
+    }
+  }
+
+  static String queryString(String sql) throws SQLException {
+    List<String> rows = queryStrings(sql);
+    assertEquals(1, rows.size(), sql);
+    return rows.get(0);
+  }
+}

@@ -43,8 +43,8 @@ public class GetTablesWithComment extends QueryRunner<GetTablesWithCommentInput,
         + "         ON t.table_name = pgc.relname "
         + "WHERE "
         + "  t.table_name != 'spatial_ref_sys' "
-        + "  AND t.table_name NOT LIKE '%_head' "
-        + "  AND t.table_name NOT LIKE '%_p%' "
+        //Skips the head and history partitions and the partitions of a partitioned head
+        + "  AND NOT pgc.relispartition "
         + "  AND t.table_type = 'BASE TABLE' "
         + "  AND t.table_schema = 'public' "
         + "  AND reltuples < #{tableSizeLimit} "

@@ -819,17 +819,25 @@ $BODY$
 ------------------------------------------------
 CREATE OR REPLACE FUNCTION xyz_is_space_table(schema TEXT, tableName TEXT) RETURNS BOOLEAN AS
 $BODY$
+DECLARE
+    rel REGCLASS;
 BEGIN
-    -- TODO: Improve this function to not rely on the table's name anymore
     IF length(tableName) < 6 THEN
         RETURN TRUE;
     END IF;
+    rel := to_regclass(format('%I.%I', schema, tableName));
+    IF rel IS NOT NULL THEN
+        -- The head and the history partitions of a space table and the partitions of a partitioned head are partitions
+        RETURN tableName != 'spatial_ref_sys' AND -- It's the spatial reference system table fro postGIS (system table)
+               NOT (SELECT relispartition FROM pg_class WHERE oid = rel);
+    END IF;
+    -- A table which does not exist is judged by its name
     RETURN tableName != 'spatial_ref_sys' AND -- It's the spatial reference system table fro postGIS (system table)
            substring(tableName, length(tableName) - 4) != '_head' AND -- It's a HEAD partition
            tableName  !~ '.+\_p[0-9]'; -- It's a history partition
 END
 $BODY$
-LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE;
+LANGUAGE plpgsql STABLE PARALLEL SAFE;
 ------------------------------------------------
 ------------------------------------------------
 CREATE OR REPLACE FUNCTION xyz_statistic_all_spaces(
@@ -2261,10 +2269,7 @@ DECLARE
     minRangeMin BIGINT;
 BEGIN
     -- Get range-min value of the oldest history partition
-    minRangeMin := (WITH partition_ranges as (
-        SELECT substring(pg_get_expr(relpartbound, oid, true), 19) as range_expression
-            FROM pg_class WHERE relname LIKE tableName || '_p%' AND relkind = 'r'
-    ) SELECT min(substring(range_expression, 0, position('''' IN range_expression))::BIGINT) FROM partition_ranges);
+    minRangeMin := (SELECT min(range_min) FROM xyz_history_partitions(format('%I.%I', schema, tableName)::REGCLASS));
 
     -- Drop according partitions
     FOR partitionNo IN (minRangeMin / partitionSize)..((minVersion + 1) / partitionSize - 1) LOOP
