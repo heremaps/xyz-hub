@@ -29,12 +29,15 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.here.xyz.events.GetStatisticsEvent;
+import com.here.xyz.models.geojson.coordinates.BBox;
 import com.here.xyz.models.hub.Space;
 import com.here.xyz.psql.query.EraseSpace;
 import com.here.xyz.psql.query.GetFastStatistics;
+import com.here.xyz.psql.query.GetStatistics;
 import com.here.xyz.psql.query.helpers.GetTablesWithComment;
 import com.here.xyz.psql.query.helpers.GetTablesWithComment.GetTablesWithCommentInput;
 import com.here.xyz.responses.StatisticsResponse;
+import com.here.xyz.responses.StatisticsResponse.PropertyStatistics;
 import com.here.xyz.util.db.SQLQuery;
 import com.here.xyz.util.db.pg.XyzSpaceTableHelper;
 import java.sql.Connection;
@@ -45,6 +48,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterAll;
@@ -72,8 +76,9 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
       insertRows(table, 1, ROWS);
       createHistoryPartitions(table, 2);
     }
-    execute("ANALYZE " + qualified(SINGLE));
-    analyzeLeaves(HASHED);
+    //VACUUM as well, so that autovacuum does not change the sizes while the tests compare them
+    execute("VACUUM ANALYZE " + qualified(SINGLE));
+    vacuumAnalyzeLeaves(HASHED);
   }
 
   @AfterAll
@@ -166,10 +171,57 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
   @Test
   public void fastStatisticsOfAnEmptyHashedHead() throws Exception {
     String table = createSpace(PREFIX + "_e", true);
-    analyzeLeaves(table);
+    vacuumAnalyzeLeaves(table);
     StatisticsResponse statistics = fastStatistics(table);
     assertEquals(0, statistics.getCount().getValue().longValue());
     assertFalse(statistics.getCount().getEstimated());
+  }
+
+  @Test
+  public void fullStatisticsOfAHashedHead() throws Exception {
+    //Above 10,000 rows, the full statistics sample the head and estimate its extent
+    StatisticsResponse statistics = fullStatistics(HASHED);
+    assertTrue(statistics.getByteSize().getValue() > 0, "byteSize " + statistics.getByteSize().getValue());
+    assertEquals(ROWS, statistics.getCount().getValue(), ROWS * 0.05);
+    assertTrue(statistics.getCount().getEstimated());
+    Map<String, Long> properties = propertyCounts(statistics);
+    assertEquals(ROWS, properties.get("n"), ROWS * 0.1, properties.toString());
+    assertEquals(ROWS, properties.get("cat"), ROWS * 0.1, properties.toString());
+    assertEquals(ROWS, tagCount(statistics, "a"), ROWS * 0.1);
+    BBox bbox = statistics.getBbox().getValue();
+    assertTrue(bbox.minLon() >= -0.5 && bbox.minLon() <= 1 && bbox.minLat() >= -0.5 && bbox.minLat() <= 1, bbox.toString());
+    assertTrue(bbox.maxLon() >= 9 && bbox.maxLon() <= 10.5 && bbox.maxLat() >= 9 && bbox.maxLat() <= 10.5, bbox.toString());
+  }
+
+  @Test
+  public void fullStatisticsOfASingleHeadAreTodays() throws Exception {
+    StatisticsResponse statistics = fullStatistics(SINGLE);
+    long reltuples = queryLong("SELECT reltuples::BIGINT FROM pg_class WHERE oid = " + regclass(head(SINGLE)));
+    assertEquals(reltuples, statistics.getCount().getValue().longValue());
+    assertEquals(queryLong("SELECT pg_total_relation_size(" + regclass(head(SINGLE)) + ")"),
+        statistics.getByteSize().getValue().longValue());
+    //Every row has these, so every row of the sample of 1,000 does: today's scaling by 1,000 gives reltuples as well
+    assertEquals(Map.of("cat", reltuples, "n", reltuples), propertyCounts(statistics));
+    assertEquals(reltuples, tagCount(statistics, "a"));
+    assertTrue(statistics.getBbox().getValue().maxLon() > 0);
+  }
+
+  static StatisticsResponse fullStatistics(String table) throws Exception {
+    GetStatistics query = new GetStatistics(new GetStatisticsEvent()
+        .withSpace(table)
+        .withParams(Map.of(TABLE_NAME, table))
+        .withConnectorParams(defaultTestConnectorParams));
+    query.setDataSourceProvider(LAMBDA.dataSourceProvider);
+    return query.run();
+  }
+
+  static Map<String, Long> propertyCounts(StatisticsResponse statistics) {
+    return statistics.getProperties().getValue().stream()
+        .collect(Collectors.toMap(PropertyStatistics::getKey, PropertyStatistics::getCount));
+  }
+
+  static long tagCount(StatisticsResponse statistics, String tag) {
+    return statistics.getTags().getValue().stream().filter(t -> tag.equals(t.getKey())).findFirst().orElseThrow().getCount();
   }
 
   static StatisticsResponse fastStatistics(String table) throws Exception {
@@ -210,9 +262,12 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
       execute("SELECT xyz_create_history_partition('" + SCHEMA + "', '" + table + "', " + partitionNo + ", 100000)");
   }
 
-  static void analyzeLeaves(String table) throws SQLException {
+  /**
+   * Processes the leaves one by one, as autovacuum does, which leaves the reltuples of the partitioned head at -1.
+   */
+  static void vacuumAnalyzeLeaves(String table) throws SQLException {
     for (int remainder = 0; remainder < HASHED_HEAD_LEAF_COUNT; remainder++)
-      execute("ANALYZE " + qualified(hashedHeadLeafName(table, remainder)));
+      execute("VACUUM ANALYZE " + qualified(hashedHeadLeafName(table, remainder)));
   }
 
   /**

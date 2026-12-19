@@ -373,8 +373,18 @@ $BODY$
 				) INTO bboxx;
 			RETURN bboxx;
 		ELSE
-			EXECUTE
-				format( 'select ST_EstimatedExtent('''||schema||''','''||space_id||''', ''geo'')') INTO bboxx;
+			IF (SELECT relkind FROM pg_class WHERE oid = to_regclass(format('%I.%I', schema, space_id))) = 'p' THEN
+				/** A partitioned table has no storage of its own: combine the estimated extents of its leaves (NULL without statistics) */
+				SELECT ST_Extent(e::geometry) INTO bboxx FROM (
+					SELECT ST_EstimatedExtent(n.nspname, c.relname, 'geo') AS e
+					FROM xyz_tree_leaves(to_regclass(format('%I.%I', schema, space_id))) l
+						JOIN pg_class c ON c.oid = l
+						JOIN pg_namespace n ON n.oid = c.relnamespace
+				) leaf_extents WHERE e IS NOT NULL;
+			ELSE
+				EXECUTE
+					format( 'select ST_EstimatedExtent('''||schema||''','''||space_id||''', ''geo'')') INTO bboxx;
+			END IF;
 			IF bboxx IS NOT NULL THEN
 				RETURN bboxx;
 			END IF;
@@ -786,14 +796,18 @@ $BODY$
 					|| '			GROUP BY propkey ORDER by propkey,count DESC '
 					|| ') C';
 		ELSE
-			SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = format('%I.%I', $1, $2)::regclass;
+			estimate_cnt := xyz_tree_reltuples(format('%I.%I', $1, $2)::regclass);
 
+			/** The counts are scaled by the rows of the sample, as SYSTEM_ROWS(n) returns up to n rows per leaf of a partitioned table */
 			RETURN QUERY EXECUTE
-				'SELECT DISTINCT ON(propkey) * FROM (  '
+				'WITH sample AS MATERIALIZED ( '
+				|| '	SELECT jsondata FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
+				|| '), sample_size AS ( SELECT GREATEST(COUNT(*), 1) AS n FROM sample ) '
+				|| 'SELECT DISTINCT ON(propkey) * FROM (  '
 				|| '	SELECT propkey, '
-				|| '		(SELECT TRUNC(((COUNT(*)/1000::real) * '||estimate_cnt||')::numeric, 0)::BIGINT as count '
-				|| '			FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
-				|| '			WHERE jsondata#> xyz_property_path_to_array(''properties.''||propkey)  IS NOT NULL), '
+				|| '		(SELECT TRUNC(((COUNT(*) FILTER (WHERE jsondata#> xyz_property_path_to_array(''properties.''||propkey)  IS NOT NULL) '
+				|| '				/ GREATEST(COUNT(*), 1)::real) * '||estimate_cnt||')::numeric, 0)::BIGINT as count '
+				|| '			FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||')), '
 				|| '		true as searchable, '
 				|| '		(SELECT * from xyz_property_datatype('''||schema||''','''||spaceid||''',propkey,'||tablesamplecnt||')) as datatype '
 				|| '	   FROM( '
@@ -802,12 +816,11 @@ $BODY$
 				|| '	   ) B group by propkey '
 				|| '	UNION '
 				|| '	SELECT  propkey, '
-				|| '		TRUNC(((COUNT(*)/1000::real) * '||estimate_cnt||')::numeric, 0)::BIGINT as count, '
+				|| '		TRUNC(((COUNT(*)/(SELECT n FROM sample_size)::real) * '||estimate_cnt||')::numeric, 0)::BIGINT as count, '
 				|| '		(SELECT '''||idxlist||''' @>  to_jsonb(propkey)) as searchable, '
 				|| '		(SELECT * from xyz_property_datatype('''||schema||''','''||spaceid||''',propkey,'||tablesamplecnt||')) as datatype '
 				|| '			FROM( '
-				|| '				SELECT jsonb_object_keys(jsondata->''properties'') as propkey '
-				|| '				FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
+				|| '				SELECT jsonb_object_keys(jsondata->''properties'') as propkey FROM sample '
 				|| '		) A WHERE propkey!=''@ns:com:here:xyz'' '
 				|| '			GROUP BY propkey ORDER by propkey,count DESC '
 				|| ') C';
@@ -1262,15 +1275,18 @@ $BODY$
 				|| ' 	) a '
 				|| 'WHERE key!=''@ns:com:here:xyz'' GROUP BY key ORDER by count DESC, key';
 		ELSE
-			SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = format('%I.%I', $1, $2)::regclass;
+			estimate_cnt := xyz_tree_reltuples(format('%I.%I', $1, $2)::regclass);
 
+			/** The counts are scaled by the rows of the sample, as SYSTEM_ROWS(n) returns up to n rows per leaf of a partitioned table */
 			RETURN QUERY EXECUTE
-				'SELECT  key, '
-				|| '	 TRUNC(((COUNT(key)/'||tablesamplecnt||'::real)* '||estimate_cnt||')::numeric, 0)::INTEGER as count, '
+				'WITH sample AS MATERIALIZED ( '
+				|| '	SELECT jsondata FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
+				|| '), sample_size AS ( SELECT GREATEST(COUNT(*), 1) AS n FROM sample ) '
+				|| 'SELECT  key, '
+				|| '	 TRUNC(((COUNT(key)/(SELECT n FROM sample_size)::real)* '||estimate_cnt||')::numeric, 0)::INTEGER as count, '
 				|| '	 (SELECT position(key in '''||idxlist||''') > 0) as searchable '
 				|| 'FROM( '
-				|| '	SELECT jsonb_object_keys(jsondata->''properties'') as key '
-				|| '		FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
+				|| '	SELECT jsonb_object_keys(jsondata->''properties'') as key FROM sample '
 				|| ' 	) a '
 				|| 'WHERE key!=''@ns:com:here:xyz'' GROUP BY key ORDER by count DESC, key ';
 		END IF;
@@ -1314,14 +1330,17 @@ $BODY$
 				|| ' 	) a '
 				|| 'GROUP BY tag ORDER by count DESC, tag';
 		ELSE
-			SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = format('%I.%I', $1, $2)::regclass;
+			estimate_cnt := xyz_tree_reltuples(format('%I.%I', $1, $2)::regclass);
 
+			/** The counts are scaled by the rows of the sample, as SYSTEM_ROWS(n) returns up to n rows per leaf of a partitioned table */
 			RETURN QUERY EXECUTE
-				'SELECT  tag, '
-				|| '	 TRUNC(((COUNT(tag)/'||samplecnt||'::real)* '||estimate_cnt||')::numeric, 0)::INTEGER as count '
+				'WITH sample AS MATERIALIZED ( '
+				|| '	SELECT jsondata FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||samplecnt||') '
+				|| '), sample_size AS ( SELECT GREATEST(COUNT(*), 1) AS n FROM sample ) '
+				|| 'SELECT  tag, '
+				|| '	 TRUNC(((COUNT(tag)/(SELECT n FROM sample_size)::real)* '||estimate_cnt||')::numeric, 0)::INTEGER as count '
 				|| 'FROM( '
-				|| '	SELECT jsonb_array_elements(jsondata->''properties''->''@ns:com:here:xyz''->''tags'') as tag '
-				|| '		FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||samplecnt||') '
+				|| '	SELECT jsonb_array_elements(jsondata->''properties''->''@ns:com:here:xyz''->''tags'') as tag FROM sample '
 				|| ' 	) a '
 				|| 'GROUP BY tag ORDER by count DESC, tag';
 		END IF;
@@ -1404,7 +1423,7 @@ $BODY$
 			||'	format(''{"value": %s, "estimated" : true}'', count)::jsonb as count,  '
 			||'	format(''{"value": "%s", "estimated" : true}'', bbox)::jsonb as bbox,  '
 			||'	prop->>''searchable'' as searchable  FROM ('
-			||'	SELECT pg_total_relation_size('||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||') AS tablesize, '
+			||'	SELECT xyz_tree_total_relation_size('||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||') AS tablesize, '
 			||'	(SELECT jsonb_agg(type) as geometryTypes from ('
 			||'		SELECT distinct xyz_geotype(geo) as type '
 			||'			FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
@@ -1434,7 +1453,7 @@ $BODY$
 			||'			select * FROM xyz_tag_statistic('''||schema||''','''||spaceid||''', '||tablesamplecnt||') '
 			||'		) as tag_stat '
 			||'	),'
-			||'	reltuples AS count, '
+			||'	xyz_tree_reltuples('||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||'::regclass)::REAL AS count, '
 			||' (SELECT xyz_space_bbox('''||schema||''','''||spaceid||''', '||tablesamplecnt||')) AS bbox '
 			||'		FROM pg_class '
 			||'	WHERE oid='||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||'::regclass) A';
@@ -1500,7 +1519,7 @@ $BODY$
 			RETURN;
 		END IF;
 
-		SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = format('%I.%I', $1, xyz_get_head_table(schema, spaceid))::regclass;
+		estimate_cnt := xyz_tree_reltuples(format('%I.%I', $1, xyz_get_head_table(schema, spaceid))::regclass);
 
 		IF estimate_cnt > big_space_threshold THEN
 			RETURN QUERY EXECUTE 'select * from xyz_statistic_xl_space('''||schema||''', ''' || xyz_get_head_table(schema, spaceid) || ''' , '||tablesamplecnt||')';
@@ -1621,7 +1640,7 @@ $BODY$
 			||'	format(''{"value": %s, "estimated" : false}'', count)::jsonb as count,  '
 			||'	format(''{"value": "%s", "estimated" : false}'', bbox)::jsonb as bbox,  '
 			||'	''ALL''::text AS searchable  FROM ('
-			||'		SELECT pg_total_relation_size('||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||') AS tablesize, '
+			||'		SELECT xyz_tree_total_relation_size('||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||') AS tablesize, '
 			||'		(SELECT jsonb_agg(type) as geometryTypes from ( '
 			||'			SELECT distinct xyz_geotype(geo) as type '
 			||'				FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' '
