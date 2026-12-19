@@ -29,6 +29,7 @@ import com.here.xyz.models.geojson.implementation.FeatureCollection;
 import com.here.xyz.util.db.SQLQuery;
 import com.here.xyz.util.db.datasource.DataSourceProvider;
 import java.sql.SQLException;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -92,6 +93,14 @@ public class LoadFeatures extends GetFeatures<LoadFeaturesEvent, FeatureCollecti
     }
     else
       return buildIdsFilter(idMap.keySet(), "ids");
+  }
+
+  /**
+   * With history, the head and history filters are not {@link #buildIdsFilter(Collection, String)}, so the ids stay ungrouped.
+   */
+  @Override
+  protected Collection<String> idsToGroup(LoadFeaturesEvent event) {
+    return event.getVersionsToKeep() > 1 ? null : event.getIdsMap().keySet();
   }
 
   @Override
