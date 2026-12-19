@@ -22,6 +22,7 @@ package com.here.xyz.util.db.pg;
 import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HISTORY_PARTITION_LOCK_TIMEOUT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.here.xyz.util.db.ConnectorParameters.TableLayout;
@@ -91,5 +92,56 @@ class XyzSpaceTableHelperTest {
         .collect(Collectors.joining("\n"));
     assertTrue(sql.contains("i BIGSERIAL"), sql);
     assertFalse(sql.contains("CACHE"), sql);
+  }
+
+  @Test
+  void hashedHeadLeavesAreNamedByRemainder() {
+    assertEquals(16, XyzSpaceTableHelper.HASHED_HEAD_LEAF_COUNT);
+    assertEquals("t_head_h0", XyzSpaceTableHelper.hashedHeadLeafName("t", 0));
+    assertEquals("t_head_h15", XyzSpaceTableHelper.hashedHeadLeafName("t", 15));
+  }
+
+  @Test
+  void hashedHeadLeafNamesMustFitIntoAnIdentifier() {
+    //"_head_h15" has 9 bytes, PostgreSQL identifiers at most 63
+    XyzSpaceTableHelper.checkHashedHeadNames("a".repeat(54), 16);
+    assertThrows(IllegalArgumentException.class, () -> XyzSpaceTableHelper.checkHashedHeadNames("a".repeat(55), 16));
+    //The check counts bytes, not characters
+    XyzSpaceTableHelper.checkHashedHeadNames("\u00e4".repeat(27), 16);
+    assertThrows(IllegalArgumentException.class, () -> XyzSpaceTableHelper.checkHashedHeadNames("\u00e4".repeat(28), 16));
+    assertThrows(IllegalArgumentException.class, () -> XyzSpaceTableHelper.checkHashedHeadNames("t", 0));
+    assertThrows(IllegalArgumentException.class,
+        () -> XyzSpaceTableHelper.buildReplaceEmptyHeadWithHashedHeadQueries("public", "a".repeat(55), 16, true));
+  }
+
+  @Test
+  void hashedHeadQueryIsAPlainDoBlock() {
+    String sql = hashedHeadSql("public", "test-table", true);
+    //The text holds only the query id label in front of the block
+    assertTrue(sql.matches("(?s)(/\\*labels\\(.*\\)\\*/ )?DO \\$hh\\$\n.*\nEND \\$hh\\$"), sql);
+    assertTrue(sql.contains("ALTER COLUMN id TYPE TEXT COLLATE \"C\""), sql);
+    assertTrue(sql.contains("ALTER TABLE ONLY %I.%I ALTER COLUMN id SET STORAGE %s, ALTER COLUMN id SET COMPRESSION %s"), sql);
+    assertTrue(sql.contains("CONSTRAINT %I CHECK (next_version = 9223372036854775807::BIGINT)"), sql);
+    assertTrue(sql.contains("'test-table_head_nv'"), sql);
+    assertTrue(sql.contains("PARTITION BY HASH (id)"), sql);
+    assertEquals(16, sql.split("REMAINDER ", -1).length - 1, sql);
+    for (int remainder = 0; remainder < 16; remainder++)
+      assertTrue(sql.contains("(MODULUS 16, REMAINDER " + remainder + ")', 'public', 'test-table_head_h" + remainder + "'"), sql);
+    assertFalse(sql.contains("#{") || sql.contains("${") || sql.contains("?"), sql);
+    String sqlWithoutCollation = hashedHeadSql("public", "test-table", false);
+    assertFalse(sqlWithoutCollation.contains("COLLATE") || sqlWithoutCollation.contains("SET STORAGE"), sqlWithoutCollation);
+  }
+
+  @Test
+  void hashedHeadQueryEscapesLiterals() {
+    String sql = hashedHeadSql("sch'ema", "ta'ble", false);
+    assertTrue(sql.contains("format('%I.%I', 'sch''ema', 'ta''ble')"), sql);
+    assertTrue(sql.contains("'ta''ble_head_h15'"), sql);
+    assertFalse(sql.contains("ta'ble") || sql.contains("sch'ema"), sql);
+  }
+
+  private static String hashedHeadSql(String schema, String table, boolean idCollateC) {
+    return XyzSpaceTableHelper.buildReplaceEmptyHeadWithHashedHeadQueries(schema, table, XyzSpaceTableHelper.HASHED_HEAD_LEAF_COUNT,
+        idCollateC).stream().map(query -> query.substitute().text()).collect(Collectors.joining("\n"));
   }
 }

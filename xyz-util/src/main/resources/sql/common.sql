@@ -270,6 +270,63 @@ LANGUAGE plpgsql STABLE
 PARALLEL SAFE;
 
 /**
+ * Lists the leaves of the partition tree of a table, i.e. the partitions that hold the rows.
+ * For a table which is neither partitioned nor a partition, that is the table itself. For a partition without partitions of
+ * its own (e.g. a single head partition), it is the partition itself. For a partitioned table, it is every partition below it
+ * which is not partitioned again (e.g. the hash partitions of a hash-partitioned head), and nothing if it has none.
+ */
+CREATE OR REPLACE FUNCTION xyz_tree_leaves(rel REGCLASS) RETURNS SETOF REGCLASS AS
+$BODY$
+    SELECT relid FROM pg_partition_tree(rel) WHERE isleaf
+    UNION ALL
+    SELECT rel WHERE NOT EXISTS (SELECT 1 FROM pg_partition_tree(rel));
+$BODY$
+LANGUAGE sql STABLE STRICT
+PARALLEL SAFE;
+
+/**
+ * Returns the total disk size (incl. indexes and TOAST) of all leaves of the partition tree of a table.
+ * A partitioned table has no storage of its own, so for a single table or partition this is pg_total_relation_size() of it,
+ * and for a partitioned table the sum over its leaves.
+ */
+CREATE OR REPLACE FUNCTION xyz_tree_total_relation_size(rel REGCLASS) RETURNS BIGINT AS
+$BODY$
+    SELECT COALESCE(sum(pg_total_relation_size(leaf)), 0)::BIGINT FROM xyz_tree_leaves(rel) leaf;
+$BODY$
+LANGUAGE sql STABLE STRICT
+PARALLEL SAFE;
+
+/**
+ * Returns the estimated row count (pg_class.reltuples) of a table, summed over all leaves of its partition tree.
+ * Returns -1 ("unknown") if any leaf was never analyzed or if there is no leaf.
+ * Autovacuum analyzes the leaves only, never a partitioned parent, so the sum stays current where the parent's value does not.
+ */
+CREATE OR REPLACE FUNCTION xyz_tree_reltuples(rel REGCLASS) RETURNS DOUBLE PRECISION AS
+$BODY$
+    SELECT CASE WHEN count(*) = 0 OR bool_or(c.reltuples < 0) THEN -1 ELSE sum(c.reltuples::DOUBLE PRECISION) END
+    FROM xyz_tree_leaves(rel) leaf JOIN pg_class c ON c.oid = leaf;
+$BODY$
+LANGUAGE sql STABLE STRICT
+PARALLEL SAFE;
+
+/**
+ * Lists the hash partitions of a hash-partitioned table (e.g. a hash-partitioned head), ordered by remainder.
+ * Returns no row for any other table. Works on a detached head as well.
+ */
+CREATE OR REPLACE FUNCTION xyz_hash_leaves(head REGCLASS) RETURNS TABLE(modulus INT, remainder INT, leaf REGCLASS) AS
+$BODY$
+    SELECT bound[1]::INT, bound[2]::INT, c.oid::REGCLASS
+    FROM pg_inherits i
+      JOIN pg_class c ON c.oid = i.inhrelid
+      CROSS JOIN LATERAL regexp_match(pg_get_expr(c.relpartbound, c.oid),
+          '^FOR VALUES WITH \(modulus (\d+), remainder (\d+)\)$') bound
+    WHERE i.inhparent = head AND bound IS NOT NULL
+    ORDER BY 2;
+$BODY$
+LANGUAGE sql STABLE STRICT
+PARALLEL SAFE;
+
+/**
  *  register code of requirerd js libs in gobalThis
  *  select require( 'libmod1', 'libmod2', 'libmod3' )
  *  select require(variadic array['libmod1','libmod2','libmod3'] )
