@@ -43,8 +43,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class GetFeaturesByBBoxTweaked<E extends GetFeaturesByBBoxEvent, R extends XyzResponse> extends GetFeaturesByBBox<E, R> {
+  private static final Pattern RTUPLES_COUNT = Pattern.compile("(?:^|,)(-?\\d+)~");
   private boolean isMvtRequested;
   private boolean resultIsPartial;
 
@@ -117,17 +120,29 @@ public class GetFeaturesByBBoxTweaked<E extends GetFeaturesByBBoxEvent, R extend
     super.handleFeature(rs, result);
   }
 
-  static private boolean isVeryLargeSpace( String rTuples )
+  /**
+   * @param rTuples The row estimates of the partitions of the head (one entry for a single head) as
+   *  {@code <count>~<table>,<count>~<table>,...}, see {@link GetSamplingStrengthEstimation}
+   * @return Whether the sum of the row estimates reaches 350M rows
+   */
+  static boolean isVeryLargeSpace( String rTuples )
   { long tresholdVeryLargeSpace = 350000000L; // 350M Objects
 
     if( rTuples == null ) return false;
 
-    String[] a = rTuples.split("~");
-    if(a[0] == null) return false;
+    Matcher counts = RTUPLES_COUNT.matcher(rTuples);
+    long sum = 0;
+    boolean found = false;
 
-    try{ return tresholdVeryLargeSpace <= Long.parseLong(a[0]); } catch( NumberFormatException ignored){}
+    try {
+      while (counts.find()) {
+        sum += Long.parseLong(counts.group(1));
+        found = true;
+      }
+    }
+    catch( NumberFormatException ignored) { return false; }
 
-    return false;
+    return found && tresholdVeryLargeSpace <= sum;
   }
 
   public static Map<String, Object> getTweakParams(GetFeaturesByBBoxEvent event) {

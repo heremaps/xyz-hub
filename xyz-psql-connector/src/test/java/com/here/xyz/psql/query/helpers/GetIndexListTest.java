@@ -21,6 +21,8 @@ package com.here.xyz.psql.query.helpers;
 
 import static com.here.xyz.util.db.pg.LazySpaceTables.TEMPLATE_TABLE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -36,5 +38,18 @@ class GetIndexListTest {
     assertEquals("root", GetIndexList.indexListTable(TEMPLATE_TABLE, List.of("root")));
     assertEquals(TEMPLATE_TABLE, GetIndexList.indexListTable(TEMPLATE_TABLE, List.of(TEMPLATE_TABLE, TEMPLATE_TABLE)));
     assertEquals(TEMPLATE_TABLE, GetIndexList.indexListTable(TEMPLATE_TABLE, List.of()));
+  }
+
+  @Test
+  void rowCountOfTheHeadsIsSummedOverTheirLeaves() throws Exception {
+    String sql = new GetIndexList("own", List.of("root")) {
+      @Override
+      protected String getSchema() {
+        return "public";
+      }
+    }.buildQuery("own").text();
+    //A hash-partitioned head (relkind p) counts with the sum over its leaves
+    assertTrue(sql.contains("xyz_tree_reltuples"), sql);
+    assertFalse(sql.contains("relkind"), sql);
   }
 }

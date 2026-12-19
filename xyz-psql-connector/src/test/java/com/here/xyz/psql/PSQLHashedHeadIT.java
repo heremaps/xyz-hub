@@ -28,16 +28,23 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.here.xyz.XyzSerializable;
 import com.here.xyz.events.GetStatisticsEvent;
+import com.here.xyz.events.PropertiesQuery;
+import com.here.xyz.events.SearchForFeaturesEvent;
 import com.here.xyz.models.geojson.coordinates.BBox;
+import com.here.xyz.models.geojson.implementation.FeatureCollection;
 import com.here.xyz.models.hub.Space;
 import com.here.xyz.psql.query.EraseSpace;
 import com.here.xyz.psql.query.GetFastStatistics;
 import com.here.xyz.psql.query.GetStatistics;
 import com.here.xyz.psql.query.helpers.GetTablesWithComment;
 import com.here.xyz.psql.query.helpers.GetTablesWithComment.GetTablesWithCommentInput;
+import com.here.xyz.responses.ErrorResponse;
 import com.here.xyz.responses.StatisticsResponse;
 import com.here.xyz.responses.StatisticsResponse.PropertyStatistics;
+import com.here.xyz.responses.XyzError;
+import com.here.xyz.responses.XyzResponse;
 import com.here.xyz.util.db.SQLQuery;
 import com.here.xyz.util.db.pg.XyzSpaceTableHelper;
 import java.sql.Connection;
@@ -204,6 +211,34 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
     assertEquals(Map.of("cat", reltuples, "n", reltuples), propertyCounts(statistics));
     assertEquals(reltuples, tagCount(statistics, "a"));
     assertTrue(statistics.getBbox().getValue().maxLon() > 0);
+  }
+
+  @Test
+  public void searchOnANonIndexedPropertyIsRejectedAbove10000Rows() throws Exception {
+    for (String table : List.of(SINGLE, HASHED)) {
+      XyzResponse response = searchNonIndexedProperty(table);
+      assertTrue(response instanceof ErrorResponse, table + ": " + response.getClass().getSimpleName());
+      assertEquals(XyzError.ILLEGAL_ARGUMENT, ((ErrorResponse) response).getError(), table);
+    }
+  }
+
+  @Test
+  public void searchOnANonIndexedPropertyIsAllowedBelow10000Rows() throws Exception {
+    String table = createSpace(PREFIX + "_sa", true);
+    insertRows(table, 1, 100);
+    vacuumAnalyzeLeaves(table);
+    XyzResponse response = searchNonIndexedProperty(table);
+    assertTrue(response instanceof FeatureCollection, response.getClass().getSimpleName());
+    assertEquals(1, ((FeatureCollection) response).getFeatures().size());
+  }
+
+  static XyzResponse searchNonIndexedProperty(String table) throws Exception {
+    SearchForFeaturesEvent event = new SearchForFeaturesEvent();
+    event.setSpace(table);
+    event.setParams(Map.of(TABLE_NAME, table));
+    event.setConnectorParams(defaultTestConnectorParams);
+    event.setPropertiesQuery(PropertiesQuery.fromString("p.n=5", "", false));
+    return XyzSerializable.deserialize(invokeLambda(event));
   }
 
   static StatisticsResponse fullStatistics(String table) throws Exception {
