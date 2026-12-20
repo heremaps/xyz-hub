@@ -465,6 +465,44 @@ public class HashedHeadIT extends SQLITBase {
   }
 
   @Test
+  public void singleHeadBackOnAnEmptyHashedHead() throws Exception {
+    String table = PREFIX + "_b", withHistoryRow = PREFIX + "_bh";
+    for (String t : List.of(table, withHistoryRow)) {
+      createSpaceTable(t);
+      replaceHead(t, true);
+    }
+    //A layer whose head is empty but whose history partition holds a row
+    execute("INSERT INTO " + qualified(withHistoryRow) + " (id, version, next_version, operation) VALUES ('old', 1, 2, 'I')");
+    String historyPartition = "SELECT %s::OID || ':' || (SELECT count(*) FROM %s) || ':' "
+        + "|| (SELECT count(*) FROM pg_index WHERE indrelid = %1$s)";
+    for (String t : List.of(table, withHistoryRow)) {
+      String historyBefore = queryString(historyPartition.formatted(regclass(t + "_p0"), qualified(t + "_p0")));
+      replaceWithSingleHead(t);
+      assertEquals(new HeadLayout(true, false, true, 0, List.of()), headLayout(t));
+      //The head got the constraints and indexes of the root, and its collation of id
+      assertEquals(2, queryLong("SELECT count(*) FROM pg_constraint WHERE conrelid = " + regclass(head(t)) + " AND contype IN ('p', 'u')"));
+      assertEquals(SYSTEM_INDEXES.size() + 2, queryLong("SELECT count(*) FROM pg_index WHERE indrelid = " + regclass(head(t))));
+      assertEquals("C", queryString("SELECT co.collname FROM pg_attribute a JOIN pg_collation co ON co.oid = a.attcollation "
+          + "WHERE a.attrelid = " + regclass(head(t)) + " AND a.attname = 'id'"));
+      assertEquals(historyBefore, queryString(historyPartition.formatted(regclass(t + "_p0"), qualified(t + "_p0"))));
+      //A second run is a no-op
+      long headOid = queryLong("SELECT " + regclass(head(t)) + "::OID");
+      replaceWithSingleHead(t);
+      assertEquals(headOid, queryLong("SELECT " + regclass(head(t)) + "::OID"));
+    }
+  }
+
+  @Test
+  public void singleHeadBackChangesNothingOnAHeadWithRowsOrASingleHead() throws Exception {
+    for (String table : List.of(HASHED, SINGLE)) {
+      String head = "SELECT " + regclass(head(table)) + "::OID || ':' || (SELECT count(*) FROM " + qualified(head(table)) + ")";
+      String before = queryString(head);
+      replaceWithSingleHead(table);
+      assertEquals(before, queryString(head), table);
+    }
+  }
+
+  @Test
   public void dropOfADetachedHeadAndASingleHeadAgain() throws Exception {
     String table = PREFIX + "_dr";
     createSpaceTable(table);
@@ -535,6 +573,10 @@ public class HashedHeadIT extends SQLITBase {
   private static void runAll(List<SQLQuery> queries) throws SQLException {
     for (SQLQuery query : queries)
       execute(query.substitute().text());
+  }
+
+  private static void replaceWithSingleHead(String table) throws SQLException {
+    execute(XyzSpaceTableHelper.buildReplaceEmptyHashedHeadWithSingleHeadQuery(SCHEMA, table).substitute().text());
   }
 
   private static HeadLayout headLayout(String table) throws SQLException {

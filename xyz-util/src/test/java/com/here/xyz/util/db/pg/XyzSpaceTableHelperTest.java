@@ -222,6 +222,23 @@ class XyzSpaceTableHelperTest {
   }
 
   @Test
+  void singleHeadBackOnAnEmptyHashedHead() {
+    String sql = XyzSpaceTableHelper.buildReplaceEmptyHashedHeadWithSingleHeadQuery("public", "test-table").substitute().text();
+    assertPlainDoBlock(sql);
+    int check = sql.indexOf("c.relkind = 'p' AND i.inhparent = to_regclass(root_table))");
+    int lock = sql.indexOf("LOCK TABLE %s IN ACCESS EXCLUSIVE MODE");
+    int recheck = sql.indexOf("c.relkind = 'p' AND i.inhparent = to_regclass(root_table))", lock);
+    int rows = sql.indexOf("SELECT EXISTS (SELECT 1 FROM %s)', head_table) INTO has_rows");
+    int drop = sql.indexOf("DROP TABLE %s', head_table");
+    int create = sql.indexOf("CREATE TABLE %s PARTITION OF %s FOR VALUES FROM (max_bigint()) TO (MAXVALUE)', head_table, root_table");
+    assertTrue(check > 0 && check < lock && lock < recheck && recheck < rows && rows < drop && drop < create, sql);
+    assertFalse(sql.contains("HASH") || sql.contains("_p0"), sql);
+    String escaped = XyzSpaceTableHelper.buildReplaceEmptyHashedHeadWithSingleHeadQuery("sch'ema", "ta'ble").substitute().text();
+    assertTrue(escaped.contains("format('%I.%I', 'sch''ema', 'ta''ble_head')"), escaped);
+    assertFalse(escaped.contains("'ta'ble") || escaped.contains("'sch'ema"), escaped);
+  }
+
+  @Test
   void cleanUpDropsTheHeadFirst() {
     var queries = XyzSpaceTableHelper.buildCleanUpQuery("public", "test-table", "_version_seq", TableLayout.OLD_LAYOUT);
     assertEquals(4, queries.size());

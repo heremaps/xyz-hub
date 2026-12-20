@@ -352,6 +352,10 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
         //e.g., together with the outdated script version its trigger function belongs to.
         infoLog(STEP_EXECUTE, "ensureDbResources - Import into empty layer detected! Create Trigger with targetVersion "
                 + targetVersion + ".");
+        //The trigger cannot write into a hash-partitioned head, which an empty layer has if an import into an empty layer loaded
+        //it and it was erased since. Such a head gets replaced by today's single head. On a single head this only reads the catalog.
+        runWriteQuerySync(XyzSpaceTableHelper.buildReplaceEmptyHashedHeadWithSingleHeadQuery(getSchema(db()),
+                getRootTableName(space())), db(), 0);
         runWriteQuerySync(getQueryBuilder().buildCreateImportTriggerForEmptyLayers(space().getOwner(), targetVersion, retainMetadata),
                 db(), 0);
       }

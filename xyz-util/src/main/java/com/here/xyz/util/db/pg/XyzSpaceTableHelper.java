@@ -653,6 +653,41 @@ public class XyzSpaceTableHelper {
   }
 
   /**
+   * Puts today's single head back into a space table whose attached head is hash-partitioned and empty, e.g., a table that an
+   * import into an empty layer loaded and that was erased since. The import trigger of today's import into an empty layer cannot
+   * write into a hash-partitioned head.
+   * <p>
+   * The query is one DO block with the dollar-quote tag {@code $hh$}. If the head is no attached partitioned table, it only reads
+   * the catalog. If the head holds a row, it changes nothing. Otherwise it takes an ACCESS EXCLUSIVE lock of the table, drops the
+   * head and creates the head partition as {@link #buildCreateHeadPartitionQuery} does for {@link TableLayout#OLD_LAYOUT}, which
+   * gets the indexes, the constraints and the collation of the column id of the table. The history partitions stay as they are.
+   * </p>
+   */
+  public static SQLQuery buildReplaceEmptyHashedHeadWithSingleHeadQuery(String schema, String rootTable) {
+    String attachedPartitionedHead = "EXISTS (SELECT 1 FROM pg_class c JOIN pg_inherits i ON i.inhrelid = c.oid\n"
+        + "      WHERE c.oid = to_regclass(head_table) AND c.relkind = 'p' AND i.inhparent = to_regclass(root_table))";
+    return new SQLQuery("DO $hh$\n"
+        + "DECLARE\n"
+        + headDeclarations(schema, rootTable)
+        + "  has_rows BOOLEAN;\n"
+        + "BEGIN\n"
+        + "  IF NOT " + attachedPartitionedHead + " THEN\n"
+        + "    RETURN;\n"
+        + "  END IF;\n"
+        + "  EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', root_table);\n"
+        + "  IF NOT " + attachedPartitionedHead + " THEN\n"
+        + "    RETURN;\n"
+        + "  END IF;\n"
+        + "  EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s)', head_table) INTO has_rows;\n"
+        + "  IF has_rows THEN\n"
+        + "    RETURN;\n"
+        + "  END IF;\n"
+        + "  EXECUTE format('DROP TABLE %s', head_table);\n"
+        + "  EXECUTE format('CREATE TABLE %s PARTITION OF %s FOR VALUES FROM (max_bigint()) TO (MAXVALUE)', head_table, root_table);\n"
+        + "END $hh$");
+  }
+
+  /**
    * The declarations of the variables root_table and head_table, the qualified and quoted names of the space table and its head.
    */
   private static String headDeclarations(String schema, String rootTable) {
