@@ -101,9 +101,21 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
     addOutputSets(List.of(new OutputSet(STATISTICS, USER, true), new OutputSet(WRITTEN_COUNTS, SYSTEM, true)));
   }
 
-  //TODO: Work with enriched files which have a custom format. Here we plan to import into empty layers without using Triggers.
+  /**
+   * The format of the input files.
+   * <ul>
+   *   <li>{@link #GEOJSON}: one GeoJSON feature or feature collection per line.</li>
+   *   <li>{@link #FAST_IMPORT_INTO_EMPTY}: CSV rows with all columns of the space table.</li>
+   *   <li>{@link #ROWS_JSONB_V1}: the final rows of an import into an empty layer, as written by the conversion of GeoJSON inputs
+   *   (row format version 1). PostgreSQL COPY text format in UTF-8, one row per line ending with {@code \n}, no header, the
+   *   tab-separated columns {@code id}, {@code jsondata}, {@code geo} (hex EWKB or {@code \N}) and {@code i}. The files are
+   *   uncompressed and are loaded into the head partition of the space table, which provides {@code version}, {@code author} and
+   *   {@code operation} by column defaults. The input set holds the data files {@code rows-<fileNo, 11 digits>.tsv} and the
+   *   manifest {@code _manifest.json}.</li>
+   * </ul>
+   */
   public enum Format {
-    GEOJSON, FAST_IMPORT_INTO_EMPTY
+    GEOJSON, FAST_IMPORT_INTO_EMPTY, ROWS_JSONB_V1
   }
 
   @JsonView({Internal.class, Static.class})

@@ -932,6 +932,7 @@ public class TaskedImportStepTest extends StepTest {
     String fileExtension = switch(format) {
       case GEOJSON -> ".geojson";
       case FAST_IMPORT_INTO_EMPTY ->  ".new";
+      case ROWS_JSONB_V1 -> ".tsv";
     };
 
     if (entityPerLine == EntityPerLine.FeatureCollection)

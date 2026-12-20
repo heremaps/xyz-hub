@@ -32,6 +32,8 @@ import java.util.Map;
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.DEFAULT;
 import static com.here.xyz.events.ContextAwareEvent.SpaceContext.SUPER;
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format;
+import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format.ROWS_JSONB_V1;
+import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HEAD_TABLE_SUFFIX;
 
 public class ImportQueryBuilder extends TaskedSpaceBasedQueryBuilder {
   private static final String TMP_TABLE_SUFFIX = "_tmp_tbl_";
@@ -109,7 +111,12 @@ public class ImportQueryBuilder extends TaskedSpaceBasedQueryBuilder {
                                        String lambdaArn, String ownLambdaRegion,
                                        boolean useFeatureWriter, String failureCallback){
 
-    String targetTable = useFeatureWriter ?
+    //The row format holds final rows of an empty layer: they go directly into the head partition, never through the FeatureWriter
+    boolean rows = format == ROWS_JSONB_V1;
+    boolean intoTemporaryTable = useFeatureWriter && !rows;
+    String targetTable = rows ?
+            schema+".\"" + rootTable + HEAD_TABLE_SUFFIX + "\""
+            : intoTemporaryTable ?
             schema+".\"" + getTemporaryDataTableName(taskId) + "\""
             : schema+".\"" + rootTable + "\"";
 
@@ -129,7 +136,7 @@ public class ImportQueryBuilder extends TaskedSpaceBasedQueryBuilder {
             .withNamedParameter("s3Region", taskInput.s3Region())
             .withNamedParameter("filesize", taskInput.fileByteSize())
             .withNamedParameter("targetVersion",taskInput.targetVersion())
-            .withNamedParameter("replaceTargetContents", useFeatureWriter)
+            .withNamedParameter("replaceTargetContents", intoTemporaryTable)
             .withNamedParameter("stepPayload", serializedImportStep)
             .withNamedParameter("lambdaFunctionArn", lambdaArn)
             .withNamedParameter("lambdaRegion", ownLambdaRegion)
