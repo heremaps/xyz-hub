@@ -140,6 +140,115 @@ class XyzSpaceTableHelperTest {
     assertFalse(sql.contains("ta'ble") || sql.contains("sch'ema"), sql);
   }
 
+  @Test
+  void prepareOfTheDetachedHashedHead() {
+    String sql = XyzSpaceTableHelper.buildPrepareDetachedHashedHeadQuery("public", "test-table", 16).substitute().text();
+    assertPlainDoBlock(sql);
+    int lock = sql.indexOf("LOCK TABLE %s IN ACCESS EXCLUSIVE MODE");
+    int resume = sql.indexOf("RETURN;");
+    int notEmpty = sql.indexOf("USING ERRCODE = 'XYZ53'");
+    int drop = sql.indexOf("DROP TABLE IF EXISTS %s', head_table");
+    int collation = sql.indexOf("ALTER COLUMN id TYPE TEXT COLLATE \"C\"");
+    int head = sql.indexOf("CREATE TABLE %s (LIKE %s INCLUDING DEFAULTS INCLUDING STORAGE INCLUDING COMPRESSION, "
+        + "CONSTRAINT %I CHECK (next_version = 9223372036854775807::BIGINT)) PARTITION BY HASH (id)', head_table, root_table, "
+        + "'test-table_head_nv'");
+    int firstLeaf = sql.indexOf("(MODULUS 16, REMAINDER 0)', 'public', 'test-table_head_h0', head_table");
+    assertTrue(lock > 0 && lock < resume && resume < notEmpty && notEmpty < drop && drop < collation && collation < head
+        && head < firstLeaf, sql);
+    assertTrue(sql.contains("count(*) = 16 AND bool_and(h.modulus = 16)"), sql);
+    assertTrue(sql.contains("ALTER TABLE ONLY %I.%I ALTER COLUMN id SET STORAGE %s, ALTER COLUMN id SET COMPRESSION %s"), sql);
+    assertTrue(sql.contains("IS DISTINCT FROM 'C' THEN"), sql);
+    assertEquals(16, sql.split("REMAINDER ", -1).length - 1, sql);
+    assertTrue(sql.contains("(MODULUS 16, REMAINDER 15)', 'public', 'test-table_head_h15', head_table"), sql);
+    assertFalse(sql.contains("CREATE INDEX") || sql.contains("ATTACH"), sql);
+    assertEquals(SQLError.IMPORT_TARGET_NOT_EMPTY, SQLError.fromErrorCode("XYZ53"));
+    assertThrows(IllegalArgumentException.class,
+        () -> XyzSpaceTableHelper.buildPrepareDetachedHashedHeadQuery("public", "a".repeat(55), 16));
+  }
+
+  @Test
+  void attachOfTheHashedHead() {
+    String sql = XyzSpaceTableHelper.buildAttachHashedHeadQuery("public", "test-table").substitute().text();
+    assertPlainDoBlock(sql);
+    int attached = sql.indexOf("IF EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = head_table::REGCLASS "
+        + "AND inhparent = root_table::REGCLASS)");
+    int unique = sql.indexOf("ADD CONSTRAINT %I UNIQUE (id, next_version)', head_table, 'test-table_head_unique')");
+    int primKey = sql.indexOf("ADD CONSTRAINT %I PRIMARY KEY (id, version, next_version)', head_table, 'test-table_head_primKey')");
+    int attach = sql.indexOf("ALTER TABLE %s ATTACH PARTITION %s FOR VALUES FROM (max_bigint()) TO (MAXVALUE)', root_table, head_table");
+    assertTrue(attached > 0 && attached < unique && unique < primKey && primKey < attach, sql);
+    assertTrue(sql.contains("conname = 'test-table_head_unique'::NAME"), sql);
+  }
+
+  @Test
+  void sequenceOfIPastTheMaximumOfTheHead() {
+    String sql = XyzSpaceTableHelper.buildSetISequencePastMaxQuery("public", "test-table").substitute().text();
+    assertPlainDoBlock(sql);
+    assertTrue(sql.contains("PERFORM setval(format('%I.%I', 'public', 'test-table_i_seq')::REGCLASS, COALESCE(max(i), 1), "
+        + "max(i) IS NOT NULL)\n    FROM \"public\".\"test-table_head\";"), sql);
+  }
+
+  @Test
+  void dropOfADetachedHead() {
+    String sql = XyzSpaceTableHelper.buildDropDetachedHeadQuery("public", "test-table").substitute().text();
+    assertPlainDoBlock(sql);
+    int check = sql.indexOf("WHERE inhrelid = to_regclass(head_table) AND inhparent = to_regclass(root_table)) THEN");
+    int drop = sql.indexOf("EXECUTE format('DROP TABLE %s', head_table);");
+    assertTrue(check > 0 && check < drop, sql);
+  }
+
+  @Test
+  void readQueriesOfTheHashedHead() {
+    String layout = XyzSpaceTableHelper.buildLoadHeadLayoutQuery("public", "test-table").substitute().text();
+    assertTrue(layout.contains("xyz_hash_leaves(c.oid::REGCLASS)") && layout.contains("ORDER BY h.remainder"), layout);
+    String duplicates = XyzSpaceTableHelper.buildLoadDuplicateIdsQuery("public", "test-table_head_h3", 100).substitute().text();
+    assertTrue(duplicates.contains("SELECT count(*) OVER () AS duplicate_ids, id FROM (SELECT id FROM \"public\".\"test-table_head_h3\" "
+        + "GROUP BY id HAVING count(*) > 1) d ORDER BY id COLLATE \"C\" LIMIT ?"), duplicates);
+    assertNoWrapperTag(layout + duplicates);
+  }
+
+  @Test
+  void hashedHeadStatementsEscapeLiterals() {
+    String sql = String.join("\n",
+        XyzSpaceTableHelper.buildPrepareDetachedHashedHeadQuery("sch'ema", "ta'ble", 16).substitute().text(),
+        XyzSpaceTableHelper.buildAttachHashedHeadQuery("sch'ema", "ta'ble").substitute().text(),
+        XyzSpaceTableHelper.buildSetISequencePastMaxQuery("sch'ema", "ta'ble").substitute().text(),
+        XyzSpaceTableHelper.buildDropDetachedHeadQuery("sch'ema", "ta'ble").substitute().text());
+    assertTrue(sql.contains("format('%I.%I', 'sch''ema', 'ta''ble')"), sql);
+    assertTrue(sql.contains("format('%I.%I', 'sch''ema', 'ta''ble_head')"), sql);
+    assertTrue(sql.contains("'ta''ble_head_h15'") && sql.contains("'ta''ble_head_nv'") && sql.contains("'ta''ble_head_primKey'"), sql);
+    assertTrue(sql.contains("'ta''ble_i_seq'") && sql.contains("FROM \"sch'ema\".\"ta'ble_head\""), sql);
+    //Quoted identifiers keep the quote, literals double it
+    assertFalse(sql.contains("'ta'ble") || sql.contains("'sch'ema"), sql);
+  }
+
+  @Test
+  void cleanUpDropsTheHeadFirst() {
+    var queries = XyzSpaceTableHelper.buildCleanUpQuery("public", "test-table", "_version_seq", TableLayout.OLD_LAYOUT);
+    assertEquals(4, queries.size());
+    assertTrue(queries.get(0).substitute().text().endsWith("DROP TABLE IF EXISTS \"public\".\"test-table_head\""),
+        queries.get(0).text());
+    assertTrue(queries.get(1).substitute().text().contains("DROP TABLE IF EXISTS \"public\".\"test-table\""), queries.get(1).text());
+    assertEquals(2, XyzSpaceTableHelper.buildCleanUpQuery("public", "test-table", "_version_seq", TableLayout.NEW_LAYOUT).size());
+  }
+
+  /**
+   * The statement is one DO block with the tag $hh$ and without bind parameters, so that it can be embedded into the wrapping
+   * blocks of the job steps.
+   */
+  static void assertPlainDoBlock(String sql) {
+    assertTrue(sql.matches("(?s)(/\\*labels\\(.*\\)\\*/ )?DO \\$hh\\$\n.*\nEND \\$hh\\$"), sql);
+    assertFalse(sql.contains("#{") || sql.contains("${") || sql.contains("?"), sql);
+    assertNoWrapperTag(sql);
+  }
+
+  /**
+   * The tags of the wrapping blocks of the job steps and of the import task function.
+   */
+  static void assertNoWrapperTag(String sql) {
+    for (String tag : new String[]{"$wrappedouter$", "$wrappedinner$", "$wrapped$", "$deferred$"})
+      assertFalse(sql.contains(tag), tag + " in " + sql);
+  }
+
   private static String hashedHeadSql(String schema, String table, boolean idCollateC) {
     return XyzSpaceTableHelper.buildReplaceEmptyHeadWithHashedHeadQueries(schema, table, XyzSpaceTableHelper.HASHED_HEAD_LEAF_COUNT,
         idCollateC).stream().map(query -> query.substitute().text()).collect(Collectors.joining("\n"));
