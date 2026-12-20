@@ -853,6 +853,44 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
   }
 
 
+  /**
+   * Whether this import qualifies for the row flow, which converts the inputs into final rows and loads them without the trigger.
+   * It reads the same feature count and extension as {@link #useFeatureWriter()}, but does not call it. The full statistics of the
+   * root table are loaded only if all other conditions hold.
+   *
+   * @see #qualifiesForRowFlow(Format, boolean, TableLayout, long)
+   */
+  public boolean qualifiesForRowFlow() throws WebClientException {
+    boolean hasDataOrExtension = loadTargetSpaceFeatureCount() > 0 || space().getExtension() != null;
+    TableLayout tableLayout = ConnectorParameters.fromMap(loadConnector(space()).params).getTableLayout();
+    return qualifiesForRowFlow(format, hasDataOrExtension, tableLayout, 0)
+        && qualifiesForRowFlow(format, hasDataOrExtension, tableLayout, loadRootMaxVersion());
+  }
+
+  /**
+   * @param hasDataOrExtension Whether the target has features in its head or is a composite layer
+   * @param rootMaxVersion The highest version over the whole root table, including the history; 0 if it holds no row
+   * @return true exactly for a GeoJSON import into a layer of the old table layout (or none) whose root table holds no row and which
+   *  is no composite layer. A layer whose root holds rows while its head is empty does not qualify.
+   */
+  static boolean qualifiesForRowFlow(Format format, boolean hasDataOrExtension, TableLayout tableLayout, long rootMaxVersion) {
+    return format == GEOJSON
+        && !hasDataOrExtension
+        && (tableLayout == null || tableLayout == TableLayout.OLD_LAYOUT)
+        && rootMaxVersion <= 0;
+  }
+
+  /**
+   * @return The highest version over the whole root table, including the history, from the full statistics (the fast statistics
+   *  read only the head); 0 if the root holds no row, as versions start at 1. An unknown version is returned as
+   *  {@link Long#MAX_VALUE}, which does not qualify for the row flow.
+   */
+  private long loadRootMaxVersion() throws WebClientException {
+    StatisticsResponse statistics = loadSpaceStatistics(getSpaceId(), EXTENSION, false);
+    return statistics.getMaxVersion() != null && statistics.getMaxVersion().getValue() != null
+        ? statistics.getMaxVersion().getValue() : Long.MAX_VALUE;
+  }
+
   static boolean isDefaultUpdateStrategy(UpdateStrategy updateStrategy) {
     return updateStrategy != null
         && updateStrategy.onExists() == DEFAULT_UPDATE_STRATEGY.onExists()

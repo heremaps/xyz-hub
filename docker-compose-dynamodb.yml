@@ -41,6 +41,7 @@ services:
             - JOBS_DYNAMODB_TABLE_ARN=arn:aws:dynamodb:dynamodb:000000008000:table/xyz-jobs-local
             - STEPS_DYNAMODB_TABLE_ARN=arn:aws:dynamodb:dynamodb:000000008000:table/xyz-job-steps-local
             - PARALLEL_STEPS_SUPPORTED=false
+            - EMPTY_LAYER_IMPORT_FLOW=${EMPTY_LAYER_IMPORT_FLOW:-TRIGGER}
         depends_on:
             xyz-hub:
                 condition: service_started

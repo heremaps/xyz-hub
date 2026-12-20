@@ -101,6 +101,13 @@ public class Config extends com.here.xyz.jobs.steps.Config {
    * Whether steps in a StepGraph can be executed in parallel at all within the target environment.
    */
   public boolean PARALLEL_STEPS_SUPPORTED = true;
+  /**
+   * How imports into empty layers are compiled: {@code TRIGGER} (the default) compiles every import into an empty layer as today,
+   * with the insert trigger; {@code ROWS} compiles every qualifying one into the row flow, which converts the inputs into final
+   * rows first and loads them without the trigger. Any other value is logged as an error and gives {@code TRIGGER}.
+   * It is read when a job is compiled, so a compiled job keeps its step graph, and a resume continues on it.
+   */
+  public String EMPTY_LAYER_IMPORT_FLOW = "TRIGGER";
 
   /**
    * Whether the scheduler compares the access plans of two jobs instead of their resource keys to decide whether they may run
