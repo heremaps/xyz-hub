@@ -33,6 +33,7 @@ import com.here.xyz.test.sql.base.SQLITBase;
 import com.here.xyz.util.db.SQLQuery;
 import com.here.xyz.util.db.datasource.DataSourceProvider;
 import com.here.xyz.util.db.pg.IndexHelper;
+import com.here.xyz.util.db.pg.IndexHelper.SystemIndex;
 import com.here.xyz.util.db.pg.SQLError;
 import com.here.xyz.util.db.pg.XyzSpaceTableHelper;
 import com.here.xyz.util.db.pg.XyzSpaceTableHelper.HeadLayout;
@@ -44,6 +45,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -69,6 +71,7 @@ public class HashedHeadIT extends SQLITBase {
   private static final int ROWS = 2_000;
   private static final List<String> spaceTables = new ArrayList<>();
   private static final List<String> detachedHeads = new ArrayList<>();
+  private static final List<SystemIndex> SYSTEM_INDEXES = IndexHelper.systemIndexes(OLD_LAYOUT);
   private static DataSourceProvider dsp;
 
   @BeforeAll
@@ -359,11 +362,27 @@ public class HashedHeadIT extends SQLITBase {
         + "JOIN xyz_hash_leaves(" + regclass(head(table)) + ") l ON l.leaf = h.tableoid "
         + "WHERE satisfies_hash_partition(" + regclass(head(table)) + ", l.modulus, l.remainder, h.id) ORDER BY h.id"));
 
+    buildLeafIndexes(table);
+    //Each statement a second time: nothing changes
+    List<String> leafIndexes = leafIndexOids(table);
+    assertEquals(HASHED_HEAD_LEAF_COUNT * (SYSTEM_INDEXES.size() + 2), leafIndexes.size());
+    buildLeafIndexes(table);
+    assertEquals(leafIndexes, leafIndexOids(table));
+    assertEquals(List.of(), missingLeafIndexes(table));
+
+    buildHeadIndexes(table);
     attach(table);
+    //The attach built no index, neither on a leaf nor anywhere else under the head
+    assertEquals(leafIndexes, leafIndexOids(table));
+    assertEquals(SYSTEM_INDEXES.size() + 2, queryLong("SELECT count(*) FROM pg_index WHERE indrelid = " + regclass(head(table))));
     assertEquals(new HeadLayout(true, true, true, HASHED_HEAD_LEAF_COUNT, expectedLeafNamesByRemainder(table)), headLayout(table));
     assertEquals(List.of(head(table) + "_primKey:p", head(table) + "_unique:u"), queryStrings("SELECT conname || ':' || contype::TEXT "
         + "FROM pg_constraint WHERE conrelid = " + regclass(head(table)) + " AND contype IN ('p', 'u') ORDER BY conname COLLATE \"C\""));
     assertEquals(3, queryLong("SELECT count(*) FROM " + qualified(table)));
+    //Every index of the root has the one of the head as partition
+    assertEquals(0, queryLong("SELECT count(*) FROM pg_index ri WHERE ri.indrelid = " + regclass(table) + " AND NOT EXISTS ("
+        + "SELECT 1 FROM pg_inherits i JOIN pg_index hi ON hi.indexrelid = i.inhrelid WHERE i.inhparent = ri.indexrelid "
+        + "AND hi.indrelid = " + regclass(head(table)) + ")"));
     //A second run is a no-op
     attach(table);
 
@@ -376,7 +395,19 @@ public class HashedHeadIT extends SQLITBase {
     String table = PREFIX + "_z";
     createSpaceTable(table);
     prepare(table);
+    buildLeafIndexes(table);
+    //A missing leaf index is listed, and the statements of the leaf create it again
+    String leaf = hashedHeadLeafName(table, 7);
+    String dropped = IndexHelper.leafIndexName(leaf, "viz");
+    execute("DROP INDEX " + qualified(dropped));
+    assertEquals(List.of(dropped), missingLeafIndexes(table));
+    runAll(IndexHelper.buildLeafIndexQueries(SCHEMA, leaf, SYSTEM_INDEXES, Map.of()));
+    assertEquals(List.of(), missingLeafIndexes(table));
+    List<String> leafIndexes = leafIndexOids(table);
+
+    buildHeadIndexes(table);
     attach(table);
+    assertEquals(leafIndexes, leafIndexOids(table));
     assertEquals(new HeadLayout(true, true, true, HASHED_HEAD_LEAF_COUNT, expectedLeafNamesByRemainder(table)), headLayout(table));
     assertEquals(0, queryLong("SELECT count(*) FROM " + qualified(table)));
     execute(XyzSpaceTableHelper.buildSetISequencePastMaxQuery(SCHEMA, table).substitute().text());
@@ -393,6 +424,9 @@ public class HashedHeadIT extends SQLITBase {
         + regclass(head(table)) + ", " + HASHED_HEAD_LEAF_COUNT + ", 3, 'd' || g) ORDER BY ('d' || g) COLLATE \"C\" LIMIT 3");
     copyRows(head(table), ids.stream().map(id -> id + "\t1\tI\tauthor\t1\n").collect(Collectors.joining())
         + ids.get(0) + "\t1\tI\tauthor\t2\n" + ids.get(1) + "\t1\tI\tauthor\t3\n");
+    SQLException exception = assertThrows(SQLException.class,
+        () -> runAll(IndexHelper.buildLeafIndexQueries(SCHEMA, leaf, SYSTEM_INDEXES, Map.of())));
+    assertEquals(SQLError.DUPLICATE_KEY, SQLError.fromErrorCode(exception.getSQLState()), exception.getMessage());
     List<String> duplicates = XyzSpaceTableHelper.buildLoadDuplicateIdsQuery(SCHEMA, leaf, 100).run(dsp, rs -> {
       List<String> rows = new ArrayList<>();
       while (rs.next())
@@ -402,6 +436,32 @@ public class HashedHeadIT extends SQLITBase {
     assertEquals(List.of("2:" + ids.get(0), "2:" + ids.get(1)), duplicates);
     assertEquals(List.of(), XyzSpaceTableHelper.buildLoadDuplicateIdsQuery(SCHEMA, hashedHeadLeafName(table, 4), 100)
         .run(dsp, rs -> rs.next() ? List.of(rs.getString("id")) : List.of()));
+  }
+
+  @Test
+  public void rootIndexesAfterTheAttachBuildOnlyOnTheHistoryPartition() throws Exception {
+    String table = PREFIX + "_ri";
+    createSpaceTable(table);
+    //The import into an empty layer drops the system indexes of the root first and creates them after the import
+    for (SystemIndex index : SYSTEM_INDEXES)
+      execute("DROP INDEX " + qualified(index.getIndexName(table)) + " CASCADE");
+    prepare(table);
+    copyRows(head(table), "a\t1\tI\tauthor\t1\nb\t1\tI\tauthor\t2\n");
+    buildLeafIndexes(table);
+    buildHeadIndexes(table);
+    attach(table);
+    List<String> leafIndexes = leafIndexOids(table);
+    String headIndexes = "SELECT array_agg(indexrelid ORDER BY indexrelid)::TEXT FROM pg_index WHERE indrelid = " + regclass(head(table));
+    String headIndexesBefore = queryString(headIndexes);
+
+    runAll(IndexHelper.buildSpaceTableIndexQueries(SCHEMA, table, SYSTEM_INDEXES));
+    //The root's indexes attached the ones of the head, and only the history partition got new ones
+    assertEquals(leafIndexes, leafIndexOids(table));
+    assertEquals(headIndexesBefore, queryString(headIndexes));
+    assertEquals(SYSTEM_INDEXES.size() + 2, queryLong("SELECT count(*) FROM pg_index WHERE indrelid = " + regclass(table + "_p0")));
+    assertEquals(SYSTEM_INDEXES.size() + 2, queryLong("SELECT count(*) FROM pg_index ri WHERE ri.indrelid = " + regclass(table)
+        + " AND EXISTS (SELECT 1 FROM pg_inherits i JOIN pg_index hi ON hi.indexrelid = i.inhrelid WHERE i.inhparent = ri.indexrelid "
+        + "AND hi.indrelid = " + regclass(head(table)) + ")"));
   }
 
   @Test
@@ -436,6 +496,45 @@ public class HashedHeadIT extends SQLITBase {
 
   private static void attach(String table) throws SQLException {
     execute(XyzSpaceTableHelper.buildAttachHashedHeadQuery(SCHEMA, table).substitute().text());
+  }
+
+  /**
+   * Runs the statements of every leaf, as the leaf tasks of the import do.
+   */
+  private static void buildLeafIndexes(String table) throws SQLException {
+    for (int remainder = 0; remainder < HASHED_HEAD_LEAF_COUNT; remainder++)
+      runAll(IndexHelper.buildLeafIndexQueries(SCHEMA, hashedHeadLeafName(table, remainder), SYSTEM_INDEXES, Map.of()));
+  }
+
+  private static void buildHeadIndexes(String table) throws SQLException {
+    runAll(IndexHelper.buildHeadIndexQueries(SCHEMA, table, expectedLeafNamesByRemainder(table), SYSTEM_INDEXES, Map.of()));
+  }
+
+  private static List<String> missingLeafIndexes(String table) throws SQLException {
+    List<String> expected = expectedLeafNamesByRemainder(table).stream()
+        .flatMap(leaf -> IndexHelper.leafIndexNames(leaf, SYSTEM_INDEXES, List.of()).stream()).toList();
+    return IndexHelper.buildLoadMissingLeafIndexesQuery(SCHEMA, table, expected).run(dsp, rs -> {
+      List<String> rows = new ArrayList<>();
+      while (rs.next())
+        rows.add(rs.getString("missing_index"));
+      return rows;
+    });
+  }
+
+  /**
+   * @return The oids of all indexes of the leaves of the head, sorted
+   */
+  private static List<String> leafIndexOids(String table) throws SQLException {
+    return queryStrings("SELECT i.indexrelid::BIGINT::TEXT FROM xyz_tree_leaves(" + regclass(head(table)) + ") l "
+        + "JOIN pg_index i ON i.indrelid = l ORDER BY i.indexrelid");
+  }
+
+  /**
+   * Runs the substituted texts of the queries one by one, as the import embeds them.
+   */
+  private static void runAll(List<SQLQuery> queries) throws SQLException {
+    for (SQLQuery query : queries)
+      execute(query.substitute().text());
   }
 
   private static HeadLayout headLayout(String table) throws SQLException {
