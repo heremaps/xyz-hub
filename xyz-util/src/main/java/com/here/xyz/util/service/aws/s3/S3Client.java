@@ -61,6 +61,7 @@ import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.MultipartUpload;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Object;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
@@ -377,6 +378,34 @@ public class S3Client {
   public Page<S3ObjectSummary> scanFolder(String folderPath, String nextPageToken, int limit) {
     return S3ClientHelper.scanFolder(client, bucketName, folderPath, nextPageToken, limit);
   }
+
+  /**
+   * Lists all objects under the prefix (recursively, all pages) with their size, ETag and time of the last modification.
+   */
+  public List<S3Object> listObjectDetails(String prefix) {
+    return listFolder(prefix, null).objects();
+  }
+
+  /**
+   * Lists the objects under the prefix and, with a delimiter, the common prefixes up to the next delimiter, all pages.
+   *
+   * @param delimiter The delimiter, e.g. "/" to list one level of a "folder"; null to list recursively
+   */
+  public FolderListing listFolder(String prefix, String delimiter) {
+    List<S3Object> objects = new ArrayList<>();
+    List<String> prefixes = new ArrayList<>();
+    ListObjectsV2Request request = ListObjectsV2Request.builder().bucket(bucketName).prefix(prefix).delimiter(delimiter).build();
+    ListObjectsV2Response response;
+    do {
+      response = client.listObjectsV2(request);
+      objects.addAll(response.contents());
+      response.commonPrefixes().forEach(commonPrefix -> prefixes.add(commonPrefix.prefix()));
+      request = request.toBuilder().continuationToken(response.nextContinuationToken()).build();
+    } while (Boolean.TRUE.equals(response.isTruncated()));
+    return new FolderListing(objects, prefixes);
+  }
+
+  public record FolderListing(List<S3Object> objects, List<String> prefixes) {}
 
   /**
    * Checks if the provided S3 key is a folder. A key is considered a folder if it has other objects under it

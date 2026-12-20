@@ -24,10 +24,12 @@ import com.here.xyz.util.service.aws.s3.S3MultipartOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.List;
 import java.util.function.Function;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.s3.model.S3Object;
 
 /**
  * The {@link RowConversionStorage} on S3.
@@ -97,6 +99,32 @@ public class S3RowConversionStorage implements RowConversionStorage {
           S3Client.abortS3Streaming(response);
       }
     };
+  }
+
+  @Override
+  public List<StoredObject> list(String bucket, String prefix) {
+    return clients.apply(bucket).listObjectDetails(prefix).stream().map(S3RowConversionStorage::stored).toList();
+  }
+
+  @Override
+  public Listing listShallow(String bucket, String prefix) {
+    S3Client.FolderListing listing = clients.apply(bucket).listFolder(prefix, "/");
+    return new Listing(listing.objects().stream().map(S3RowConversionStorage::stored).toList(), listing.prefixes());
+  }
+
+  @Override
+  public void deleteFolder(String bucket, String prefix) {
+    clients.apply(bucket).deleteFolder(prefix).join();
+  }
+
+  @Override
+  public int abortMultipartUploads(String bucket, String prefix) {
+    return clients.apply(bucket).abortMultipartUploads(prefix);
+  }
+
+  private static StoredObject stored(S3Object object) {
+    return new StoredObject(object.key(), object.size(), object.eTag(), object.lastModified() == null ? 0
+        : object.lastModified().toEpochMilli());
   }
 
   @Override

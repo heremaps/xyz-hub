@@ -41,12 +41,19 @@ public class InProcessWorkerInvoker implements WorkerInvoker, AutoCloseable {
   private final AtomicInteger invocations = new AtomicInteger();
 
   public InProcessWorkerInvoker(RowConversionStorage storage, LongSupplier clock, int threads) {
+    this(storage, clock, threads, Thread::sleep);
+  }
+
+  /**
+   * @param sleeper The waits of the worker before it retries a part
+   */
+  InProcessWorkerInvoker(RowConversionStorage storage, LongSupplier clock, int threads, RowConversionWorker.Sleeper sleeper) {
     executor = Executors.newFixedThreadPool(threads, runnable -> {
       Thread thread = new Thread(runnable, "row-conversion-worker");
       thread.setDaemon(true);
       return thread;
     });
-    worker = new RowConversionWorker(storage, this, clock, Thread::sleep);
+    worker = new RowConversionWorker(storage, this, clock, sleeper);
   }
 
   @Override

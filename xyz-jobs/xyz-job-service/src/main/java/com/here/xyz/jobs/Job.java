@@ -513,6 +513,9 @@ public class Job implements XyzSerializable {
         .withErrorMessage(status.getErrorMessage());
     if (status.getState() == FAILED)
       step.getStatus().setFailedRetryable(status.isFailedRetryable());
+    //The progress of a running step, e.g., from its STATE_CHECK. Only a greater value is taken: the EMR job run state events carry 0
+    if (!status.getState().isFinal() && status.getEstimatedProgress() > step.getStatus().getEstimatedProgress())
+      step.getStatus().setEstimatedProgress(status.getEstimatedProgress());
 
     return updateStep(step, existingStepState, cancelOnFailure);
   }

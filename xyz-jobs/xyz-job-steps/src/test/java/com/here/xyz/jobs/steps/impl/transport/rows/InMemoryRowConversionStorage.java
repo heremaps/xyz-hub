@@ -46,9 +46,9 @@ import software.amazon.awssdk.services.s3.model.S3Exception;
  * coordinator.
  */
 class InMemoryRowConversionStorage implements RowConversionStorage {
-  record StoredObject(byte[] content, String eTag, long lastModified) {}
+  record Stored(byte[] content, String eTag, long lastModified) {}
 
-  final NavigableMap<String, StoredObject> objects = new ConcurrentSkipListMap<>();
+  final NavigableMap<String, Stored> objects = new ConcurrentSkipListMap<>();
   final List<String> calls = Collections.synchronizedList(new ArrayList<>());
   private final Map<String, Failure> failures = new ConcurrentHashMap<>();
   private final LongSupplier clock;
@@ -80,7 +80,7 @@ class InMemoryRowConversionStorage implements RowConversionStorage {
   }
 
   void put(String bucket, String key, byte[] content) {
-    objects.put(bucket + "/" + key, new StoredObject(content, eTag(content), clock.getAsLong()));
+    objects.put(bucket + "/" + key, new Stored(content, eTag(content), clock.getAsLong()));
   }
 
   void put(String bucket, String key, String content) {
@@ -88,7 +88,7 @@ class InMemoryRowConversionStorage implements RowConversionStorage {
   }
 
   byte[] content(String bucket, String key) {
-    StoredObject object = objects.get(bucket + "/" + key);
+    Stored object = objects.get(bucket + "/" + key);
     return object == null ? null : object.content();
   }
 
@@ -130,7 +130,7 @@ class InMemoryRowConversionStorage implements RowConversionStorage {
   @Override
   public byte[] read(String bucket, String key) {
     call("read", bucket, key);
-    StoredObject object = objects.get(bucket + "/" + key);
+    Stored object = objects.get(bucket + "/" + key);
     if (object == null)
       throw NoSuchKeyException.builder().statusCode(404).message("The specified key does not exist.").build();
     return object.content();
@@ -142,10 +142,19 @@ class InMemoryRowConversionStorage implements RowConversionStorage {
     return objects.containsKey(bucket + "/" + key);
   }
 
+  final AtomicInteger concurrentWrites = new AtomicInteger();
+  final AtomicInteger maxConcurrentWrites = new AtomicInteger();
+
   @Override
   public void write(String bucket, String key, byte[] content) {
-    call("write", bucket, key);
-    put(bucket, key, content);
+    maxConcurrentWrites.accumulateAndGet(concurrentWrites.incrementAndGet(), Math::max);
+    try {
+      call("write", bucket, key);
+      put(bucket, key, content);
+    }
+    finally {
+      concurrentWrites.decrementAndGet();
+    }
   }
 
   @Override
@@ -155,9 +164,55 @@ class InMemoryRowConversionStorage implements RowConversionStorage {
     return new ByteArrayInputStream(content, (int) offset, content.length - (int) offset);
   }
 
+  /**
+   * The uploads that were started and neither completed nor aborted, by their keys with the bucket.
+   */
+  final java.util.Set<String> openUploads = ConcurrentHashMap.newKeySet();
+
+  @Override
+  public List<StoredObject> list(String bucket, String prefix) {
+    call("list", bucket, prefix);
+    String from = bucket + "/" + prefix;
+    return objects.subMap(from, true, from + Character.MAX_VALUE, true).entrySet().stream()
+        .map(entry -> new StoredObject(entry.getKey().substring(bucket.length() + 1), entry.getValue().content().length,
+            entry.getValue().eTag(), entry.getValue().lastModified())).toList();
+  }
+
+  @Override
+  public Listing listShallow(String bucket, String prefix) {
+    call("listShallow", bucket, prefix);
+    List<StoredObject> direct = new ArrayList<>();
+    java.util.TreeSet<String> prefixes = new java.util.TreeSet<>();
+    for (StoredObject object : list(bucket, prefix)) {
+      String rest = object.key().substring(prefix.length());
+      int slash = rest.indexOf('/');
+      if (slash < 0)
+        direct.add(object);
+      else
+        prefixes.add(prefix + rest.substring(0, slash + 1));
+    }
+    return new Listing(direct, new ArrayList<>(prefixes));
+  }
+
+  @Override
+  public void deleteFolder(String bucket, String prefix) {
+    call("deleteFolder", bucket, prefix);
+    for (StoredObject object : list(bucket, prefix))
+      objects.remove(bucket + "/" + object.key());
+  }
+
+  @Override
+  public int abortMultipartUploads(String bucket, String prefix) {
+    call("abortMultipartUploads", bucket, prefix);
+    List<String> aborted = openUploads.stream().filter(key -> key.startsWith(bucket + "/" + prefix)).toList();
+    openUploads.removeAll(aborted);
+    return aborted.size();
+  }
+
   @Override
   public Upload upload(String bucket, String key, int partBytes, int partsInFlight) {
     calls.add("upload " + bucket + "/" + key);
+    openUploads.add(bucket + "/" + key);
     return new Upload() {
       private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
       private boolean closed;
@@ -181,6 +236,7 @@ class InMemoryRowConversionStorage implements RowConversionStorage {
         if (closed)
           return;
         closed = true;
+        openUploads.remove(bucket + "/" + key);
         if (buffer.size() > 0) {
           put(bucket, key, buffer.toByteArray());
           eTag = objects.get(bucket + "/" + key).eTag();
@@ -191,6 +247,7 @@ class InMemoryRowConversionStorage implements RowConversionStorage {
       @Override
       public void abort() {
         closed = true;
+        openUploads.remove(bucket + "/" + key);
       }
 
       @Override
