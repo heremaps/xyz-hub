@@ -155,6 +155,18 @@ public class ImportQueryBuilder extends TaskedSpaceBasedQueryBuilder {
             .withNamedParameter("taskOutput", serializedTaskOutput);
   }
 
+  /**
+   * Drops the defaults of the columns version, author and operation of a head that an import into an empty layer loaded with them,
+   * so that the head has the defaults of the space table again, which has none on these columns. On a partitioned head, it drops
+   * them on all its leaves as well. Dropping a default that does not exist does nothing.
+   */
+  public static SQLQuery buildDropImportColumnDefaultsQuery(String schema, String headTable) {
+    return new SQLQuery("ALTER TABLE ${schema}.${headTable} ALTER COLUMN version DROP DEFAULT, ALTER COLUMN author DROP DEFAULT, "
+        + "ALTER COLUMN operation DROP DEFAULT")
+        .withVariable("schema", schema)
+        .withVariable("headTable", headTable);
+  }
+
   public SQLQuery buildCreateImportTriggerForEmptyLayers(String targetAuthor, long targetSpaceVersion, boolean retainMetadata){
     return new SQLQuery("CREATE OR REPLACE TRIGGER insertTrigger BEFORE INSERT ON ${schema}.${table} "
             + "FOR EACH ROW EXECUTE PROCEDURE ${triggerFunction}('${{author}}', ${{spaceVersion}}, ${{retainMetadata}});")

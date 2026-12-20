@@ -291,4 +291,11 @@ class ImportQueryBuilderTest {
   private static ImportQueryBuilder importQueryBuilder() {
     return new ImportQueryBuilder(new Space().withVersionsToKeep(10), DEFAULT, "step", "xyz", "target_table", null, 37);
   }
+
+  @Test
+  void dropsTheColumnDefaultsOfTheLoadOnTheHead() {
+    assertEquals("ALTER TABLE \"xyz\".\"t_head\" ALTER COLUMN version DROP DEFAULT, ALTER COLUMN author DROP DEFAULT, "
+        + "ALTER COLUMN operation DROP DEFAULT", ImportQueryBuilder.buildDropImportColumnDefaultsQuery("xyz", "t_head")
+        .withLabelsEnabled(false).substitute().text());
+  }
 }

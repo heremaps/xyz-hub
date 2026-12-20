@@ -107,7 +107,8 @@ import software.amazon.awssdk.core.exception.SdkException;
     @JsonSubTypes.Type(value = CopySpacePost.class),
     @JsonSubTypes.Type(value = CountSpace.class),
     @JsonSubTypes.Type(value = SpawnMaintenanceJobs.class),
-    @JsonSubTypes.Type(value = BuildHashedHeadIndexes.class)
+    @JsonSubTypes.Type(value = BuildHashedHeadIndexes.class),
+    @JsonSubTypes.Type(value = AttachHashedHead.class)
 })
 public abstract class SpaceBasedStep<T extends SpaceBasedStep> extends DatabaseBasedStep<T> {
   private static final Logger logger = LogManager.getLogger();
