@@ -111,7 +111,7 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
    *   tab-separated columns {@code id}, {@code jsondata}, {@code geo} (hex EWKB or {@code \N}) and {@code i}. The files are
    *   uncompressed and are loaded into the head partition of the space table, which provides {@code version}, {@code author} and
    *   {@code operation} by column defaults. The input set holds the data files {@code rows-<fileNo, 11 digits>.tsv} and the
-   *   manifest {@code _manifest.json}.</li>
+   *   manifest {@code _manifest.json} ({@link com.here.xyz.jobs.steps.impl.transport.rows.RowsManifest}).</li>
    * </ul>
    */
   public enum Format {
