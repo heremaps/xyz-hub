@@ -23,6 +23,7 @@ import com.here.xyz.util.service.NettyDefaults;
 import com.here.xyz.util.service.aws.AwsClientFactoryBase;
 import software.amazon.awssdk.services.cloudwatchevents.CloudWatchEventsClient;
 import software.amazon.awssdk.services.emrserverless.EmrServerlessClient;
+import software.amazon.awssdk.services.lambda.LambdaClient;
 import software.amazon.awssdk.services.s3control.S3ControlClient;
 import software.amazon.awssdk.services.sfn.SfnAsyncClient;
 import software.amazon.awssdk.services.sfn.SfnClient;
@@ -33,6 +34,7 @@ public class AwsClientFactory extends AwsClientFactoryBase {
   private static CloudWatchEventsClient cloudwatchEventsClient;
   private static EmrServerlessClient emrServerlessClient;
   private static S3ControlClient s3ControlClient;
+  private static LambdaClient lambdaClient;
 
   public static SfnClient sfnClient() {
     if (sfnClient == null)
@@ -63,5 +65,11 @@ public class AwsClientFactory extends AwsClientFactoryBase {
     if (s3ControlClient == null)
       s3ControlClient = prepareClient(S3ControlClient.builder()).build();
     return s3ControlClient;
+  }
+
+  public static LambdaClient lambdaClient() {
+    if (lambdaClient == null)
+      lambdaClient = prepareClient(LambdaClient.builder()).build();
+    return lambdaClient;
   }
 }

@@ -49,13 +49,17 @@ import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.http.SdkHttpResponse;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest.Builder;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsRequest;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.MultipartUpload;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
@@ -268,6 +272,49 @@ public class S3Client {
       requestBuilder.metadata(metadata);
 
     client.putObject(requestBuilder.build(), RequestBody.fromBytes(content));
+  }
+
+  /**
+   * Opens a stream that writes one object as a multipart upload, see {@link S3MultipartOutputStream}.
+   *
+   * @param s3Key The key of the object to write
+   * @param partBytes The bytes per upload part, at least 5 MiB for S3 (except for the last part)
+   * @param maxPartsInFlight The parts uploaded at the same time at most
+   */
+  public S3MultipartOutputStream multipartOutputStream(String s3Key, int partBytes, int maxPartsInFlight) {
+    return new S3MultipartOutputStream(client, bucketName, s3Key, partBytes, maxPartsInFlight);
+  }
+
+  /**
+   * Aborts every multipart upload that is still open under the specified prefix, which removes its stored parts.
+   *
+   * @param prefix The key prefix of the uploads to abort
+   * @return The number of aborted uploads
+   */
+  public int abortMultipartUploads(String prefix) {
+    int aborted = 0;
+    String keyMarker = null;
+    String uploadIdMarker = null;
+    ListMultipartUploadsResponse response;
+    do {
+      response = client.listMultipartUploads(ListMultipartUploadsRequest.builder()
+          .bucket(bucketName)
+          .prefix(prefix)
+          .keyMarker(keyMarker)
+          .uploadIdMarker(uploadIdMarker)
+          .build());
+      for (MultipartUpload upload : response.uploads()) {
+        client.abortMultipartUpload(AbortMultipartUploadRequest.builder()
+            .bucket(bucketName)
+            .key(upload.key())
+            .uploadId(upload.uploadId())
+            .build());
+        aborted++;
+      }
+      keyMarker = response.nextKeyMarker();
+      uploadIdMarker = response.nextUploadIdMarker();
+    } while (Boolean.TRUE.equals(response.isTruncated()));
+    return aborted;
   }
 
   public HeadObjectResponse loadMetadata(String key) {
