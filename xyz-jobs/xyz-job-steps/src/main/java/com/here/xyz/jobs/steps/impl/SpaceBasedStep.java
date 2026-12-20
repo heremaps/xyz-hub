@@ -46,6 +46,7 @@ import com.here.xyz.jobs.steps.execution.db.Database.DatabaseRole;
 import com.here.xyz.jobs.steps.execution.db.DatabaseBasedStep;
 import com.here.xyz.jobs.steps.impl.maintenance.MarkForMaintenance;
 import com.here.xyz.jobs.steps.impl.maintenance.SpawnMaintenanceJobs;
+import com.here.xyz.jobs.steps.impl.transport.BuildHashedHeadIndexes;
 import com.here.xyz.jobs.steps.impl.transport.CopySpace;
 import com.here.xyz.jobs.steps.impl.transport.CopySpacePost;
 import com.here.xyz.jobs.steps.impl.transport.CopySpacePre;
@@ -105,7 +106,8 @@ import software.amazon.awssdk.core.exception.SdkException;
     @JsonSubTypes.Type(value = CopySpacePre.class),
     @JsonSubTypes.Type(value = CopySpacePost.class),
     @JsonSubTypes.Type(value = CountSpace.class),
-    @JsonSubTypes.Type(value = SpawnMaintenanceJobs.class)
+    @JsonSubTypes.Type(value = SpawnMaintenanceJobs.class),
+    @JsonSubTypes.Type(value = BuildHashedHeadIndexes.class)
 })
 public abstract class SpaceBasedStep<T extends SpaceBasedStep> extends DatabaseBasedStep<T> {
   private static final Logger logger = LogManager.getLogger();
@@ -118,6 +120,7 @@ public abstract class SpaceBasedStep<T extends SpaceBasedStep> extends DatabaseB
   private static final String MISSING_TABLE = "42P01";
   private static final String DETACHED_HEAD_DROP_LOCK_TIMEOUT = "5s";
   private static final int DETACHED_HEAD_DROP_TIMEOUT_SECONDS = 30;
+  private static final long DETACHED_HEAD_DROP_RETRY_PAUSE_MILLIS = 1_000;
 
   @JsonView({Internal.class, Static.class})
   private String spaceId;
@@ -957,13 +960,31 @@ public abstract class SpaceBasedStep<T extends SpaceBasedStep> extends DatabaseB
       }
       String schema = getSchema(writer);
       table = getRootTableName(space());
-      List<SQLQuery> queries = new ArrayList<>();
-      queries.add(new SQLQuery("SET LOCAL lock_timeout = '" + DETACHED_HEAD_DROP_LOCK_TIMEOUT + "'"));
-      queries.add(buildDropDetachedHeadQuery(schema, table));
-      queries.addAll(buildCreateHeadPartitionQuery(schema, table, OLD_LAYOUT));
-      runBatchWriteQuerySync(SQLQuery.batchOf(queries).withTimeout(DETACHED_HEAD_DROP_TIMEOUT_SECONDS), writer, 0);
+      long deadline = System.currentTimeMillis() + DETACHED_HEAD_DROP_TIMEOUT_SECONDS * 1000L;
+      while (true) {
+        try {
+          /*
+          Not run through the synchronous query methods of the step: they retry a lock timeout with a growing backoff, which the
+          timeout of the query does not bound. This runs one attempt per call.
+           */
+          buildDropDetachedHeadBatch(schema, table).writeBatch(requestResource(writer, 0));
+          break;
+        }
+        catch (SQLException e) {
+          if (!LOCK_NOT_AVAILABLE.equals(e.getSQLState())
+              || System.currentTimeMillis() + DETACHED_HEAD_DROP_RETRY_PAUSE_MILLIS >= deadline)
+            throw e;
+          logger.info("[{}] The detached head of table {} is locked, trying again to drop it", getGlobalStepId(), table);
+          Thread.sleep(DETACHED_HEAD_DROP_RETRY_PAUSE_MILLIS);
+        }
+      }
       logger.info("[{}] Dropped the detached head of table {} of space {} and created an empty head", getGlobalStepId(), table,
           getSpaceId());
+    }
+    catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      logger.error("[{}] Interrupted while dropping the detached head of table {} of space {}", getGlobalStepId(), table,
+          getSpaceId(), e);
     }
     catch (SQLException e) {
       logger.error("[{}] Unable to drop the detached head of table {} of space {} (SQL state {})", getGlobalStepId(), table,
@@ -972,6 +993,17 @@ public abstract class SpaceBasedStep<T extends SpaceBasedStep> extends DatabaseB
     catch (WebClientException | TooManyResourcesClaimed | RuntimeException e) {
       logger.error("[{}] Unable to drop the detached head of table {} of space {}", getGlobalStepId(), table, getSpaceId(), e);
     }
+  }
+
+  /**
+   * One transaction: the lock timeout, the drop of the detached head and the creation of an empty single head
+   */
+  private static SQLQuery buildDropDetachedHeadBatch(String schema, String table) {
+    List<SQLQuery> queries = new ArrayList<>();
+    queries.add(new SQLQuery("SET LOCAL lock_timeout = '" + DETACHED_HEAD_DROP_LOCK_TIMEOUT + "'"));
+    queries.add(buildDropDetachedHeadQuery(schema, table));
+    queries.addAll(buildCreateHeadPartitionQuery(schema, table, OLD_LAYOUT));
+    return SQLQuery.batchOf(queries).withTimeout(DETACHED_HEAD_DROP_TIMEOUT_SECONDS);
   }
 
   protected <T> T handleErrorResponse(ErrorResponseException e) throws ErrorResponseException {

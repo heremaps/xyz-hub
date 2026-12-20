@@ -42,6 +42,7 @@ import com.here.xyz.jobs.steps.Config;
 import com.here.xyz.jobs.steps.Step;
 import com.here.xyz.jobs.steps.execution.LambdaBasedStep;
 import com.here.xyz.jobs.steps.impl.DropIndexes;
+import com.here.xyz.jobs.steps.impl.transport.BuildHashedHeadIndexes;
 import com.here.xyz.jobs.steps.impl.transport.CountSpace;
 import com.here.xyz.jobs.steps.impl.transport.ExportSpaceToFiles;
 import com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace;
@@ -407,7 +408,7 @@ public class StepTestBase {
       new ScriptResourcePath("/jobs", "jobs")
   );
 
-  private DataSourceProvider getDataSourceProvider() {
+  protected DataSourceProvider getDataSourceProvider() {
     if(testDatasource == null)
       testDatasource = new PooledDataSources(
             new DatabaseSettings("testSteps")
@@ -460,7 +461,8 @@ public class StepTestBase {
 
     if(   step instanceof ExportSpaceToFiles
        || step instanceof TaskedImportFilesToSpace
-       || step instanceof CountSpace ){
+       || step instanceof CountSpace
+       || step instanceof BuildHashedHeadIndexes ){
       waitTillTaskItemsAreFinalized(step);
     }else{
       waitTillAllQueriesAreFinalized(step);

@@ -1388,6 +1388,25 @@ public abstract class TaskedSpaceBasedStep<T extends TaskedSpaceBasedStep, I ext
     });
   }
 
+  /**
+   * Loads the input of a single task item, e.g., to start the next query of a task in {@link #onTaskProgress(int, TaskPayload)}.
+   *
+   * @param taskId The id of the task whose input should be loaded.
+   * @return The deserialized input payload of type {@code I}, or {@code null} if no task item matches the given {@code taskId}.
+   */
+  protected I loadTaskInput(int taskId) throws WebClientException, SQLException, TooManyResourcesClaimed {
+    return runReadQuerySync(getQueryBuilder().buildLoadInputQuery(taskId), db(WRITER), 0, rs -> {
+      try {
+        if (!rs.next()) return null;
+        String taskInput = rs.getString("task_input");
+        if (taskInput == null) return null;
+        return XyzSerializable.deserialize(taskInput, new TypeReference<I>() {});
+      } catch (JsonProcessingException e) {
+        throw new RuntimeException("Can not deserialize task_input for taskId=" + taskId, e);
+      }
+    });
+  }
+
   private boolean insertTaskItemsInTaskTable(List<I> taskInputs)
           throws WebClientException, SQLException, TooManyResourcesClaimed {
     List<SQLQuery> insertQueries = new ArrayList<>();

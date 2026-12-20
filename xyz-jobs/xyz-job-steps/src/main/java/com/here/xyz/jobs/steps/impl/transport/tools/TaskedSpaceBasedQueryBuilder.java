@@ -190,6 +190,17 @@ public class TaskedSpaceBasedQueryBuilder extends DatabaseStepQueryBuilder {
           .withNamedParameter("taskId", taskId);
   }
 
+  public SQLQuery buildLoadInputQuery(int taskId) {
+    return new SQLQuery("""
+              SELECT task_input
+                FROM ${schema}.${tmpTable}
+               WHERE task_id = #{taskId};
+        """)
+          .withVariable("schema", schema)
+          .withVariable("tmpTable", getTemporaryJobTableName())
+          .withNamedParameter("taskId", taskId);
+  }
+
   public SQLQuery buildInsertTaskItemStatement(String serializedTaskItem){
     return new SQLQuery("""
             INSERT INTO  ${schema}.${table} AS t (task_input)

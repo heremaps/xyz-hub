@@ -35,6 +35,8 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 
@@ -144,6 +146,88 @@ public abstract class StepTest extends StepTestBase {
       for (SQLQuery query : XyzSpaceTableHelper.buildReplaceEmptyHeadWithHashedHeadQueries("public", table,
           XyzSpaceTableHelper.HASHED_HEAD_LEAF_COUNT, true))
         stmt.execute(query.substitute().text());
+    }
+  }
+
+  /**
+   * Gives the space the state of an import into an empty layer after its load: materializes it by a first write, empties its table,
+   * replaces its head by a detached head that is hash-partitioned into {@link XyzSpaceTableHelper#HASHED_HEAD_LEAF_COUNT} leaves
+   * without indexes, and inserts the given number of features f1, f2, ... into the head.
+   *
+   * @param duplicateId An id to insert a second time, or null
+   * @return The table of the space
+   */
+  protected String loadDetachedHashedHead(String spaceId, int features, String duplicateId) throws SQLException,
+      InterruptedException {
+    materializeByFirstWrite(spaceId);
+    String table = tableName(loadSpace(spaceId));
+    String head = "public.\"" + (table + XyzSpaceTableHelper.HEAD_TABLE_SUFFIX).replace("\"", "\"\"") + "\"";
+    String insert = "INSERT INTO " + head + " (id, version, operation, author, jsondata, geo) SELECT %s, 1, 'I', 'test', "
+        + "jsonb_build_object('type', 'Feature', 'id', %s, 'properties', jsonb_build_object('p', g)), "
+        + "ST_SetSRID(ST_MakePoint(g %% 180, 0, 0), 4326) FROM generate_series(%d, %d) g";
+    try (Connection connection = DriverManager.getConnection(DB_URL, "postgres", "password");
+        Statement stmt = connection.createStatement()) {
+      //The DDL calls functions of the Hub's scripts
+      stmt.execute("SELECT set_config('search_path', concat_ws(', ', 'public', string_agg(quote_ident(nspname), ', ')), false) "
+          + "FROM pg_namespace WHERE nspname LIKE 'hub.%'");
+      stmt.execute("TRUNCATE TABLE public.\"" + table.replace("\"", "\"\"") + "\"");
+      stmt.execute(XyzSpaceTableHelper.buildPrepareDetachedHashedHeadQuery("public", table, XyzSpaceTableHelper.HASHED_HEAD_LEAF_COUNT)
+          .substitute().text());
+      if (features > 0)
+        stmt.execute(String.format(insert, "'f' || g", "'f' || g", 1, features));
+      if (duplicateId != null)
+        stmt.execute(String.format(insert, "'" + duplicateId.replace("'", "''") + "'", "'" + duplicateId.replace("'", "''") + "'", 1,
+            1));
+    }
+    return table;
+  }
+
+  /**
+   * @return The oid of each valid index of the leaves of the hash-partitioned head of the table in the schema "public", by the name
+   *     of the index
+   */
+  protected static Map<String, Long> leafIndexOids(String table) throws SQLException {
+    return queryNamedOids("SELECT c.relname, c.oid::BIGINT FROM xyz_hash_leaves(to_regclass(?)) l "
+        + "JOIN pg_index i ON i.indrelid = l.leaf JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indisvalid", table);
+  }
+
+  /**
+   * @return The oid of each constraint of the leaves of the hash-partitioned head of the table in the schema "public", by its name
+   */
+  protected static Map<String, Long> leafConstraintOids(String table) throws SQLException {
+    return queryNamedOids("SELECT co.conname::TEXT, co.oid::BIGINT FROM xyz_hash_leaves(to_regclass(?)) l "
+        + "JOIN pg_constraint co ON co.conrelid = l.leaf WHERE co.contype IN ('u', 'p')", table);
+  }
+
+  private static Map<String, Long> queryNamedOids(String sql, String table) throws SQLException {
+    try (Connection connection = DriverManager.getConnection(DB_URL, "postgres", "password");
+        Statement searchPath = connection.createStatement();
+        PreparedStatement stmt = connection.prepareStatement(sql)) {
+      searchPath.execute("SELECT set_config('search_path', concat_ws(', ', 'public', string_agg(quote_ident(nspname), ', ')), false) "
+          + "FROM pg_namespace WHERE nspname LIKE 'hub.%'");
+      stmt.setString(1, "public.\"" + (table + XyzSpaceTableHelper.HEAD_TABLE_SUFFIX).replace("\"", "\"\"") + "\"");
+      Map<String, Long> oids = new TreeMap<>();
+      try (ResultSet rs = stmt.executeQuery()) {
+        while (rs.next())
+          oids.put(rs.getString(1), rs.getLong(2));
+      }
+      return oids;
+    }
+  }
+
+  /**
+   * @return Whether the head partition of the table in the schema "public" is attached to the table
+   */
+  protected static boolean headAttached(String table) throws SQLException {
+    try (Connection connection = DriverManager.getConnection(DB_URL, "postgres", "password");
+        PreparedStatement stmt = connection.prepareStatement("SELECT EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = to_regclass(?) "
+            + "AND inhparent = to_regclass(?))")) {
+      stmt.setString(1, "public.\"" + (table + XyzSpaceTableHelper.HEAD_TABLE_SUFFIX).replace("\"", "\"\"") + "\"");
+      stmt.setString(2, "public.\"" + table.replace("\"", "\"\"") + "\"");
+      try (ResultSet rs = stmt.executeQuery()) {
+        rs.next();
+        return rs.getBoolean(1);
+      }
     }
   }
 
