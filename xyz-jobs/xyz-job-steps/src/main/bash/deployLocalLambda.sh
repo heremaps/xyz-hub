@@ -22,6 +22,8 @@ LOCAL_STACK_HOST="http://localhost:4566"
 
 jarName=${2:-'xyz-job-steps-fat'}
 handler=${3:-'com.here.xyz.jobs.steps.execution.LambdaBasedStep$LambdaBasedStepExecutor::handleRequest'}
+#The name of the function, e.g. job-step-row-worker for the worker of the row conversion
+functionName=${4:-'job-step'}
 relativeTargetPath="../../../target"
 
 #TODO: Move the following into a lib.sh and include it from the other scripts
@@ -65,7 +67,7 @@ createZip() {
 }
 
 #install Lambda
-echo "Install "$jarName" Lambda ..."
+echo "Install "$jarName" Lambda as "$functionName" ..."
 
 scriptBasePath="$(dirname $(realpath $0))"
 
@@ -80,13 +82,13 @@ chmod -R 777 lib "$jarName".zip
 #Delete a potentially existing old local Lambda Function with the same name
 aws --endpoint-url "$LOCAL_STACK_HOST" lambda delete-function \
   --region us-east-1 \
-  --function-name job-step \
+  --function-name "$functionName" \
   > /dev/null 2>&1
 
 aws --endpoint-url "$LOCAL_STACK_HOST" lambda create-function \
   --timeout 300 \
   --region us-east-1 \
-  --function-name job-step \
+  --function-name "$functionName" \
   --memory-size 512 \
   --runtime java17 \
   --zip-file fileb://"$jarName".zip \

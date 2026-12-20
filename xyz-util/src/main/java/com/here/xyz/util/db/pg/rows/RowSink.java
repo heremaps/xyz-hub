@@ -37,8 +37,13 @@ public abstract class RowSink {
 
   protected RowSink() {}
 
-  //For tests of the row limit, which would otherwise need 16,777,215 rows first
-  RowSink(long rowsWrittenBefore) {
+  /**
+   * A sink that continues a file of which some rows were written before, so the next row gets the number
+   * {@code rowsWrittenBefore + 1}.
+   */
+  protected RowSink(long rowsWrittenBefore) {
+    if (rowsWrittenBefore < 0 || rowsWrittenBefore > MAX_ROWS)
+      throw new IllegalArgumentException("The rows written before must be between 0 and " + MAX_ROWS + ".");
     rows = rowsWrittenBefore;
   }
 
