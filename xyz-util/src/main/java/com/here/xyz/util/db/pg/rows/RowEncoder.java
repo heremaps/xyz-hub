@@ -60,6 +60,8 @@ import java.util.Iterator;
  *   <li>a generated id is the 10-character base-62 form of {@code (i * K) mod 62^10}, so it is unique within the import and the
  *   same for a converted file again, instead of a random string;</li>
  *   <li>a line that is not a JSON object and a coordinate string that is not a JSON number fail instead of being stored;</li>
+ *   <li>a geometry with a crs other than EPSG:4326 fails; the trigger fails it only if it is invalid, and stores a valid one with
+ *   its coordinates unchanged under SRID 4326, because the precision reduction sets that SRID;</li>
  *   <li>with {@link EncodeSettings.EntityPerLine#FeatureCollection}, each element of the line's {@code features} is one feature;</li>
  *   <li>validity before the precision reduction is decided by JTS, the trigger asks GEOS.</li>
  * </ul>
