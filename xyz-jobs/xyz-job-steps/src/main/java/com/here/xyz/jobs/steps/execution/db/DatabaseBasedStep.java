@@ -327,6 +327,16 @@ public abstract class DatabaseBasedStep<T extends DatabaseBasedStep> extends Lam
     return schemas.stream().map(schema -> "\"" + schema + "\"").collect(Collectors.joining(","));
   }
 
+  /**
+   * Terminates the asynchronous queries of this step on the given database, also those that this invocation of the step does not
+   * know of, e.g., the task queries that other invocations started. Unlike {@link #cancel()}, it does not depend on the running
+   * queries that the step recorded.
+   */
+  protected final void killAsyncQueries(Database db) throws SQLException {
+    SQLQuery.killByLabel(ASYNC_STEP_ID, getId(), db.getDataSources(), db.getRole() == READER);
+    logger.info("[{}] Asynchronous queries of the step were terminated on {}:{}.", getGlobalStepId(), db.getName(), db.getRole().name());
+  }
+
   @Override
   public void cancel() throws Exception {
     //Cancel all running queries
