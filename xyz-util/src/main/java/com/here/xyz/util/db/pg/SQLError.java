@@ -34,6 +34,9 @@ public enum SQLError {
   //Raised by the prepare of the detached hashed head (XyzSpaceTableHelper#buildPrepareDetachedHashedHeadQuery) if the space
   //table or a detached head holds a row, so the import into an empty layer cannot load it
   IMPORT_TARGET_NOT_EMPTY("XYZ53"),
+  //Raised by the statement task of the steps after a load into a hash-partitioned head (perform_statement_task() of the job
+  //steps) if the unique index of a leaf cannot be built, because the leaf holds an id more than once
+  DUPLICATE_IDS_AFTER_LOAD("XYZ54"),
   DUPLICATE_KEY("23505"),
   UNKNOWN("");
 

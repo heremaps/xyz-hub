@@ -354,6 +354,7 @@ public abstract class LambdaBasedStep<T extends LambdaBasedStep> extends Step<T>
       onAsyncSuccess();
     }
     catch (Exception e) {
+      getStatus().setFailedRetryable(isRetryableAfterAsyncSuccess(e));
       reportFailure(e, true);
       return;
     }
@@ -378,6 +379,15 @@ public abstract class LambdaBasedStep<T extends LambdaBasedStep> extends Step<T>
         logger.error("[{}] Task in SFN is already stopped. Could not send task success for step.", getGlobalStepId());
       }
     }
+  }
+
+  /**
+   * Whether a failure of {@link #onAsyncSuccess()} can be retried: only if it is a {@link StepException} that is flagged as
+   * retryable, e.g., a transient error of the database, S3 or the Hub while the step registers its outputs. A resume then runs the
+   * success handling again. Any other exception fails the step for good.
+   */
+  static boolean isRetryableAfterAsyncSuccess(Exception e) {
+    return e instanceof StepException stepException && stepException.isRetryable();
   }
 
   protected void onAsyncSuccess() throws Exception {
