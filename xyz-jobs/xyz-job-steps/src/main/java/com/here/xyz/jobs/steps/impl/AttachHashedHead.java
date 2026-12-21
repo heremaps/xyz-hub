@@ -49,8 +49,9 @@ import org.apache.logging.log4j.Logger;
  * BuildHashedHeadIndexes), to the space table, so the import into an empty layer becomes visible.
  * <p>
  * The step first checks that every leaf has every index of the {@link HashedHeadIndexPlan} it gets as input. Then one asynchronous
- * query, so one transaction, builds the indexes of the head from those of the leaves without building any index, drops the column
- * defaults of the load, attaches the head and sets the sequence of the column i past the values the load has written.
+ * query, so one transaction, locks the head and its leaves, builds the indexes of the head from those of the leaves without building
+ * any index, drops the column defaults of the load, attaches the head and sets the sequence of the column i past the values the load
+ * has written.
  * </p>
  */
 public class AttachHashedHead extends SpaceBasedStep<AttachHashedHead> {
@@ -170,13 +171,22 @@ public class AttachHashedHead extends SpaceBasedStep<AttachHashedHead> {
   }
 
   /**
-   * The attach as one query, in this order: the indexes of the head, which attach those of the leaves; the drop of the column defaults
-   * of the load; the attach of the head; the sequence of the column i. The statements use the dollar-quote tag {@code $hh$}, so they
-   * run inside the wrapping block of the step.
+   * The attach as one query, in this order: the lock of the head and its leaves; the indexes of the head, which attach those of the
+   * leaves; the drop of the column defaults of the load; the attach of the head; the sequence of the column i. The statements use the
+   * dollar-quote tag {@code $hh$}, so they run inside the wrapping block of the step.
+   * <p>
+   * The lock comes first, because an autovacuum of a freshly loaded leaf locks the leaf and then its indexes, while the attach of
+   * the index of a leaf locks that index and only the later statements lock the leaf itself strongly enough to wait for the
+   * autovacuum. In that order the two deadlock. Holding all leaves before any of their indexes, the attach only waits for an
+   * autovacuum that holds a leaf, which PostgreSQL then cancels, and an autovacuum skips the leaves the attach holds.
+   * </p>
    */
   static SQLQuery buildAttachQuery(String schema, String rootTable, List<String> leaves, HashedHeadIndexPlan plan) {
-    List<SQLQuery> queries = new ArrayList<>(buildHeadIndexQueries(schema, rootTable, leaves, plan.systemIndexList(),
-        plan.getOnDemandDatatypes()));
+    List<SQLQuery> queries = new ArrayList<>();
+    queries.add(new SQLQuery("LOCK TABLE ${schema}.${headTable} IN ACCESS EXCLUSIVE MODE")
+        .withVariable("schema", schema)
+        .withVariable("headTable", rootTable + HEAD_TABLE_SUFFIX));
+    queries.addAll(buildHeadIndexQueries(schema, rootTable, leaves, plan.systemIndexList(), plan.getOnDemandDatatypes()));
     queries.add(buildDropImportColumnDefaultsQuery(schema, rootTable + HEAD_TABLE_SUFFIX));
     queries.add(buildAttachHashedHeadQuery(schema, rootTable));
     queries.add(buildSetISequencePastMaxQuery(schema, rootTable));

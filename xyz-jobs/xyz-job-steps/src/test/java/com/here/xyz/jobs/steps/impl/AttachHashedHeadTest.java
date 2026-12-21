@@ -75,11 +75,12 @@ class AttachHashedHeadTest {
     HashedHeadIndexPlan plan = new HashedHeadIndexPlan().withSystemIndexes(List.of(SystemIndex.GEO))
         .withOnDemandDatatypes(Map.of("p", "string"));
     String text = AttachHashedHead.buildAttachQuery("xyz", "t", List.of("t_head_h0", "t_head_h1"), plan).substitute().text();
+    int lock = text.indexOf("LOCK TABLE \"xyz\".\"t_head\" IN ACCESS EXCLUSIVE MODE;");
     int headIndex = text.indexOf("CREATE INDEX");
     int dropDefaults = text.indexOf("ALTER COLUMN version DROP DEFAULT");
     int attach = text.indexOf("ATTACH PARTITION %s FOR VALUES FROM (max_bigint())");
     int setSequence = text.indexOf("PERFORM setval(");
-    assertTrue(headIndex >= 0 && headIndex < dropDefaults && dropDefaults < attach && attach < setSequence, text);
+    assertTrue(lock >= 0 && lock < headIndex && headIndex < dropDefaults && dropDefaults < attach && attach < setSequence, text);
     assertFalse(text.contains("$wrapped$"), text);
     assertTrue(text.lastIndexOf("/*labels(") <= 0, "The parts of the query carry no labels of their own: " + text);
   }

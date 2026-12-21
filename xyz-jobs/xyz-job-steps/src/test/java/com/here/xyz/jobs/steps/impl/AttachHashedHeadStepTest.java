@@ -28,6 +28,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import com.here.xyz.jobs.steps.Step.InputSet;
 import com.here.xyz.jobs.steps.execution.StepException;
@@ -42,6 +43,10 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -108,6 +113,32 @@ public class AttachHashedHeadStepTest extends StepTest {
   }
 
   @Test
+  public void anAutovacuumOfALeafDuringTheAttachDoesNotDeadlock() throws Exception {
+    String table = loadDetachedHashedHead(SPACE_ID, FEATURES, null);
+    BuildHashedHeadIndexes build = runBuild(List.of());
+    String leaf = "public.\"" + hashedHeadLeafName(table, 5) + "\"";
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try (Connection autovacuum = getTestDatabaseConnection(); Statement statement = autovacuum.createStatement()) {
+      autovacuum.setAutoCommit(false);
+      //An autovacuum of the freshly loaded leaf first locks the leaf ...
+      statement.execute("LOCK TABLE " + leaf + " IN SHARE UPDATE EXCLUSIVE MODE");
+      Future<?> attach = executor.submit(() -> {
+        sendLambdaStepRequestBlock(attachStep(build), true);
+        return null;
+      });
+      awaitLockWait(leaf, attach);
+      //... and then the indexes of the leaf, here while the attach waits for the leaf
+      statement.execute("ANALYZE " + leaf);
+      autovacuum.commit();
+      attach.get(60, TimeUnit.SECONDS);
+    }
+    finally {
+      executor.shutdownNow();
+    }
+    assertTrue(headAttached(table), "The attach must not fail for the autovacuum of a leaf");
+  }
+
+  @Test
   public void aMissingLeafIndexFailsNotRetryableAndEmptiesTheLayer() throws Exception {
     String table = loadDetachedHashedHead(SPACE_ID, FEATURES, null);
     BuildHashedHeadIndexes build = runBuild(List.of());
@@ -141,6 +172,23 @@ public class AttachHashedHeadStepTest extends StepTest {
         .withSpaceId(SPACE_ID)
         .withJobId(JOB_ID)
         .withInputSets(List.of(new InputSet(build.getOutputSet(INDEX_PLAN))));
+  }
+
+  /**
+   * Waits until a session waits for a lock on the given relation, or fails if the given task ends before.
+   */
+  private void awaitLockWait(String relation, Future<?> task) throws Exception {
+    long deadline = System.currentTimeMillis() + 30_000;
+    while (!"true".equals(queryString("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = to_regclass('" + relation.replace("'", "''")
+        + "') AND NOT granted)::TEXT"))) {
+      if (task.isDone()) {
+        task.get();
+        fail("The attach ended without waiting for " + relation);
+      }
+      if (System.currentTimeMillis() > deadline)
+        fail("Nothing waited for a lock on " + relation);
+      Thread.sleep(50);
+    }
   }
 
   private static StepException stepException(Throwable e) {
