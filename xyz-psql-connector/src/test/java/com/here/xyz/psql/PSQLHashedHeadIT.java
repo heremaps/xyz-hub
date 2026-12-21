@@ -40,6 +40,7 @@ import com.here.xyz.models.geojson.implementation.FeatureCollection;
 import com.here.xyz.models.hub.Space;
 import com.here.xyz.psql.query.EraseSpace;
 import com.here.xyz.psql.query.GetFastStatistics;
+import com.here.xyz.psql.query.GetFeaturesByBBoxClustered;
 import com.here.xyz.psql.query.GetStatistics;
 import com.here.xyz.psql.query.GetStorageStatistics;
 import com.here.xyz.psql.query.bbox.GetSamplingStrengthEstimation;
@@ -60,6 +61,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -278,6 +280,75 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
     String message = "rCount of " + bbox + ": single " + single + ", hashed " + hashed;
     assertTrue(hashed > 0, message);
     assertEquals(single, hashed, single * 0.15, message);
+  }
+
+  @Test
+  public void quadbinEstimatesOfAHashedHeadCallTheSelectivityOncePerQuadkey() throws Exception {
+    //Each space has its own random points, so the real counts are compared by their sum, which covers every row
+    Quadbin singleReal = quadbin(SINGLE, "real"), hashedReal = quadbin(HASHED, "real");
+    assertEquals(singleReal.counts().keySet(), hashedReal.counts().keySet());
+    assertEquals(ROWS, singleReal.total());
+    assertEquals(ROWS, hashedReal.total());
+
+    Quadbin single = quadbin(SINGLE, "estimated"), hashed = quadbin(HASHED, "estimated");
+    String message = "single " + single + ", hashed " + hashed;
+    assertQuadkeysWithManyRowsAreEstimated(singleReal, single, message);
+    assertQuadkeysWithManyRowsAreEstimated(hashedReal, hashed, message);
+    assertEquals(single.total(), hashed.total(), single.total() * 0.15, message);
+    assertTrue(single.selectivityCalls() > 0, message);
+    assertEquals(single.selectivityCalls(), hashed.selectivityCalls(), message);
+  }
+
+  /**
+   * An edge quadkey with a few rows may be estimated at 0 and left out on either layout, a quadkey with many rows may not.
+   */
+  static void assertQuadkeysWithManyRowsAreEstimated(Quadbin real, Quadbin estimated, String message) {
+    real.counts().forEach((quadkey, count) -> assertTrue(count < 100 || estimated.counts().containsKey(quadkey),
+        quadkey + " with " + count + " rows: " + message));
+  }
+
+  record Quadbin(Map<String, Long> counts, long selectivityCalls) {
+    long total() {
+      return counts.values().stream().mapToLong(Long::longValue).sum();
+    }
+  }
+
+  /**
+   * Runs the quadbin clustering of the bbox 0,0,10,10 at relativeResolution 2 in a transaction that is rolled back.
+   * @return The count per quadkey and the calls of xyz_postgis_selectivity
+   */
+  static Quadbin quadbin(String table, String countMode) throws Exception {
+    GetFeaturesByBBoxEvent event = new GetFeaturesByBBoxEvent();
+    event.setSpace(table);
+    event.setParams(Map.of(TABLE_NAME, table));
+    event.setConnectorParams(defaultTestConnectorParams);
+    event.setBbox(new BBox(0, 0, 10, 10));
+    event.setClusteringType("quadbin");
+    event.setClusteringParams(Map.of("countmode", countMode, "relativeResolution", 2));
+    GetFeaturesByBBoxClustered<GetFeaturesByBBoxEvent, ?> runner = new GetFeaturesByBBoxClustered<>(event);
+    runner.setDataSourceProvider(LAMBDA.dataSourceProvider);
+    SQLQuery query = runner.buildQuadbinClusteringQuery(event).substitute();
+    assertEquals(List.of(), query.parameters());
+    try (Connection connection = LAMBDA.dataSourceProvider.getWriter().getConnection();
+        Statement statement = connection.createStatement()) {
+      connection.setAutoCommit(false);
+      try {
+        statement.execute("SET LOCAL track_functions = 'all'");
+        String calls = "SELECT COALESCE(sum(calls), 0) FROM pg_stat_xact_user_functions WHERE funcname = 'xyz_postgis_selectivity'";
+        long callsBefore = queryLong(statement, calls);
+        Map<String, Long> counts = new HashMap<>();
+        try (ResultSet result = statement.executeQuery("SELECT jsondata->'properties'->>'qk', "
+            + "(jsondata->'properties'->>'count')::BIGINT FROM (" + query.text() + ") q")) {
+          while (result.next())
+            counts.put(result.getString(1), result.getLong(2));
+        }
+        return new Quadbin(counts, queryLong(statement, calls) - callsBefore);
+      }
+      finally {
+        connection.rollback();
+        connection.setAutoCommit(true);
+      }
+    }
   }
 
   static SamplingStrengthEstimation samplingStrengthEstimation(String table) throws Exception {

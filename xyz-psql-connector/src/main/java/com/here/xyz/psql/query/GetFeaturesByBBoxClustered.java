@@ -379,15 +379,13 @@ public class GetFeaturesByBBoxClustered<E extends GetFeaturesByBBoxEvent, R exte
     return new SQLQuery(
         /*cte begin*/
         "with  "+
+            //One row: the rows of all leaves of the head and the leaf with the most rows, whose selectivity stands for all leaves of
+            //a hash-partitioned head, so that each quadkey costs one selectivity call (xyz_tree_estimation_basis)
             "tblinfo as "+
             "( select "+
-            "   coalesce(c2.oid, c1.oid) as tbloid,"+
-            "   coalesce(c2.relname, c1.relname) as tblname, "+
-            "   coalesce(c2.reltuples, c1.reltuples)::bigint as tbl_est_cnt "+
-            "   from pg_class c1 "+
-            "   left join pg_inherits pm on (c1.oid = pm.inhparent) "+
-            "   left join pg_class c2 on (c2.oid = pm.inhrelid) "+
-            "   where c1.oid = ('${schema}.${headTable}')::regclass "+
+            "   b.leaf as tbloid,"+
+            "   b.reltuples::bigint as tbl_est_cnt "+
+            "   from xyz_tree_estimation_basis(('${schema}.${headTable}')::regclass) b "+
             "), "+
             "tbl_stats as ( select sum(tbl_est_cnt) as est_cnt from tblinfo ), "+
             "quadkeys  as ( "+ coveringQksSql + " ), "+
