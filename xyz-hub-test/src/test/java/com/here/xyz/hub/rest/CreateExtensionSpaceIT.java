@@ -24,6 +24,7 @@ import static io.netty.handler.codec.http.HttpResponseStatus.BAD_REQUEST;
 import static io.netty.handler.codec.http.HttpResponseStatus.FORBIDDEN;
 import static io.netty.handler.codec.http.HttpResponseStatus.OK;
 import static io.restassured.RestAssured.given;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 import io.restassured.response.ValidatableResponse;
@@ -170,16 +171,18 @@ public class CreateExtensionSpaceIT extends TestSpaceWithFeature {
 
   @Test // should fail
   public void createSpaceNotAuthorizedExtension() {
-    cleanUpIds.add(EXTENDING_SPACE_ID);
-    //ACCESS_OWNER_2 may read only the features of owner 2, the extensible space belongs to owner 1
+    //ACCESS_OWNER_2 may read only the features of owner 2, the extensible space belongs to owner 1.
+    //No custom ID: ACCESS_OWNER_2 may create spaces without one, so only the extension can be the reason for the 403.
     given()
         .contentType(APPLICATION_JSON)
         .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2))
-        .body(content("/xyz/hub/createSpaceWithExtension.json"))
+        .body("{\"title\":\"extending a foreign space\",\"extends\":{\"spaceId\":\"" + EXTENSIBLE_SPACE_ID + "\"}}")
         .when()
         .post("/spaces")
         .then()
-        .statusCode(FORBIDDEN.code());
+        .statusCode(FORBIDDEN.code())
+        .body("errorMessage", containsString("Request access"))
+        .body("errorMessage", containsString(EXTENSIBLE_SPACE_ID));
   }
 
   @Test // should fail
@@ -221,6 +224,62 @@ public class CreateExtensionSpaceIT extends TestSpaceWithFeature {
         .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2_ALL))
         .when()
         .get("/spaces/" + EXTENDS_SPACE_ID + "/iterate")
+        .then()
+        .statusCode(OK.code());
+
+    //A write in the default context loads the features of the extended space too
+    given()
+        .contentType(APPLICATION_JSON)
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2))
+        .body("{\"type\":\"Feature\",\"properties\":{\"patched\":true}}")
+        .when()
+        .patch("/spaces/" + EXTENDS_SPACE_ID + "/features/F1")
+        .then()
+        .statusCode(FORBIDDEN.code());
+
+    //Sharing the composite space doesn't share the space it extends
+    given()
+        .contentType(APPLICATION_JSON)
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2_ALL))
+        .body("{\"shared\":true}")
+        .when()
+        .patch("/spaces/" + EXTENDS_SPACE_ID)
+        .then()
+        .statusCode(OK.code());
+
+    given()
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2))
+        .when()
+        .get("/spaces/" + EXTENDS_SPACE_ID + "/iterate")
+        .then()
+        .statusCode(FORBIDDEN.code());
+  }
+
+  @Test // should pass
+  public void readTwoLevelCompositeSpaceOnlyWithReadRightsOnTheRootSpace() {
+    //Owner 2: SECOND_EXTENDS_SPACE_ID -> EXTENDS_SPACE_ID -> EXTENSIBLE_SPACE_ID of owner 1
+    createSpaceOfOwner2(EXTENDS_SPACE_ID, "{\"spaceId\":\"" + EXTENSIBLE_SPACE_ID + "\"}");
+    createSpaceOfOwner2(SECOND_EXTENDS_SPACE_ID, "{\"spaceId\":\"" + EXTENDS_SPACE_ID + "\"}");
+
+    for (String context : new String[]{"", "?context=DEFAULT", "?context=SUPER"})
+      given()
+          .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2))
+          .when()
+          .get("/spaces/" + SECOND_EXTENDS_SPACE_ID + "/iterate" + context)
+          .then()
+          .statusCode(FORBIDDEN.code());
+
+    given()
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2))
+        .when()
+        .get("/spaces/" + SECOND_EXTENDS_SPACE_ID + "/iterate?context=EXTENSION")
+        .then()
+        .statusCode(OK.code());
+
+    given()
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2_ALL))
+        .when()
+        .get("/spaces/" + SECOND_EXTENDS_SPACE_ID + "/iterate?context=SUPER")
         .then()
         .statusCode(OK.code());
   }

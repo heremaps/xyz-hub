@@ -40,6 +40,8 @@ import com.here.xyz.models.hub.jwt.AttributeMap;
 import com.here.xyz.util.service.HttpException;
 import com.here.xyz.util.service.logging.LogUtil;
 import io.vertx.ext.web.RoutingContext;
+import java.util.ArrayList;
+import java.util.List;
 
 public class FeatureAuthorization extends Authorization {
 
@@ -70,6 +72,41 @@ public class FeatureAuthorization extends Authorization {
   }
 
   /**
+   * Authorizes reading the spaces that the given composite space extends, for a write that loads features in the given context.
+   * The space's extension must be resolved (see FeatureHandler#resolveExtendedSpaces).
+   */
+  public static void authorizeReadingExtendedSpaces(RoutingContext context, Space space, SpaceContext spaceContext)
+      throws HttpException {
+    if (getJWT(context).skipAuth)
+      return;
+    final XyzHubActionMatrix requestRights = extendedSpacesReadRights(space, spaceContext);
+    if (!requestRights.isEmpty())
+      evaluateRights(LogUtil.getMarker(context), requestRights, getXyzHubMatrix(getJWT(context)));
+  }
+
+  /**
+   * The rights to read the spaces that the given composite space extends, both levels, in the given context.
+   * The EXTENSION context only touches the composite space's own features and needs none.
+   */
+  static XyzHubActionMatrix extendedSpacesReadRights(Space space, SpaceContext spaceContext) {
+    final XyzHubActionMatrix requestRights = new XyzHubActionMatrix();
+    if (spaceContext == SpaceContext.EXTENSION)
+      return requestRights;
+    final List<com.here.xyz.models.hub.Space> extendedSpaces = new ArrayList<>();
+    com.here.xyz.models.hub.Space current = space;
+    while (current.getExtension() != null) {
+      com.here.xyz.models.hub.Space extended = current.getExtension().resolvedSpace;
+      //Not resolved: deny rather than skip the check
+      if (extended == null)
+        throw new IllegalStateException("The extended space " + current.getExtension().getSpaceId() + " isn't resolved");
+      extendedSpaces.add(extended);
+      current = extended;
+    }
+    requireReadingExtendedSpaces(requestRights, extendedSpaces);
+    return requestRights;
+  }
+
+  /**
    * Authorizes a query operation.
    */
   private static <X extends FeatureTask> void authorizeReadQuery(X task, Callback<X> callback) {
@@ -80,9 +117,21 @@ public class FeatureAuthorization extends Authorization {
       return;
     }
 
-    // Skip authorization if the space is shared or the service is running without authorization.
-    if (task.space.isShared() || task.getJwt().skipAuth) {
+    //Skip authorization if the service is running without authorization
+    if (task.getJwt().skipAuth) {
       callback.call(task);
+      return;
+    }
+
+    //A shared space may be read by everyone, but sharing a composite space doesn't share the spaces it extends
+    if (task.space.isShared()) {
+      final XyzHubActionMatrix requestRights = new XyzHubActionMatrix();
+      if (readsExtendedSpaces(task))
+        requireReadingExtendedSpaces(requestRights, task.extendedSpaces);
+      if (requestRights.isEmpty())
+        callback.call(task);
+      else
+        evaluateRights(requestRights, getXyzHubMatrix(task.getJwt()), task, callback);
       return;
     }
 
@@ -102,7 +151,6 @@ public class FeatureAuthorization extends Authorization {
 
     if (readsExtendedSpaces(task))
       requireReadingExtendedSpaces(requestRights, task.extendedSpaces);
-
 
     evaluateRights(requestRights, getXyzHubMatrix(task.getJwt()), task, callback);
   }
