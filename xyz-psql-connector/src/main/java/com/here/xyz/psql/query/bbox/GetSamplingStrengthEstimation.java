@@ -44,12 +44,16 @@ public class GetSamplingStrengthEstimation<E extends GetFeaturesByBBoxEvent> ext
   private static String
    requestedTileBoundsSql = DhString.format("ST_MakeEnvelope(%%.%1$df,%%.%1$df,%%.%1$df,%%.%1$df, 4326)", 14 /*GEOMETRY_DECIMAL_DIGITS*/);
   private static TupleTime tTime = new TupleTime();
+  //Per child of the root (the head and the history partitions): the rows of all its leaves and the leaf with the most rows, whose
+  //selectivity stands for all leaves of a hash-partitioned head (xyz_tree_estimation_basis)
   private static String estWithPgClass = "   select i.schema, i.space, i.colname, "
      + "          t.tile, t.tid, "
      + "          true as bstats, "
-     + "          coalesce(c2.relname, c1.relname) as tblname, "
-     + "          coalesce( c2.reltuples, c1.reltuples ) reltuples "
-     + "   from indata i, unnest( i.tiles) with ordinality t(tile,tid), pg_class c1 left join pg_inherits pm on ( c1.oid = pm.inhparent ) left join pg_class c2 on ( c2.oid = pm.inhrelid ) "
+     //A subquery by oid, as a join could make the planner scan all of pg_class
+     + "          ( select lc.relname from pg_class lc where lc.oid = b.leaf ) as tblname, "
+     + "          b.reltuples as reltuples "
+     + "   from indata i, unnest( i.tiles) with ordinality t(tile,tid), pg_class c1 left join pg_inherits pm on ( c1.oid = pm.inhparent ) "
+     + "   cross join lateral xyz_tree_estimation_basis( coalesce( pm.inhrelid, c1.oid )::regclass ) b "
      + "   where c1.oid = format('%s.%s',i.schema,i.space)::regclass";
   private static String estWithoutPgClass = "   select i.schema, i.space, i.colname, "
      + "          t.tile, t.tid, "
