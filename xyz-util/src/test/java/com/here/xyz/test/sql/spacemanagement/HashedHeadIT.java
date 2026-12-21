@@ -211,6 +211,10 @@ public class HashedHeadIT extends SQLITBase {
     for (int remainder = 0; remainder < HASHED_HEAD_LEAF_COUNT - 1; remainder++)
       execute("ANALYZE " + qualified(hashedHeadLeafName(table, remainder)));
     assertEquals(-1, queryDouble(reltuples));
+    //The basis of the estimates counts the leaf that was never analyzed as empty, as a sum of per-leaf estimates did
+    assertEquals(queryDouble("SELECT sum(c.reltuples) FROM xyz_tree_leaves(" + regclass(head(table)) + ") l JOIN pg_class c "
+        + "ON c.oid = l WHERE c.reltuples >= 0"),
+        queryDouble("SELECT reltuples FROM xyz_tree_estimation_basis(" + regclass(head(table)) + ")"));
 
     execute("ANALYZE " + qualified(hashedHeadLeafName(table, HASHED_HEAD_LEAF_COUNT - 1)));
     assertEquals(100, queryDouble(reltuples), 5);
@@ -228,6 +232,24 @@ public class HashedHeadIT extends SQLITBase {
     assertEquals((long) Math.ceil(1000d / HASHED_HEAD_LEAF_COUNT), queryLong(sampleRows.formatted(regclass(head(HASHED)))));
     assertEquals(1000, queryLong(sampleRows.formatted(regclass(head(SINGLE)))));
     assertEquals(1000, queryLong(sampleRows.formatted(regclass(PLAIN))));
+  }
+
+  @Test
+  public void treeEstimationBasis() throws Exception {
+    String basis = "SELECT c.relname || ':' || b.reltuples FROM xyz_tree_estimation_basis(%s) b JOIN pg_class c ON c.oid = b.leaf";
+    //One leaf with the most rows of all leaves, and the rows of the whole head
+    List<String> hashed = queryStrings(basis.formatted(regclass(head(HASHED))));
+    assertEquals(1, hashed.size(), hashed.toString());
+    String leaf = hashed.get(0).split(":")[0];
+    assertTrue(expectedLeafNames(HASHED).contains(leaf), leaf);
+    assertEquals(queryDouble("SELECT max(c.reltuples) FROM xyz_tree_leaves(" + regclass(head(HASHED)) + ") l JOIN pg_class c ON c.oid = l"),
+        queryDouble("SELECT reltuples FROM pg_class WHERE oid = " + regclass(leaf)));
+    assertEquals(queryDouble("SELECT xyz_tree_reltuples(" + regclass(head(HASHED)) + ")"), Double.parseDouble(hashed.get(0).split(":")[1]));
+    //A table without partitions stands for itself
+    assertEquals(List.of(head(SINGLE) + ":" + queryString("SELECT reltuples FROM pg_class WHERE oid = " + regclass(head(SINGLE)))),
+        queryStrings(basis.formatted(regclass(head(SINGLE)))));
+    assertEquals(List.of(PLAIN + ":" + queryString("SELECT reltuples FROM pg_class WHERE oid = " + regclass(PLAIN))),
+        queryStrings(basis.formatted(regclass(PLAIN))));
   }
 
   @Test
@@ -262,6 +284,7 @@ public class HashedHeadIT extends SQLITBase {
     assertNull(queryString("SELECT xyz_tree_reltuples(NULL)::TEXT"));
     assertNull(queryString("SELECT xyz_tree_sample_rows(" + missing + ", 1000)::TEXT"));
     assertNull(queryString("SELECT xyz_tree_sample_rows(NULL, 1000)::TEXT"));
+    assertEquals(0, queryLong("SELECT count(*) FROM xyz_tree_estimation_basis(NULL)"));
     assertEquals(0, queryLong("SELECT count(*) FROM xyz_tree_leaves(NULL)"));
     assertEquals(0, queryLong("SELECT count(*) FROM xyz_hash_leaves(NULL)"));
     assertEquals(0, queryLong("SELECT count(*) FROM xyz_history_partitions(NULL)"));

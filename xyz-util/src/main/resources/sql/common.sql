@@ -324,6 +324,28 @@ LANGUAGE sql STABLE STRICT
 PARALLEL SAFE;
 
 /**
+ * Returns the basis of a row count estimate from the planner statistics of a table (e.g. reltuples * selectivity of a bbox), as one
+ * row: the leaf of its partition tree with the most rows, and the rows of all its leaves.
+ * The leaves of a hash-partitioned head split the rows by a hash of the id, so every leaf has the same spatial distribution, and
+ * the selectivity of one leaf stands for all of them. A partitioned table has no statistics of its own.
+ * Unlike xyz_tree_reltuples(), a leaf which was never analyzed counts as empty, as it does in a sum of per-leaf estimates; the rows
+ * are -1 ("unknown") only if no leaf was analyzed or if there is no leaf.
+ * For a table without partitions, this is the table itself and its own reltuples. A partitioned table without partitions
+ * returns itself and -1.
+ */
+CREATE OR REPLACE FUNCTION xyz_tree_estimation_basis(rel REGCLASS) RETURNS TABLE(leaf REGCLASS, reltuples DOUBLE PRECISION) AS
+$BODY$
+    SELECT COALESCE(l.leaf, rel), r.reltuples
+    FROM (SELECT CASE WHEN count(*) = 0 OR bool_and(c.reltuples < 0) THEN -1
+                      ELSE sum(GREATEST(c.reltuples, 0)::DOUBLE PRECISION) END AS reltuples
+          FROM xyz_tree_leaves(rel) t JOIN pg_class c ON c.oid = t) r
+      LEFT JOIN LATERAL (SELECT c.oid::REGCLASS AS leaf FROM xyz_tree_leaves(rel) t JOIN pg_class c ON c.oid = t
+                         ORDER BY c.reltuples DESC, c.oid LIMIT 1) l ON true;
+$BODY$
+LANGUAGE sql STABLE STRICT
+PARALLEL SAFE;
+
+/**
  * Lists the hash partitions of a hash-partitioned table (e.g. a hash-partitioned head), ordered by remainder.
  * Returns no row for any other table. Works on a detached head as well.
  */

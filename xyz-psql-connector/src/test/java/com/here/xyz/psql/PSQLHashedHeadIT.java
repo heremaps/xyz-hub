@@ -270,12 +270,26 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
         samplingStrengthEstimation(SINGLE).headTuples);
   }
 
+  @Test
+  public void vizSamplingEstimateOfAHashedHeadFollowsItsLeaves() throws Exception {
+    //A quarter of the rows, so that the estimate depends on the spatial statistics
+    BBox bbox = new BBox(0, 0, 5, 5);
+    int single = samplingStrengthEstimation(SINGLE, bbox).rCount, hashed = samplingStrengthEstimation(HASHED, bbox).rCount;
+    String message = "rCount of " + bbox + ": single " + single + ", hashed " + hashed;
+    assertTrue(hashed > 0, message);
+    assertEquals(single, hashed, single * 0.15, message);
+  }
+
   static SamplingStrengthEstimation samplingStrengthEstimation(String table) throws Exception {
+    return samplingStrengthEstimation(table, new BBox(0, 0, 10, 10));
+  }
+
+  static SamplingStrengthEstimation samplingStrengthEstimation(String table, BBox bbox) throws Exception {
     GetFeaturesByBBoxEvent event = new GetFeaturesByBBoxEvent();
     event.setSpace(table);
     event.setParams(Map.of(TABLE_NAME, table));
     event.setConnectorParams(defaultTestConnectorParams);
-    event.setBbox(new BBox(0, 0, 10, 10));
+    event.setBbox(bbox);
     GetSamplingStrengthEstimation<GetFeaturesByBBoxEvent> query = new GetSamplingStrengthEstimation<>(event);
     query.setDataSourceProvider(LAMBDA.dataSourceProvider);
     return query.run();
