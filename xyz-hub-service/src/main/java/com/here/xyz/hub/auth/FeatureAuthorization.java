@@ -236,17 +236,15 @@ public class FeatureAuthorization extends Authorization {
     final XyzHubActionMatrix requestRights = new XyzHubActionMatrix();
     final XyzHubAttributeMap spaceAttributes = XyzHubAttributeMap.forValues(space.getOwner(), space.getId(), space.getPackages());
 
-    //READ
-    if (!requestRights.containsKey(XyzHubActionMatrix.READ_FEATURES) && modifyOp.isRead())
+    //One right per operation the entries use, all of which the token must have: a request mixing operations, e.g. a retain or
+    //a create next to an update or a delete, must not be checked against the weakest of them only
+    if (modifyOp.isRead())
       requestRights.readFeatures(spaceAttributes);
-    //CREATE
-    else if (!requestRights.containsKey(XyzHubActionMatrix.CREATE_FEATURES) && modifyOp.isCreate())
+    if (modifyOp.isCreate())
       requestRights.createFeatures(spaceAttributes);
-    //UPDATE
-    else if (!requestRights.containsKey(UPDATE_FEATURES) && modifyOp.isUpdate())
+    if (modifyOp.isUpdate())
       requestRights.updateFeatures(spaceAttributes);
-    //DELETE
-    else if (!requestRights.containsKey(DELETE_FEATURES) && modifyOp.isDelete())
+    if (modifyOp.isDelete())
       requestRights.deleteFeatures(spaceAttributes);
 
     //ERASE CONTENT

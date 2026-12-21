@@ -20,12 +20,14 @@
 package com.here.xyz.hub.auth;
 
 import static com.here.xyz.hub.auth.XyzHubActionMatrix.DELETE_FEATURES;
+import static com.here.xyz.hub.auth.XyzHubActionMatrix.UPDATE_FEATURES;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.here.xyz.hub.connectors.models.Space;
 import com.here.xyz.hub.task.ModifyFeatureOp;
+import com.here.xyz.models.geojson.implementation.Feature;
 import com.here.xyz.hub.task.ModifyFeatureOp.FeatureEntry;
 import com.here.xyz.models.hub.FeatureModificationList.ConflictResolution;
 import com.here.xyz.models.hub.FeatureModificationList.IfExists;
@@ -35,6 +37,7 @@ import com.here.xyz.models.hub.jwt.AttributeMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 public class FeatureAuthorizationTest {
@@ -140,6 +143,37 @@ public class FeatureAuthorizationTest {
   }
 
   @Test
+  public void aRequestMixingOperationsNeedsTheRightOfEachOperation() {
+    //retain of an existing feature (READ), create of a missing one (CREATE), patch (UPDATE) and delete (DELETE) of existing ones
+    ModifyFeatureOp mixed = new ModifyFeatureOp(List.of(
+        loaded(entry("read", IfNotExists.ERROR, IfExists.RETAIN), true),
+        loaded(entry("create", IfNotExists.CREATE, IfExists.PATCH), false),
+        loaded(entry("update", IfNotExists.CREATE, IfExists.PATCH), true),
+        loaded(entry("delete", IfNotExists.CREATE, IfExists.DELETE), true)), false);
+
+    XyzHubActionMatrix requestRights = FeatureAuthorization.conditionalOpRights(space(), mixed, false);
+    assertEquals(Set.of(XyzHubActionMatrix.READ_FEATURES, XyzHubActionMatrix.CREATE_FEATURES, UPDATE_FEATURES, DELETE_FEATURES),
+        requestRights.keySet());
+
+    XyzHubActionMatrix all = new XyzHubActionMatrix().readFeatures(ownedBy(OWNER)).createFeatures(ownedBy(OWNER))
+        .updateFeatures(ownedBy(OWNER)).deleteFeatures(ownedBy(OWNER));
+    assertTrue(all.matches(requestRights));
+    assertFalse(new XyzHubActionMatrix().readFeatures(ownedBy(OWNER)).matches(requestRights));
+    assertFalse(new XyzHubActionMatrix().readFeatures(ownedBy(OWNER)).createFeatures(ownedBy(OWNER)).updateFeatures(ownedBy(OWNER))
+        .matches(requestRights));
+  }
+
+  @Test
+  public void createNextToUpdateNeedsBothRights() {
+    ModifyFeatureOp createAndUpdate = new ModifyFeatureOp(List.of(
+        loaded(entry("create", IfNotExists.CREATE, IfExists.PATCH), false),
+        loaded(entry("update", IfNotExists.CREATE, IfExists.PATCH), true)), false);
+    XyzHubActionMatrix requestRights = FeatureAuthorization.conditionalOpRights(space(), createAndUpdate, false);
+    assertFalse(new XyzHubActionMatrix().createFeatures(ownedBy(OWNER)).matches(requestRights));
+    assertTrue(new XyzHubActionMatrix().createFeatures(ownedBy(OWNER)).updateFeatures(ownedBy(OWNER)).matches(requestRights));
+  }
+
+  @Test
   public void eraseNeedsTheRightToDeleteFeaturesBeforeLoading() {
     assertTrue(FeatureAuthorization.strategiesAllowed(space(), emptyOp(), true,
         new XyzHubActionMatrix().deleteFeatures(ownedBy(OWNER))));
@@ -154,6 +188,14 @@ public class FeatureAuthorizationTest {
   private static FeatureEntry entry(String id, IfNotExists ifNotExists, IfExists ifExists) {
     return new FeatureEntry(new HashMap<>(Map.of("id", id, "type", "Feature")), ifNotExists, ifExists, ConflictResolution.ERROR,
         new Ref(Ref.HEAD));
+  }
+
+  /**
+   * Sets the loaded head of an entry, as loadObjects does: an entry with a head is about an existing feature.
+   */
+  private static FeatureEntry loaded(FeatureEntry entry, boolean exists) {
+    entry.head = exists ? new Feature().withId((String) entry.input.get("id")) : null;
+    return entry;
   }
 
   private static AttributeMap ownedBy(String owner) {

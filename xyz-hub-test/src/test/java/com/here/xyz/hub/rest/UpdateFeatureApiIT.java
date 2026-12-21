@@ -19,6 +19,7 @@
 
 package com.here.xyz.hub.rest;
 
+import static com.here.xyz.util.service.BaseHttpServerVerticle.HeaderValues.APPLICATION_VND_HERE_FEATURE_MODIFICATION_LIST;
 import static com.here.xyz.util.service.BaseHttpServerVerticle.HeaderValues.APPLICATION_GEO_JSON;
 import static io.netty.handler.codec.http.HttpResponseStatus.BAD_REQUEST;
 import static io.netty.handler.codec.http.HttpResponseStatus.FORBIDDEN;
@@ -565,6 +566,90 @@ public class UpdateFeatureApiIT extends TestSpaceWithFeature {
         .then()
         .statusCode(OK.code())
         .body("properties.name", equalTo(STORED_NAME));
+  }
+
+  @Test
+  public void readOnlyTokenCantDeleteNextToARetain() {
+    //A retain of a feature the token may read next to a delete: before, only readFeatures was required for the whole request
+    modificationList(AuthProfile.ACCESS_OWNER_1_READ_FEATURES_ONLY,
+        modification("Q2838923", "ERROR", "RETAIN"), modification("Q4201688", "ERROR", "DELETE"))
+        .statusCode(FORBIDDEN.code());
+    assertFeatureExists("Q4201688");
+  }
+
+  @Test
+  public void readOnlyTokenCantCreateWithRetainAndCreateParameters() {
+    //A FeatureCollection with e=retain&ne=create mixes READ (existing feature) and CREATE (new one)
+    write(AuthProfile.ACCESS_OWNER_1_READ_FEATURES_ONLY, "{\"type\": \"FeatureCollection\", \"features\": ["
+        + "{\"type\": \"Feature\", \"id\": \"Q2838923\", \"properties\": {}},"
+        + "{\"type\": \"Feature\", \"id\": \"createdByReader\", \"properties\": {}}]}")
+        .post(getSpacesPath() + "/" + DEFAULT_SPACE_ID + "/features?e=retain&ne=create")
+        .then()
+        .statusCode(FORBIDDEN.code());
+    assertFeatureMissing("createdByReader");
+  }
+
+  @Test
+  public void createOnlyTokenCantUpdateNextToACreate() {
+    //A create of a new feature next to an upsert of an existing one: before, only createFeatures was required
+    modificationList(AuthProfile.ACCESS_OWNER_1_CREATE_FEATURES_ONLY,
+        modification("createdByCreator", "CREATE", "PATCH"),
+        "{\"type\": \"FeatureModification\", \"onFeatureNotExists\": \"CREATE\", \"onFeatureExists\": \"PATCH\","
+            + " \"featureData\": {\"type\": \"FeatureCollection\", \"features\": [{\"type\": \"Feature\", \"id\": \"Q2838923\","
+            + " \"properties\": {\"name\": \"overwritten\"}}]}}")
+        .statusCode(FORBIDDEN.code());
+    readFeature("Q2838923").statusCode(OK.code()).body("properties.name", equalTo(STORED_NAME));
+    assertFeatureMissing("createdByCreator");
+  }
+
+  @Test
+  public void createOnlyTokenCantDeleteNextToACreate() {
+    modificationList(AuthProfile.ACCESS_OWNER_1_CREATE_FEATURES_ONLY,
+        modification("createdByCreator", "CREATE", "PATCH"), modification("Q4201688", "CREATE", "DELETE"))
+        .statusCode(FORBIDDEN.code());
+    assertFeatureExists("Q4201688");
+    assertFeatureMissing("createdByCreator");
+  }
+
+  @Test
+  public void createOnlyTokenStillCreates() {
+    modificationList(AuthProfile.ACCESS_OWNER_1_CREATE_FEATURES_ONLY, modification("createdByCreator", "CREATE", "ERROR"))
+        .statusCode(OK.code());
+    assertFeatureExists("createdByCreator");
+  }
+
+  private static String modification(String featureId, String ifNotExists, String ifExists) {
+    return "{\"type\": \"FeatureModification\", \"onFeatureNotExists\": \"" + ifNotExists + "\", \"onFeatureExists\": \""
+        + ifExists + "\", \"featureData\": {\"type\": \"FeatureCollection\", \"features\": [{\"type\": \"Feature\", \"id\": \""
+        + featureId + "\", \"properties\": {}}]}}";
+  }
+
+  private ValidatableResponse modificationList(AuthProfile profile, String... modifications) {
+    return given()
+        .accept(APPLICATION_GEO_JSON)
+        .contentType(APPLICATION_VND_HERE_FEATURE_MODIFICATION_LIST)
+        .headers(getAuthHeaders(profile))
+        .body("{\"type\": \"FeatureModificationList\", \"modifications\": [" + String.join(",", modifications) + "]}")
+        .when()
+        .post(getSpacesPath() + "/" + DEFAULT_SPACE_ID + "/features")
+        .then();
+  }
+
+  private ValidatableResponse readFeature(String featureId) {
+    return given()
+        .accept(APPLICATION_GEO_JSON)
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_1_ADMIN))
+        .when()
+        .get(getSpacesPath() + "/" + DEFAULT_SPACE_ID + "/features/" + featureId)
+        .then();
+  }
+
+  private void assertFeatureExists(String featureId) {
+    readFeature(featureId).statusCode(OK.code());
+  }
+
+  private void assertFeatureMissing(String featureId) {
+    readFeature(featureId).statusCode(NOT_FOUND.code());
   }
 
   private RequestSpecification write(AuthProfile profile, String body) {
