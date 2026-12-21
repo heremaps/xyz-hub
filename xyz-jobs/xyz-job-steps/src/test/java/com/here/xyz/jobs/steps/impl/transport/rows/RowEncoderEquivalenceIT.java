@@ -170,20 +170,19 @@ public class RowEncoderEquivalenceIT {
   }
 
   /**
-   * A deliberate difference: the trigger keeps a valid geometry with another crs, because xyz_reduce_precision sets the SRID 4326 on
-   * the snapped geometry, so the coordinates are stored as they are under SRID 4326. The encoder fails such a feature.
+   * The trigger keeps a valid geometry with another crs, because xyz_reduce_precision sets the SRID 4326 on the snapped geometry, so
+   * the coordinates are stored as they are under SRID 4326. The encoder writes the same row.
    */
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void crsOtherThanEpsg4326FailsOnlyTheEncoder(boolean retainMetadata) throws Exception {
-    String line = "{\"id\":\"crs\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[1000,2000],"
-        + "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"EPSG:3857\"}}}}";
-    String table = triggerTable(retainMetadata);
-    copyThroughTrigger(table, List.of(line));
+  void crsOtherThanEpsg4326IsStoredUnderSrid4326(boolean retainMetadata) throws Exception {
+    List<String> lines = List.of("{\"id\":\"crs\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[1000.000000001,2000],"
+        + "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"EPSG:3857\"}}}}");
+    Loaded trigger = loadThroughTrigger(lines, retainMetadata);
+    Loaded encoder = loadThroughEncoder(lines, retainMetadata, 1);
 
-    assertEquals(1, count("SELECT count(*) FROM " + schema + "." + table + " WHERE ST_SRID(geo) = 4326 AND ST_X(geo) = 1000"));
-    RowEncodingException e = assertThrows(RowEncodingException.class, () -> encode(List.of(line), retainMetadata, 1));
-    assertEquals(RowEncodingException.Rule.UNSUPPORTED_CRS, e.getRule());
+    assertEquals(1, count("SELECT count(*) FROM " + trigger.table() + " WHERE ST_SRID(geo) = 4326 AND ST_X(geo) = 1000"));
+    assertEquals(checksum(trigger), checksum(encoder), "The heads differ, " + diagnosis(trigger, encoder));
   }
 
   private List<String> corpus() throws IOException {

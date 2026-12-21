@@ -25,6 +25,7 @@ import static com.here.xyz.util.db.pg.rows.RowEncodingException.Rule.INVALID_FEA
 import static com.here.xyz.util.db.pg.rows.RowEncodingException.Rule.INVALID_JSON;
 import static com.here.xyz.util.db.pg.rows.RowEncodingException.Rule.INVALID_TIMESTAMP;
 import static com.here.xyz.util.db.pg.rows.RowEncodingException.Rule.INVALID_UTF8;
+import static com.here.xyz.util.db.pg.rows.RowEncodingException.Rule.UNSUPPORTED_CRS;
 import static com.here.xyz.util.db.pg.rows.RowEncodingException.Rule.LINE_TOO_LONG;
 import static com.here.xyz.util.db.pg.rows.RowEncodingException.Rule.LONE_SURROGATE;
 import static com.here.xyz.util.db.pg.rows.RowEncodingException.Rule.NOT_AN_OBJECT;
@@ -60,8 +61,8 @@ import java.util.Iterator;
  *   <li>a generated id is the 10-character base-62 form of {@code (i * K) mod 62^10}, so it is unique within the import and the
  *   same for a converted file again, instead of a random string;</li>
  *   <li>a line that is not a JSON object and a coordinate string that is not a JSON number fail instead of being stored;</li>
- *   <li>a geometry with a crs other than EPSG:4326 fails; the trigger fails it only if it is invalid, and stores a valid one with
- *   its coordinates unchanged under SRID 4326, because the precision reduction sets that SRID;</li>
+ *   <li>an invalid geometry whose crs names an EPSG or ESRI code other than 4326 fails, also if PostGIS does not know the code; the
+ *   trigger stores it if the code is not in its {@code spatial_ref_sys}, because PostGIS then gives it the SRID 0;</li>
  *   <li>with {@link EncodeSettings.EntityPerLine#FeatureCollection}, each element of the line's {@code features} is one feature;</li>
  *   <li>validity before the precision reduction is decided by JTS, the trigger asks GEOS.</li>
  * </ul>
@@ -184,7 +185,11 @@ public final class RowEncoder {
     JsonNode geometry = feature.get("geometry");
     if (geometry != null && !geometry.isNull()) {
       RowGeometry parsed = RowGeometry.fromGeoJson(geometry);
+      int crsSrid = RowGeometry.crsSrid(geometry);
       invalidGeometry = !parsed.isValid();
+      //The precision reduction gives a valid geometry the SRID 4326; the column type rejects an invalid one with an SRID other than 0
+      if (invalidGeometry && crsSrid != 0 && crsSrid != RowGeometry.SRID)
+        throw new RowEncodingException(UNSUPPORTED_CRS, null);
       geo = (invalidGeometry ? parsed : parsed.snap()).toHexEwkb();
     }
 

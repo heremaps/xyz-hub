@@ -21,14 +21,18 @@ package com.here.xyz.util.db.pg.rows;
 
 import static com.here.xyz.util.db.pg.rows.RowEncodingException.Rule.INVALID_COORDINATE;
 import static com.here.xyz.util.db.pg.rows.RowEncodingException.Rule.INVALID_GEOMETRY;
-import static com.here.xyz.util.db.pg.rows.RowEncodingException.Rule.UNSUPPORTED_CRS;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.GeometryFactory;
@@ -52,6 +56,10 @@ final class RowGeometry {
   private static final double GRID = 0.00000001;
   private static final GeometryFactory FACTORY = new GeometryFactory(new PrecisionModel(), SRID);
   private static final char[] HEX = "0123456789ABCDEF".toCharArray();
+  //The patterns of getSRIDbySRS in PostGIS, which matches them with the flags "gi"
+  private static final Pattern SRS_CODE = Pattern.compile("([A-Za-z]+):([0-9]+)");
+  private static final Pattern SRS_URN = Pattern.compile("urn:ogc:def:crs:([a-z]+):.*:([0-9]+)", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+  private static final BigInteger MAX_SRS_CODE = BigInteger.valueOf(Integer.MAX_VALUE);
   private final int type;
   //POINT: one array (empty for an empty point); LINESTRING: one array; POLYGON: the rings. Each array is x, y, z, x, y, z, ...
   private final List<double[]> arrays;
@@ -67,12 +75,11 @@ final class RowGeometry {
   /**
    * Reads a GeoJSON geometry as PostGIS does: the type in any case, x, y and z of a position (further ordinates are ignored, a
    * missing z is 0), empty coordinates give an empty geometry, a polygon's empty rings are skipped. Unlike PostGIS, a coordinate
-   * that is a string must be a JSON number literal, and a crs must name EPSG:4326.
+   * that is a string must be a JSON number literal. The crs is read by {@link #crsSrid(JsonNode)}.
    */
   static RowGeometry fromGeoJson(JsonNode geometry) throws RowEncodingException {
     if (!geometry.isObject())
       throw new RowEncodingException(INVALID_GEOMETRY, "the geometry is not a JSON object");
-    checkCrs(geometry.get("crs"));
     return parse(geometry);
   }
 
@@ -121,16 +128,88 @@ final class RowGeometry {
     };
   }
 
-  private static void checkCrs(JsonNode crs) throws RowEncodingException {
-    if (crs == null || crs.isNull())
-      return;
-    JsonNode properties = crs.get("properties");
-    JsonNode name = properties == null ? null : properties.get("name");
-    if (name == null || !name.isTextual())
-      throw new RowEncodingException(UNSUPPORTED_CRS, "the crs has no properties.name");
-    String srs = name.textValue().toUpperCase(Locale.ROOT);
-    if (!srs.equals("EPSG:4326") && !srs.equals("URN:OGC:DEF:CRS:EPSG::4326"))
-      throw new RowEncodingException(UNSUPPORTED_CRS, null);
+  /**
+   * The SRID that {@code ST_GeomFromGeoJSON} takes from the crs member of the given geometry: 4326 without a crs, 0 for a crs whose
+   * name holds no code. Only the outermost geometry's crs counts. As in PostGIS, the members crs, type, properties and name are found
+   * ignoring the case, a member that is JSON null counts as missing, and a crs without type has no effect; an empty crs object, empty
+   * properties and a code beyond the integer range fail. The name (the content of a string, the JSON text of any other value) gives
+   * the code of the first {@code <authority>:<code>} with the authority EPSG or ESRI, else of
+   * {@code urn:ogc:def:crs:<authority>:...:<code>} with such an authority. PostGIS takes only the codes of its spatial_ref_sys,
+   * this method every EPSG and ESRI code.
+   */
+  static int crsSrid(JsonNode geometry) throws RowEncodingException {
+    JsonNode crs = member(geometry, "crs");
+    if (crs == null || !crs.isObject())
+      return SRID;
+    if (crs.isEmpty())
+      throw new RowEncodingException(INVALID_GEOMETRY, "the crs is an empty object");
+    if (member(crs, "type") == null)
+      return SRID;
+    JsonNode properties = member(crs, "properties");
+    if (properties == null || !properties.isObject())
+      return SRID;
+    if (properties.isEmpty())
+      throw new RowEncodingException(INVALID_GEOMETRY, "the properties of the crs are an empty object");
+    JsonNode name = member(properties, "name");
+    if (name == null)
+      return SRID;
+    return sridBySrs(name.isTextual() ? name.textValue() : name.toString());
+  }
+
+  //findMemberByName of PostGIS: the first member whose name equals the given one ignoring the ASCII case
+  private static JsonNode member(JsonNode object, String name) {
+    if (!object.isObject())
+      return null;
+    for (Iterator<Map.Entry<String, JsonNode>> fields = object.fields(); fields.hasNext(); ) {
+      Map.Entry<String, JsonNode> field = fields.next();
+      if (equalsIgnoringAsciiCase(field.getKey(), name))
+        return field.getValue().isNull() ? null : field.getValue();
+    }
+    return null;
+  }
+
+  private static boolean equalsIgnoringAsciiCase(String a, String b) {
+    if (a.length() != b.length())
+      return false;
+    for (int k = 0; k < a.length(); k++)
+      if (asciiLowerCase(a.charAt(k)) != asciiLowerCase(b.charAt(k)))
+        return false;
+    return true;
+  }
+
+  private static char asciiLowerCase(char c) {
+    return c >= 'A' && c <= 'Z' ? (char) (c + ('a' - 'A')) : c;
+  }
+
+  //getSRIDbySRS of PostGIS, with every EPSG and ESRI code instead of its spatial_ref_sys; it casts the code of every match to an integer
+  private static int sridBySrs(String srs) throws RowEncodingException {
+    Integer srid = null;
+    Matcher match = SRS_CODE.matcher(srs);
+    while (match.find()) {
+      int code = srsCode(match.group(2));
+      if (srid == null && isSrsAuthority(match.group(1)))
+        srid = code;
+    }
+    if (srid != null)
+      return srid;
+    match = SRS_URN.matcher(srs);
+    if (match.find()) {
+      int code = srsCode(match.group(2));
+      if (isSrsAuthority(match.group(1)))
+        return code;
+    }
+    return 0;
+  }
+
+  private static int srsCode(String digits) throws RowEncodingException {
+    BigInteger code = new BigInteger(digits);
+    if (code.compareTo(MAX_SRS_CODE) > 0)
+      throw new RowEncodingException(INVALID_GEOMETRY, "the code of the crs is beyond the integer range");
+    return code.intValue();
+  }
+
+  private static boolean isSrsAuthority(String authority) {
+    return authority.equalsIgnoreCase("EPSG") || authority.equalsIgnoreCase("ESRI");
   }
 
   private static JsonNode array(JsonNode node) throws RowEncodingException {

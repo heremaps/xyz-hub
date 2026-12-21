@@ -66,5 +66,8 @@
 {"id":"g-crs","geometry":{"type":"Point","coordinates":[1,2],"crs":{"type":"name","properties":{"name":"EPSG:4326"}}}}
 {"id":"g-halfeven","geometry":{"type":"LineString","coordinates":[[0.000000005,0.000000015],[0.000000025,-0.000000005],[1e-9,-1e-9]]}}
 {"id":"g-neg","geometry":{"type":"Point","coordinates":[-179.999999999,-89.9999999999,-0.000000004]}}
+{"id":"g-crs-crs84","geometry":{"type":"LineString","coordinates":[[1.000000004,2],[3,4.123456789]],"crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:OGC:1.3:CRS84"}}}}
+{"id":"g-crs-unknown-bowtie","geometry":{"type":"Polygon","coordinates":[[[0,0],[1,1],[1,0.000000001],[0,1],[0,0]]],"crs":{"type":"name","properties":{"name":"CRS:84"}}}}
+{"id":"g-crs-no-name-bowtie","geometry":{"type":"Polygon","coordinates":[[[0,0],[1,1],[1,0.000000001],[0,1],[0,0]]],"crs":{"type":"link","properties":{"href":"http://x","type":"proj4"}}}}
 {"properties":{"generated":1},"geometry":{"type":"Point","coordinates":[1,1]}}
 {"id":null,"properties":{"generated":2}}

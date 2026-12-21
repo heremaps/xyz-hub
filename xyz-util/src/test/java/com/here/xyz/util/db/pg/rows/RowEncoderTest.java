@@ -51,6 +51,9 @@ public class RowEncoderTest {
   private static final ObjectMapper JSON = new ObjectMapper();
   private static final EncodeSettings SETTINGS = new EncodeSettings(false, T, Feature, 1);
   private static final EncodeSettings RETAIN = new EncodeSettings(true, T, Feature, 1);
+  //A point that the snap changes, and a polygon that is invalid, so it is not snapped
+  private static final String VALID_POINT = "\"type\":\"Point\",\"coordinates\":[0.123456789,1]";
+  private static final String BOW_TIE = "\"type\":\"Polygon\",\"coordinates\":[[[0,0],[1,1],[1,0.000000001],[0,1],[0,0]]]";
 
   @Test
   public void contractExample() throws Exception {
@@ -352,12 +355,73 @@ public class RowEncoderTest {
     assertRule(Rule.INVALID_GEOMETRY, "{\"geometry\":" + geometry + "}", SETTINGS);
   }
 
+  /**
+   * The crs members from which ST_GeomFromGeoJSON takes no SRID or one that the column makes 4326: a valid geometry is snapped, an
+   * invalid one stored as it is, as without the member.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"\"crs\":null", "\"crs\":\"EPSG:3857\"", "\"crs\":[\"EPSG:3857\"]",
+      "\"crs\":{\"properties\":{\"name\":\"EPSG:3857\"}}", "\"crs\":{\"type\":null,\"properties\":{\"name\":\"EPSG:3857\"}}",
+      "\"crs\":{\"type\":\"name\"}", "\"crs\":{\"type\":\"name\",\"properties\":null}",
+      "\"crs\":{\"type\":\"name\",\"properties\":\"EPSG:3857\"}", "\"crs\":{\"type\":\"name\",\"properties\":{\"href\":\"EPSG:3857\"}}",
+      "\"crs\":{\"type\":\"link\",\"properties\":{\"href\":\"http://x\",\"type\":\"proj4\"}}",
+      "\"Crs\":{\"type\":\"name\",\"properties\":{\"name\":\"EPSG:4326\"}}", "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":null}}",
+      "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"EPSG:4326\"}}",
+      "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"epsg:04326\"}}",
+      "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"urn:ogc:def:crs:EPSG::4326\"}}",
+      "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"urn:ogc:def:crs:OGC:1.3:CRS84\"}}",
+      "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"CRS:84\"}}",
+      "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"OGC:CRS84\"}}",
+      "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"EPSG::3857\"}}",
+      "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"x:3857\"}}",
+      "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"xEPSG:3857\"}}", "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":3857}}",
+      "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":true}}"})
+  public void crsWithoutEffect(String crs) throws Exception {
+    assertEquals(geo("{" + VALID_POINT + "}"), geo("{" + VALID_POINT + "," + crs + "}"));
+    assertEquals(geo("{" + BOW_TIE + "}"), geo("{" + BOW_TIE + "," + crs + "}"));
+  }
+
+  /**
+   * The crs names that give another SRID: a valid geometry is snapped and written under 4326, as today, where xyz_reduce_precision
+   * sets 4326; an invalid one fails, as the column rejects its SRID today. PostGIS knows the EPSG and ESRI codes of its
+   * spatial_ref_sys only, the encoder all of them: EPSG:900913 is unknown to PostGIS, so today an invalid geometry with it is stored.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"\"EPSG:3857\"", "\"epsg:3857\"", "\" EPSG:3857 \"", "\"epsg:3857x\"", "\"EPSG:3857:1\"", "\"ESRI:102100\"",
+      "\"urn:ogc:def:crs:EPSG::3857\"", "\"urn:ogc:def:crs:EPSG:6.6:3857\"", "\"urn:x-ogc:def:crs:EPSG:3857\"",
+      "\"URN:OGC:DEF:CRS:epsg::3857\"", "\"EPSG:900913 EPSG:3857\"", "{\"a\":\"EPSG:3857\"}", "[\"EPSG:3857\"]", "\"EPSG:900913\""})
+  public void crsWithAnotherSridFailsOnlyAnInvalidGeometry(String name) throws Exception {
+    String crs = "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":" + name + "}}";
+    assertEquals(geo("{" + VALID_POINT + "}"), geo("{" + VALID_POINT + "," + crs + "}"));
+    assertRule(Rule.UNSUPPORTED_CRS, "{\"geometry\":{" + BOW_TIE + "," + crs + "}}", SETTINGS);
+  }
+
   @Test
-  public void crs() throws Exception {
-    String point = "\"type\":\"Point\",\"coordinates\":[1,2]";
-    assertEquals(geo("{" + point + "}"), geo("{" + point + ",\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"EPSG:4326\"}}}"));
-    assertRule(Rule.UNSUPPORTED_CRS, "{\"geometry\":{" + point + ",\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"EPSG:3857\"}}}}",
+  public void crsMembersAreFoundIgnoringCase() {
+    assertRule(Rule.UNSUPPORTED_CRS, "{\"geometry\":{" + BOW_TIE + ",\"CRS\":{\"TYPE\":\"name\",\"Properties\":{\"NAME\":\"EPSG:3857\"}}}}",
         SETTINGS);
+    assertRule(Rule.UNSUPPORTED_CRS, "{\"geometry\":{" + BOW_TIE + ",\"crs\":{\"type\":5,\"properties\":{\"name\":\"EPSG:3857\"}}}}",
+        SETTINGS);
+  }
+
+  @Test
+  public void crsOfAMemberOfAGeometryCollectionIsIgnored() throws Exception {
+    String member = BOW_TIE + ",\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"EPSG:3857\"}}";
+    assertEquals(geo("{\"type\":\"GeometryCollection\",\"geometries\":[{" + BOW_TIE + "}]}"),
+        geo("{\"type\":\"GeometryCollection\",\"geometries\":[{" + member + "}]}"));
+  }
+
+  /**
+   * The crs members that ST_GeomFromGeoJSON fails on: an empty crs object, empty properties ("invalid GeoJSON representation") and a
+   * code beyond the integer range of its spatial_ref_sys lookup.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"\"crs\":{}", "\"crs\":{\"type\":\"name\",\"properties\":{}}",
+      "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"EPSG:99999999999\"}}",
+      "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"EPSG:3857 x:99999999999\"}}",
+      "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"urn:ogc:def:crs:x::99999999999\"}}"})
+  public void crsThatPostgisRejectsFails(String crs) {
+    assertRule(Rule.INVALID_GEOMETRY, "{\"geometry\":{" + VALID_POINT + "," + crs + "}}", SETTINGS);
   }
 
   @Test

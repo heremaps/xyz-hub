@@ -51,7 +51,7 @@ public class RowEncodingException extends Exception {
     INVALID_DELETED("5.2", "properties.@ns:com:here:xyz.deleted is not a boolean value"),
     INVALID_TIMESTAMP("5.7", "a retained createdAt or updatedAt is a string that is not JSON text"),
     INVALID_GEOMETRY("5.8", "the geometry is not valid GeoJSON"),
-    UNSUPPORTED_CRS("5.8", "the geometry has a crs other than EPSG:4326"),
+    UNSUPPORTED_CRS("5.8", "an invalid geometry has a crs other than EPSG:4326"),
     INVALID_COORDINATE("5.8", "a coordinate is neither a number nor a string with a JSON number");
 
     public final String section;
