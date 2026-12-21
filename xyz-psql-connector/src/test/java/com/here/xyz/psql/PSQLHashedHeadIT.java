@@ -41,6 +41,7 @@ import com.here.xyz.models.geojson.implementation.FeatureCollection;
 import com.here.xyz.models.hub.Space;
 import com.here.xyz.psql.query.EraseSpace;
 import com.here.xyz.psql.query.GetFastStatistics;
+import com.here.xyz.psql.query.GetFeaturesByBBoxClustered;
 import com.here.xyz.psql.query.GetStatistics;
 import com.here.xyz.psql.query.GetStorageStatistics;
 import com.here.xyz.psql.query.bbox.GetSamplingStrengthEstimation;
@@ -63,6 +64,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -234,6 +236,15 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
   }
 
   @Test
+  public void fullStatisticsOfAHashedHeadSampleAboutAsManyRowsAsOfASingleHead() throws Exception {
+    long single = sampledRows(SINGLE), hashed = sampledRows(HASHED);
+    String message = "rows read from the head: single " + single + ", hashed " + hashed;
+    //The samples of the geometry types, the properties and the tags take 1,000 rows each from the single head
+    assertTrue(single >= 3000, message);
+    assertTrue(hashed <= 1.1 * single, message);
+  }
+
+  @Test
   public void searchOnANonIndexedPropertyIsRejectedAbove10000Rows() throws Exception {
     for (String table : List.of(SINGLE, HASHED)) {
       XyzResponse response = searchNonIndexedProperty(table);
@@ -265,12 +276,95 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
         samplingStrengthEstimation(SINGLE).headTuples);
   }
 
-  static SamplingStrengthEstimation samplingStrengthEstimation(String table) throws Exception {
+  @Test
+  public void vizSamplingEstimateOfAHashedHeadFollowsItsLeaves() throws Exception {
+    //A quarter of the rows, so that the estimate depends on the spatial statistics
+    BBox bbox = new BBox(0, 0, 5, 5);
+    int single = samplingStrengthEstimation(SINGLE, bbox).rCount, hashed = samplingStrengthEstimation(HASHED, bbox).rCount;
+    String message = "rCount of " + bbox + ": single " + single + ", hashed " + hashed;
+    assertTrue(hashed > 0, message);
+    assertEquals(single, hashed, single * 0.15, message);
+  }
+
+  @Test
+  public void quadbinEstimatesOfAHashedHeadCallTheSelectivityOncePerQuadkey() throws Exception {
+    //Each space has its own random points, so the real counts are compared by their sum, which covers every row
+    Quadbin singleReal = quadbin(SINGLE, "real"), hashedReal = quadbin(HASHED, "real");
+    assertEquals(singleReal.counts().keySet(), hashedReal.counts().keySet());
+    assertEquals(ROWS, singleReal.total());
+    assertEquals(ROWS, hashedReal.total());
+
+    Quadbin single = quadbin(SINGLE, "estimated"), hashed = quadbin(HASHED, "estimated");
+    String message = "single " + single + ", hashed " + hashed;
+    assertQuadkeysWithManyRowsAreEstimated(singleReal, single, message);
+    assertQuadkeysWithManyRowsAreEstimated(hashedReal, hashed, message);
+    assertEquals(single.total(), hashed.total(), single.total() * 0.15, message);
+    assertTrue(single.selectivityCalls() > 0, message);
+    assertEquals(single.selectivityCalls(), hashed.selectivityCalls(), message);
+  }
+
+  /**
+   * An edge quadkey with a few rows may be estimated at 0 and left out on either layout, a quadkey with many rows may not.
+   */
+  static void assertQuadkeysWithManyRowsAreEstimated(Quadbin real, Quadbin estimated, String message) {
+    real.counts().forEach((quadkey, count) -> assertTrue(count < 100 || estimated.counts().containsKey(quadkey),
+        quadkey + " with " + count + " rows: " + message));
+  }
+
+  record Quadbin(Map<String, Long> counts, long selectivityCalls) {
+    long total() {
+      return counts.values().stream().mapToLong(Long::longValue).sum();
+    }
+  }
+
+  /**
+   * Runs the quadbin clustering of the bbox 0,0,10,10 at relativeResolution 2 in a transaction that is rolled back.
+   * @return The count per quadkey and the calls of xyz_postgis_selectivity
+   */
+  static Quadbin quadbin(String table, String countMode) throws Exception {
     GetFeaturesByBBoxEvent event = new GetFeaturesByBBoxEvent();
     event.setSpace(table);
     event.setParams(Map.of(TABLE_NAME, table));
     event.setConnectorParams(defaultTestConnectorParams);
     event.setBbox(new BBox(0, 0, 10, 10));
+    event.setClusteringType("quadbin");
+    event.setClusteringParams(Map.of("countmode", countMode, "relativeResolution", 2));
+    GetFeaturesByBBoxClustered<GetFeaturesByBBoxEvent, ?> runner = new GetFeaturesByBBoxClustered<>(event);
+    runner.setDataSourceProvider(LAMBDA.dataSourceProvider);
+    SQLQuery query = runner.buildQuadbinClusteringQuery(event).substitute();
+    assertEquals(List.of(), query.parameters());
+    try (Connection connection = LAMBDA.dataSourceProvider.getWriter().getConnection();
+        Statement statement = connection.createStatement()) {
+      connection.setAutoCommit(false);
+      try {
+        statement.execute("SET LOCAL track_functions = 'all'");
+        String calls = "SELECT COALESCE(sum(calls), 0) FROM pg_stat_xact_user_functions WHERE funcname = 'xyz_postgis_selectivity'";
+        long callsBefore = queryLong(statement, calls);
+        Map<String, Long> counts = new HashMap<>();
+        try (ResultSet result = statement.executeQuery("SELECT jsondata->'properties'->>'qk', "
+            + "(jsondata->'properties'->>'count')::BIGINT FROM (" + query.text() + ") q")) {
+          while (result.next())
+            counts.put(result.getString(1), result.getLong(2));
+        }
+        return new Quadbin(counts, queryLong(statement, calls) - callsBefore);
+      }
+      finally {
+        connection.rollback();
+        connection.setAutoCommit(true);
+      }
+    }
+  }
+
+  static SamplingStrengthEstimation samplingStrengthEstimation(String table) throws Exception {
+    return samplingStrengthEstimation(table, new BBox(0, 0, 10, 10));
+  }
+
+  static SamplingStrengthEstimation samplingStrengthEstimation(String table, BBox bbox) throws Exception {
+    GetFeaturesByBBoxEvent event = new GetFeaturesByBBoxEvent();
+    event.setSpace(table);
+    event.setParams(Map.of(TABLE_NAME, table));
+    event.setConnectorParams(defaultTestConnectorParams);
+    event.setBbox(bbox);
     GetSamplingStrengthEstimation<GetFeaturesByBBoxEvent> query = new GetSamplingStrengthEstimation<>(event);
     query.setDataSourceProvider(LAMBDA.dataSourceProvider);
     return query.run();
@@ -482,6 +576,29 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
     }
   }
 
+  /**
+   * Runs the full statistics of the table in a transaction that is rolled back.
+   * @return The rows they read from the leaves of the head, as counted by the table statistics of the backend. These include the
+   *     counts of earlier transactions that were not yet reported, so the difference is taken within the transaction.
+   */
+  static long sampledRows(String table) throws SQLException {
+    try (Connection connection = LAMBDA.dataSourceProvider.getWriter().getConnection();
+        Statement statement = connection.createStatement()) {
+      connection.setAutoCommit(false);
+      try {
+        String rowsRead = "SELECT COALESCE(sum(s.seq_tup_read), 0) FROM xyz_tree_leaves(" + regclass(head(table)) + ") l "
+            + "JOIN pg_stat_xact_user_tables s ON s.relid = l";
+        long rowsReadBefore = queryLong(statement, rowsRead);
+        statement.execute("SELECT * FROM xyz_statistic_space('" + SCHEMA + "', '" + table + "', false, '{}')");
+        return queryLong(statement, rowsRead) - rowsReadBefore;
+      }
+      finally {
+        connection.rollback();
+        connection.setAutoCommit(true);
+      }
+    }
+  }
+
   static List<String> queryStrings(String sql) throws SQLException {
     try (Connection connection = LAMBDA.dataSourceProvider.getWriter().getConnection();
         Statement statement = connection.createStatement(); ResultSet result = statement.executeQuery(sql)) {
@@ -500,5 +617,12 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
 
   static long queryLong(String sql) throws SQLException {
     return Long.parseLong(queryString(sql));
+  }
+
+  static long queryLong(Statement statement, String sql) throws SQLException {
+    try (ResultSet result = statement.executeQuery(sql)) {
+      result.next();
+      return result.getLong(1);
+    }
   }
 }
