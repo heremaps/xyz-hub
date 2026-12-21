@@ -47,6 +47,9 @@ import com.here.xyz.models.geojson.implementation.Feature;
 import com.here.xyz.models.geojson.implementation.FeatureCollection;
 import com.here.xyz.models.geojson.implementation.LineString;
 import com.here.xyz.models.geojson.implementation.Point;
+import io.restassured.RestAssured;
+import io.restassured.config.EncoderConfig;
+import io.restassured.http.ContentType;
 import io.restassured.response.ValidatableResponse;
 import io.restassured.specification.RequestSpecification;
 import java.util.Map;
@@ -626,6 +629,9 @@ public class UpdateFeatureApiIT extends TestSpaceWithFeature {
 
   private ValidatableResponse modificationList(AuthProfile profile, String... modifications) {
     return given()
+        //REST Assured doesn't know how to encode the vendor content type of a FeatureModificationList otherwise
+        .config(RestAssured.config().encoderConfig(EncoderConfig.encoderConfig()
+            .encodeContentTypeAs(APPLICATION_VND_HERE_FEATURE_MODIFICATION_LIST, ContentType.JSON)))
         .accept(APPLICATION_GEO_JSON)
         .contentType(APPLICATION_VND_HERE_FEATURE_MODIFICATION_LIST)
         .headers(getAuthHeaders(profile))
