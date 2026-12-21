@@ -31,6 +31,7 @@ import com.here.xyz.jobs.steps.CompilationStepGraph;
 import com.here.xyz.jobs.steps.Config;
 import com.here.xyz.jobs.steps.JobCompiler.CompilationError;
 import com.here.xyz.jobs.steps.impl.transport.ExportSpaceToFiles;
+import com.here.xyz.models.hub.Ref;
 import com.here.xyz.responses.StatisticsResponse;
 import com.here.xyz.util.geo.GeoTools;
 import com.here.xyz.util.geo.GeometryValidator;
@@ -54,13 +55,23 @@ public class ExportToFiles implements JobCompilationInterceptor {
 
   @Override
   public CompilationStepGraph compile(Job job) {
+    Space source = (Space) job.getSource();
     return (CompilationStepGraph) new CompilationStepGraph()
-        .addExecution(compile((Space) job.getSource()));
+        .addExecution(compile(source, job.getSubmittedVersionRef(source.getKey(), source.getVersionRef())));
   }
 
   public static ExportSpaceToFiles compile(Space source) {
+    return compile(source, source.getVersionRef());
+  }
+
+  /**
+   * @param source The space to export, with the version ref to read
+   * @param providedVersionRef The version ref as the user submitted it, e.g., HEAD for a job whose version ref was pinned to a number
+   * @return The export step
+   */
+  public static ExportSpaceToFiles compile(Space source, Ref providedVersionRef) {
     return new ExportSpaceToFiles()
-        .withProvidedVersionRef(source.getVersionRef())
+        .withProvidedVersionRef(providedVersionRef)
         .withSpaceId(source.getId())
         .withSpatialFilter(source.getFilters() != null ? source.getFilters().getSpatialFilter() : null)
         .withPropertyFilter(source.getFilters() != null ? source.getFilters().getPropertyFilter() : null)

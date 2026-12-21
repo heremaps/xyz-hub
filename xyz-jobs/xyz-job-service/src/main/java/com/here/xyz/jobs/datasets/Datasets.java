@@ -97,6 +97,20 @@ public class Datasets extends DatasetDescription {
         .mapEmpty();
   }
 
+  /**
+   * Pins the contained datasets one after another, so that the record is filled sequentially.
+   */
+  @Override
+  public Future<Void> pin(PinRecord pinRecord) {
+    Future<Void> pinned = Future.succeededFuture();
+    if (getDatasets() == null)
+      return pinned;
+    for (DatasetDescription dataset : getDatasets().values())
+      if (dataset != null)
+        pinned = pinned.compose(v -> dataset.pin(pinRecord));
+    return pinned;
+  }
+
   public List<Entry<String, DatasetDescription>> getDatasetsByType(Class<? extends DatasetDescription> clazz) {
     return datasets.entrySet().stream()
             .filter(entry -> entry.getValue().getClass().isAssignableFrom(clazz))
