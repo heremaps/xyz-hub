@@ -223,6 +223,14 @@ public class HashedHeadIT extends SQLITBase {
   }
 
   @Test
+  public void treeSampleRows() throws Exception {
+    String sampleRows = "SELECT xyz_tree_sample_rows(%s, 1000)";
+    assertEquals((long) Math.ceil(1000d / HASHED_HEAD_LEAF_COUNT), queryLong(sampleRows.formatted(regclass(head(HASHED)))));
+    assertEquals(1000, queryLong(sampleRows.formatted(regclass(head(SINGLE)))));
+    assertEquals(1000, queryLong(sampleRows.formatted(regclass(PLAIN))));
+  }
+
+  @Test
   public void hashLeaves() throws Exception {
     String hashLeaves = "SELECT h.modulus || ':' || h.remainder || ':' || c.relname FROM xyz_hash_leaves(%s) h "
         + "JOIN pg_class c ON c.oid = h.leaf";
@@ -252,6 +260,8 @@ public class HashedHeadIT extends SQLITBase {
     assertNull(queryString("SELECT xyz_tree_reltuples(" + missing + ")::TEXT"));
     assertNull(queryString("SELECT xyz_tree_total_relation_size(NULL)::TEXT"));
     assertNull(queryString("SELECT xyz_tree_reltuples(NULL)::TEXT"));
+    assertNull(queryString("SELECT xyz_tree_sample_rows(" + missing + ", 1000)::TEXT"));
+    assertNull(queryString("SELECT xyz_tree_sample_rows(NULL, 1000)::TEXT"));
     assertEquals(0, queryLong("SELECT count(*) FROM xyz_tree_leaves(NULL)"));
     assertEquals(0, queryLong("SELECT count(*) FROM xyz_hash_leaves(NULL)"));
     assertEquals(0, queryLong("SELECT count(*) FROM xyz_history_partitions(NULL)"));

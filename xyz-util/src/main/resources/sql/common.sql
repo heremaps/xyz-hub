@@ -311,6 +311,19 @@ LANGUAGE sql STABLE STRICT
 PARALLEL SAFE;
 
 /**
+ * Returns the n of TABLESAMPLE SYSTEM_ROWS(n) for a sample of about sample_rows rows of a table in total.
+ * SYSTEM_ROWS(n) returns up to n rows from each leaf of a partitioned table, so this is sample_rows divided by the number of
+ * leaves, rounded up. For a table which is neither partitioned nor a partition, or a partition without partitions of its own,
+ * it is sample_rows.
+ */
+CREATE OR REPLACE FUNCTION xyz_tree_sample_rows(rel REGCLASS, sample_rows INTEGER) RETURNS INTEGER AS
+$BODY$
+    SELECT ceil(sample_rows::NUMERIC / GREATEST(count(*), 1))::INTEGER FROM xyz_tree_leaves(rel);
+$BODY$
+LANGUAGE sql STABLE STRICT
+PARALLEL SAFE;
+
+/**
  * Lists the hash partitions of a hash-partitioned table (e.g. a hash-partitioned head), ordered by remainder.
  * Returns no row for any other table. Works on a detached head as well.
  */

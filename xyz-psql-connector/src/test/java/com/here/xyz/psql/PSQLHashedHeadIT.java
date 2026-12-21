@@ -230,6 +230,15 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
   }
 
   @Test
+  public void fullStatisticsOfAHashedHeadSampleAboutAsManyRowsAsOfASingleHead() throws Exception {
+    long single = sampledRows(SINGLE), hashed = sampledRows(HASHED);
+    String message = "rows read from the head: single " + single + ", hashed " + hashed;
+    //The samples of the geometry types, the properties and the tags take 1,000 rows each from the single head
+    assertTrue(single >= 3000, message);
+    assertTrue(hashed <= 1.1 * single, message);
+  }
+
+  @Test
   public void searchOnANonIndexedPropertyIsRejectedAbove10000Rows() throws Exception {
     for (String table : List.of(SINGLE, HASHED)) {
       XyzResponse response = searchNonIndexedProperty(table);
@@ -425,6 +434,29 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
     }
   }
 
+  /**
+   * Runs the full statistics of the table in a transaction that is rolled back.
+   * @return The rows they read from the leaves of the head, as counted by the table statistics of the backend. These include the
+   *     counts of earlier transactions that were not yet reported, so the difference is taken within the transaction.
+   */
+  static long sampledRows(String table) throws SQLException {
+    try (Connection connection = LAMBDA.dataSourceProvider.getWriter().getConnection();
+        Statement statement = connection.createStatement()) {
+      connection.setAutoCommit(false);
+      try {
+        String rowsRead = "SELECT COALESCE(sum(s.seq_tup_read), 0) FROM xyz_tree_leaves(" + regclass(head(table)) + ") l "
+            + "JOIN pg_stat_xact_user_tables s ON s.relid = l";
+        long rowsReadBefore = queryLong(statement, rowsRead);
+        statement.execute("SELECT * FROM xyz_statistic_space('" + SCHEMA + "', '" + table + "', false, '{}')");
+        return queryLong(statement, rowsRead) - rowsReadBefore;
+      }
+      finally {
+        connection.rollback();
+        connection.setAutoCommit(true);
+      }
+    }
+  }
+
   static List<String> queryStrings(String sql) throws SQLException {
     try (Connection connection = LAMBDA.dataSourceProvider.getWriter().getConnection();
         Statement statement = connection.createStatement(); ResultSet result = statement.executeQuery(sql)) {
@@ -443,5 +475,12 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
 
   static long queryLong(String sql) throws SQLException {
     return Long.parseLong(queryString(sql));
+  }
+
+  static long queryLong(Statement statement, String sql) throws SQLException {
+    try (ResultSet result = statement.executeQuery(sql)) {
+      result.next();
+      return result.getLong(1);
+    }
   }
 }
