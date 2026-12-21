@@ -19,6 +19,7 @@
 
 package com.here.xyz.hub.rest;
 
+import static com.here.xyz.util.service.BaseHttpServerVerticle.HeaderValues.APPLICATION_GEO_JSON;
 import static com.here.xyz.util.service.BaseHttpServerVerticle.HeaderValues.APPLICATION_JSON;
 import static io.netty.handler.codec.http.HttpResponseStatus.BAD_REQUEST;
 import static io.netty.handler.codec.http.HttpResponseStatus.FORBIDDEN;
@@ -229,11 +230,11 @@ public class CreateExtensionSpaceIT extends TestSpaceWithFeature {
 
     //A write in the default context loads the features of the extended space too
     given()
-        .contentType(APPLICATION_JSON)
+        .contentType(APPLICATION_GEO_JSON)
         .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2))
-        .body("{\"type\":\"Feature\",\"properties\":{\"patched\":true}}")
+        .body("{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"id\":\"F1\",\"properties\":{}}]}")
         .when()
-        .patch("/spaces/" + EXTENDS_SPACE_ID + "/features/F1")
+        .post("/spaces/" + EXTENDS_SPACE_ID + "/features")
         .then()
         .statusCode(FORBIDDEN.code());
 
