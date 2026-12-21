@@ -21,6 +21,7 @@ package com.here.xyz.hub.rest;
 
 import static com.here.xyz.util.service.BaseHttpServerVerticle.HeaderValues.APPLICATION_JSON;
 import static io.netty.handler.codec.http.HttpResponseStatus.BAD_REQUEST;
+import static io.netty.handler.codec.http.HttpResponseStatus.FORBIDDEN;
 import static io.netty.handler.codec.http.HttpResponseStatus.OK;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.equalTo;
@@ -167,8 +168,10 @@ public class CreateExtensionSpaceIT extends TestSpaceWithFeature {
         .statusCode(BAD_REQUEST.code());
   }
 
-  //@Test // should fail
+  @Test // should fail
   public void createSpaceNotAuthorizedExtension() {
+    cleanUpIds.add(EXTENDING_SPACE_ID);
+    //ACCESS_OWNER_2 may read only the features of owner 2, the extensible space belongs to owner 1
     given()
         .contentType(APPLICATION_JSON)
         .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2))
@@ -176,7 +179,63 @@ public class CreateExtensionSpaceIT extends TestSpaceWithFeature {
         .when()
         .post("/spaces")
         .then()
-        .statusCode(BAD_REQUEST.code());
+        .statusCode(FORBIDDEN.code());
+  }
+
+  @Test // should fail
+  public void addNotAuthorizedExtension() {
+    createSpaceOfOwner2(NO_EXTENSION_SPACE_ID, null);
+
+    given()
+        .contentType(APPLICATION_JSON)
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2))
+        .body("{\"extends\":{\"spaceId\":\"" + EXTENSIBLE_SPACE_ID + "\"}}")
+        .when()
+        .patch("/spaces/" + NO_EXTENSION_SPACE_ID)
+        .then()
+        .statusCode(FORBIDDEN.code());
+  }
+
+  @Test // should pass
+  public void readCompositeSpaceOnlyWithReadRightsOnTheExtendedSpace() {
+    //ACCESS_OWNER_2_ALL may read every space, so it can create a composite space of owner 2 extending a space of owner 1
+    createSpaceOfOwner2(EXTENDS_SPACE_ID, "{\"spaceId\":\"" + EXTENSIBLE_SPACE_ID + "\"}");
+
+    //ACCESS_OWNER_2 may read only the features of owner 2: the composite space, but not the space it extends
+    given()
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2))
+        .when()
+        .get("/spaces/" + EXTENDS_SPACE_ID + "/iterate")
+        .then()
+        .statusCode(FORBIDDEN.code());
+
+    //The extension alone holds only features of owner 2
+    given()
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2))
+        .when()
+        .get("/spaces/" + EXTENDS_SPACE_ID + "/iterate?context=EXTENSION")
+        .then()
+        .statusCode(OK.code());
+
+    given()
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2_ALL))
+        .when()
+        .get("/spaces/" + EXTENDS_SPACE_ID + "/iterate")
+        .then()
+        .statusCode(OK.code());
+  }
+
+  private void createSpaceOfOwner2(String spaceId, String extension) {
+    cleanUpIds.add(spaceId);
+    given()
+        .contentType(APPLICATION_JSON)
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2_ALL))
+        .body("{\"id\":\"" + spaceId + "\",\"title\":\"" + spaceId + "\","
+            + (extension == null ? "\"storage\":{\"id\":\"psql\"}" : "\"extends\":" + extension) + "}")
+        .when()
+        .post("/spaces")
+        .then()
+        .statusCode(OK.code());
   }
 
   @Test // should fail

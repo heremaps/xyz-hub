@@ -24,6 +24,8 @@ import static com.here.xyz.hub.auth.XyzHubActionMatrix.UPDATE_FEATURES;
 import static com.here.xyz.util.service.BaseHttpServerVerticle.getJWT;
 import static io.netty.handler.codec.http.HttpResponseStatus.FORBIDDEN;
 
+import com.here.xyz.events.ContextAwareEvent;
+import com.here.xyz.events.ContextAwareEvent.SpaceContext;
 import com.here.xyz.events.GetFeaturesByBBoxEvent;
 import com.here.xyz.events.GetFeaturesByGeometryEvent;
 import com.here.xyz.hub.connectors.models.Space;
@@ -98,6 +100,9 @@ public class FeatureAuthorization extends Authorization {
         requestRights.readFeatures(XyzHubAttributeMap.forValues( ((GeometryQuery)task).refSpace.getOwner(), ((GeometryQuery)task).refSpaceId , ((GeometryQuery)task).refSpace.getPackages()));
     }
 
+    if (readsExtendedSpaces(task))
+      requireReadingExtendedSpaces(requestRights, task.extendedSpaces);
+
 
     evaluateRights(requestRights, getXyzHubMatrix(task.getJwt()), task, callback);
   }
@@ -113,8 +118,22 @@ public class FeatureAuthorization extends Authorization {
 
     final ActionMatrix tokenRights = getXyzHubMatrix(getJWT(task.context));
     final XyzHubActionMatrix requestRights = conditionalOpRights(task.space, task.modifyOp, FeatureApi.eraseContent(task.context));
+    //The features a write loads in the DEFAULT context (and returns, e.g. a patched feature) can come from the extended spaces
+    if (readsExtendedSpaces(task))
+      requireReadingExtendedSpaces(requestRights, task.extendedSpaces);
 
     evaluateRights(requestRights, tokenRights, task, callback);
+  }
+
+  /**
+   * Whether the task reads features of the spaces its space extends: in any context but EXTENSION, which only reads the features of
+   * the composite space itself. With context SUPER, the task's space already is the extended space (see
+   * FeatureTaskHandler#switchToSuperSpace), and the extended spaces are the ones that space extends.
+   */
+  static boolean readsExtendedSpaces(FeatureTask<?, ?> task) {
+    if (task.extendedSpaces == null || task.extendedSpaces.isEmpty())
+      return false;
+    return !(task.getEvent() instanceof ContextAwareEvent<?> event && event.getContext() == SpaceContext.EXTENSION);
   }
 
   /**

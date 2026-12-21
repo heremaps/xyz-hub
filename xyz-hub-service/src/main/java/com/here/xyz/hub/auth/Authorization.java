@@ -24,6 +24,7 @@ import static com.here.xyz.hub.auth.XyzHubAttributeMap.SPACE;
 import static io.netty.handler.codec.http.HttpResponseStatus.FORBIDDEN;
 import static io.netty.handler.codec.http.HttpResponseStatus.UNAUTHORIZED;
 
+import com.here.xyz.hub.connectors.models.Space;
 import com.here.xyz.hub.spi.Modules;
 import com.here.xyz.hub.task.Task;
 import com.here.xyz.hub.task.TaskPipeline.Callback;
@@ -37,6 +38,7 @@ import io.vertx.core.Future;
 import io.vertx.core.json.Json;
 import io.vertx.core.json.jackson.DatabindCodec;
 import io.vertx.ext.web.RoutingContext;
+import java.util.Collection;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.Marker;
@@ -79,6 +81,22 @@ public abstract class Authorization {
     } catch (HttpException e) {
       callback.exception(e);
     }
+  }
+
+  /**
+   * Adds the right to read the features of each of the given extended (base) spaces to the request rights. A composite space
+   * returns the features of the spaces it extends, so reading or extending it reads them. Shared spaces may be read by everyone.
+   *
+   * @param requestRights The rights the request requires
+   * @param extendedSpaces The spaces the composite space extends, may be null
+   */
+  static void requireReadingExtendedSpaces(XyzHubActionMatrix requestRights, Collection<Space> extendedSpaces) {
+    if (extendedSpaces == null)
+      return;
+    extendedSpaces.stream()
+        .filter(extendedSpace -> !extendedSpace.isShared())
+        .forEach(extendedSpace -> requestRights.readFeatures(
+            XyzHubAttributeMap.forValues(extendedSpace.getOwner(), extendedSpace.getId(), extendedSpace.getPackages())));
   }
 
   static String getForbiddenMessage(ActionMatrix requestRights, ActionMatrix tokenRights) {

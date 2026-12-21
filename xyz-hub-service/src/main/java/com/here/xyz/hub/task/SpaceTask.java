@@ -35,6 +35,7 @@ import com.here.xyz.hub.task.TaskPipeline.Callback;
 import com.here.xyz.util.service.BaseHttpServerVerticle;
 import com.here.xyz.util.service.HttpException;
 import io.vertx.ext.web.RoutingContext;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -61,6 +62,10 @@ public abstract class SpaceTask<X extends SpaceTask<?>> extends Task<Event, X> {
    * the base layer.
    */
   Map<String, Boolean> resolvedSearchableProperties;
+  /**
+   * If the space of this task is a composite-space, this field will contain the spaces it extends, the directly extended one first.
+   */
+  public List<Space> resolvedExtendedSpaces = new ArrayList<>();
 
   public SpaceTask(RoutingContext context, ApiResponseType responseType) {
     super(new SpaceEvent(), context, responseType, true);
