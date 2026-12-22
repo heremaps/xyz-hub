@@ -23,21 +23,29 @@ import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Ta
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.TaskStart.Kind.RESEND_COMMITTED_OUTPUT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.here.xyz.XyzSerializable;
+import com.here.xyz.jobs.steps.Config;
 import com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.TaskStart;
 import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.ImportInput;
 import com.here.xyz.jobs.steps.impl.transport.tasks.outputs.ImportOutput;
+import com.here.xyz.jobs.util.S3Client;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.postgresql.util.PSQLException;
 
 /**
  * Interrupts phase 1 of a tasked import ({@code perform_import_from_s3_task}, the import of one S3 file) by a lost progress or by a
@@ -50,6 +58,9 @@ import org.junit.jupiter.params.provider.MethodSource;
  * <p>Needs postgres and localstack (S3), but no step lambda.</p>
  */
 class ImportFromS3TaskReplayIT extends TaskReplayITBase {
+  //A row of the row format: POINT Z (8.5 50.5 0) in hex EWKB, file 1, row 1
+  private static final String ROW = "a1\t{\"id\": \"a1\", \"type\": \"Feature\"}\t"
+      + "01010000a0e6100000000000000000214000000000004049400000000000000000\t16777217";
   private static final List<String> TEMPORARY_TABLE_FILE = List.of(feature("new-1", "inserted", 11),
       feature(null, "inserted without id", 12), feature("upd-1", "updated", 13), deletedFeature("del-1"));
 
@@ -207,6 +218,58 @@ class ImportFromS3TaskReplayIT extends TaskReplayITBase {
     assertEquals(List.of("<random id> at version " + targetVersion, "new-1 at version " + targetVersion,
         "new-2 at version " + targetVersion), rows, "Each feature of the file must have been imported once.");
     assertEquals(1, reports(task).size(), "Only the committed import must have reported its progress.");
+  }
+
+  /**
+   * The row format loads the four columns of final rows with the text format of COPY, {@code \\N} being NULL.
+   */
+  @Test
+  void importsTheFourColumnsOfARowFile() throws Exception {
+    String table = createRowsTable();
+    String key = uploadRowFile(ROW + "\n" + "a2\t{\"id\": \"a2\", \"type\": \"Feature\"}\t\\N\t16777218\n");
+
+    execute(importRowFileStatement(table, key));
+
+    assertEquals(List.of("a1 16777217 POINT Z (8.5 50.5 0)", "a2 16777218 null"), queryStrings("SELECT id || ' ' || i || ' ' "
+        + "|| COALESCE(ST_AsText(geo), 'null') FROM " + qualified(table) + " ORDER BY i"));
+  }
+
+  /**
+   * A row file never changes, so a row which the COPY rejects for its content fails at once with the object key, without the
+   * retries the other formats make for these states.
+   */
+  @ParameterizedTest(name = "{0}")
+  @CsvSource(delimiter = '|', value = {
+      "22P04|a1\t{}\t\\N\t16777217\textra",
+      "22P02|a1\t{}\t\\N\tnot-a-number"})
+  void contentErrorOfTheRowFormatFailsAtOnceWithTheObjectKey(String sqlState, String line) throws Exception {
+    String table = createRowsTable();
+    String key = uploadRowFile(line + "\n");
+
+    SQLException error = assertThrows(SQLException.class, () -> execute(importRowFileStatement(table, key)));
+
+    assertEquals(sqlState, error.getSQLState());
+    String message = ((PSQLException) error).getServerErrorMessage().getMessage();
+    assertTrue(message.startsWith("Import of " + key + " failed: "), message);
+    assertFalse(message.contains("attempts"), "The row file must not have been retried: " + message);
+  }
+
+  private String createRowsTable() throws SQLException {
+    String table = nextName("rows");
+    execute("CREATE TABLE " + qualified(table) + " (id TEXT NOT NULL, jsondata JSONB, geo geometry(GeometryZ, 4326), i BIGINT)");
+    return table;
+  }
+
+  private String uploadRowFile(String content) throws Exception {
+    String s3Key = s3Prefix() + "/" + nextName("rows") + "/rows-00000000001.tsv";
+    usesS3();
+    uploadFileToS3(s3Key, S3ContentType.TEXT_CSV, content.getBytes(UTF_8), false);
+    return s3Key;
+  }
+
+  private String importRowFileStatement(String table, String s3Key) {
+    return "SELECT execute_import_from_s3('" + schema + "', '" + qualified(table) + "'::REGCLASS, 'ROWS_JSONB_V1', '"
+        + Config.instance.JOBS_S3_BUCKET + "', '" + s3Key + "', '" + S3Client.getInstance().region() + "')";
   }
 
   /**

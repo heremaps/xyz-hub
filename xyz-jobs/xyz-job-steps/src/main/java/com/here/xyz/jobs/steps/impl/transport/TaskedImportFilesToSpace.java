@@ -103,9 +103,21 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
     addOutputSets(List.of(new OutputSet(STATISTICS, USER, true), new OutputSet(WRITTEN_COUNTS, SYSTEM, true)));
   }
 
-  //TODO: Work with enriched files which have a custom format. Here we plan to import into empty layers without using Triggers.
+  /**
+   * The format of the input files.
+   * <ul>
+   *   <li>{@link #GEOJSON}: one GeoJSON feature or feature collection per line.</li>
+   *   <li>{@link #FAST_IMPORT_INTO_EMPTY}: CSV rows with all columns of the space table.</li>
+   *   <li>{@link #ROWS_JSONB_V1}: the final rows of an import into an empty layer, as written by the conversion of GeoJSON inputs
+   *   (row format version 1). PostgreSQL COPY text format in UTF-8, one row per line ending with {@code \n}, no header, the
+   *   tab-separated columns {@code id}, {@code jsondata}, {@code geo} (hex EWKB or {@code \N}) and {@code i}. The files are
+   *   uncompressed and are loaded into the head partition of the space table, which provides {@code version}, {@code author} and
+   *   {@code operation} by column defaults. The input set holds the data files {@code rows-<fileNo, 11 digits>.tsv} and the
+   *   manifest {@code _manifest.json} ({@link com.here.xyz.jobs.steps.impl.transport.rows.RowsManifest}).</li>
+   * </ul>
+   */
   public enum Format {
-    GEOJSON, FAST_IMPORT_INTO_EMPTY
+    GEOJSON, FAST_IMPORT_INTO_EMPTY, ROWS_JSONB_V1
   }
 
   @JsonView({Internal.class, Static.class})
@@ -1056,6 +1068,44 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
         && (tableLayout == null || tableLayout == TableLayout.OLD_LAYOUT);
   }
 
+
+  /**
+   * Whether this import qualifies for the row flow, which converts the inputs into final rows and loads them without the trigger.
+   * It reads the same feature count and extension as {@link #useFeatureWriter()}, but does not call it. The full statistics of the
+   * root table are loaded only if all other conditions hold.
+   *
+   * @see #qualifiesForRowFlow(Format, boolean, TableLayout, long)
+   */
+  public boolean qualifiesForRowFlow() throws WebClientException {
+    boolean hasDataOrExtension = loadTargetSpaceFeatureCount() > 0 || space().getExtension() != null;
+    TableLayout tableLayout = ConnectorParameters.fromMap(loadConnector(space()).params).getTableLayout();
+    return qualifiesForRowFlow(format, hasDataOrExtension, tableLayout, 0)
+        && qualifiesForRowFlow(format, hasDataOrExtension, tableLayout, loadRootMaxVersion());
+  }
+
+  /**
+   * @param hasDataOrExtension Whether the target has features in its head or is a composite layer
+   * @param rootMaxVersion The highest version over the whole root table, including the history; 0 if it holds no row
+   * @return true exactly for a GeoJSON import into a layer of the old table layout (or none) whose root table holds no row and which
+   *  is no composite layer. A layer whose root holds rows while its head is empty does not qualify.
+   */
+  static boolean qualifiesForRowFlow(Format format, boolean hasDataOrExtension, TableLayout tableLayout, long rootMaxVersion) {
+    return format == GEOJSON
+        && !hasDataOrExtension
+        && (tableLayout == null || tableLayout == TableLayout.OLD_LAYOUT)
+        && rootMaxVersion <= 0;
+  }
+
+  /**
+   * @return The highest version over the whole root table, including the history, from the full statistics (the fast statistics
+   *  read only the head); 0 if the root holds no row, as versions start at 1. An unknown version is returned as
+   *  {@link Long#MAX_VALUE}, which does not qualify for the row flow.
+   */
+  private long loadRootMaxVersion() throws WebClientException {
+    StatisticsResponse statistics = loadSpaceStatistics(getSpaceId(), EXTENSION, false);
+    return statistics.getMaxVersion() != null && statistics.getMaxVersion().getValue() != null
+        ? statistics.getMaxVersion().getValue() : Long.MAX_VALUE;
+  }
 
   static boolean isDefaultUpdateStrategy(UpdateStrategy updateStrategy) {
     return updateStrategy != null
