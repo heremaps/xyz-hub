@@ -31,7 +31,13 @@ import static com.here.xyz.jobs.steps.impl.SpaceBasedStep.LogPhase.STEP_EXECUTE;
 import static com.here.xyz.jobs.steps.impl.SpaceBasedStep.LogPhase.STEP_ON_ASYNC_SUCCESS;
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format.FAST_IMPORT_INTO_EMPTY;
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format.GEOJSON;
+import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format.ROWS_JSONB_V1;
+import static com.here.xyz.jobs.steps.impl.transport.tools.HashedHeadSettings.checkLeafMaintenanceWorkMem;
+import static com.here.xyz.jobs.steps.impl.transport.tools.HashedHeadSettings.isValidLeafMaintenanceWorkMem;
+import static com.here.xyz.jobs.steps.impl.transport.tools.HashedHeadSettings.leafMaintenanceWorkMem;
 import static com.here.xyz.util.db.pg.LazySpaceTables.Profile.FULL;
+import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HASHED_HEAD_LEAF_COUNT;
+import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HEAD_TABLE_SUFFIX;
 import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HISTORY_PARTITION_LOCK_TIMEOUT;
 import static com.here.xyz.util.web.XyzWebClient.WebClientException;
 
@@ -49,7 +55,10 @@ import com.here.xyz.jobs.steps.impl.tools.ResourceAndTimeCalculator;
 import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.ImportInput;
 import com.here.xyz.jobs.steps.impl.transport.tasks.outputs.ImportOutput;
 import com.here.xyz.jobs.steps.impl.transport.tasks.outputs.ImportOutput.WrittenFeatures;
+import com.here.xyz.jobs.steps.impl.transport.rows.RowsManifest;
+import com.here.xyz.jobs.steps.impl.transport.rows.RowsManifest.RowsFile;
 import com.here.xyz.jobs.steps.impl.transport.tools.ImportFilesQuickValidator;
+import com.here.xyz.jobs.steps.impl.transport.tools.ImportFilesQuickValidator.RowsFileHead;
 import com.here.xyz.jobs.steps.impl.transport.tools.ImportQueryBuilder;
 import com.here.xyz.jobs.steps.inputs.Input;
 import com.here.xyz.jobs.steps.inputs.InputFromOutput;
@@ -66,17 +75,23 @@ import com.here.xyz.responses.StatisticsResponse;
 import com.here.xyz.util.db.ConnectorParameters;
 import com.here.xyz.util.db.ConnectorParameters.TableLayout;
 import com.here.xyz.util.db.SQLQuery;
+import com.here.xyz.util.db.pg.SQLError;
 import com.here.xyz.util.db.pg.XyzSpaceTableHelper;
 import com.here.xyz.util.service.BaseHttpServerVerticle.ValidationException;
 import com.here.xyz.util.service.Core;
 import java.io.IOException;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.DoubleSupplier;
+import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 
 /**
  * This step imports a set of user provided inputs and imports their data into a specified space. This step produces exactly one output of
@@ -96,6 +111,13 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
    * the users.
    */
   public static final String WRITTEN_COUNTS = "writtenCounts";
+  /**
+   * The SQL states of a COPY of a row file that the content of the file causes ({@code execute_import_from_s3()} raises them at
+   * once for the row format). The file never changes, so a retry fails the same way: the failure is not retryable.
+   */
+  static final Set<String> ROWS_CONTENT_ERROR_STATES = Set.of("22P04", "22P02", "22003", "22023", "22021", "23502");
+  //The version of the row format this import reads
+  static final int ROWS_FORMAT_VERSION = 1;
 
   {
     //Use 25 Threads as default for import tasks
@@ -182,6 +204,9 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
 
   @JsonIgnore
   private boolean writerCapacityReachedLogged;
+  //The manifest of the row files, loaded by prepareExecution() for createTaskItems() of the same invocation
+  @JsonIgnore
+  private RowsManifest rowsManifest;
 
   //Compilers can decide max allowed import size. Set default to 200G for normal use-case
   @JsonIgnore
@@ -514,6 +539,10 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
 
   @Override
   protected void prepareExecution(boolean resume) throws SQLException, TooManyResourcesClaimed, WebClientException {
+    if (format == ROWS_JSONB_V1) {
+      prepareRowsExecution(resume);
+      return;
+    }
     decideWriterCapacityRequest();
     if (!resume) {
       //Fresh execution => retrieve a new version
@@ -557,6 +586,197 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
     clearLazyTableFlag(space());
   }
 
+  /**
+   * The preparation of an import of row files ({@link Format#ROWS_JSONB_V1}). A fresh start checks the manifest and the first line of
+   * the first file before it requests the raised writer capacity, so that a broken input fails before a raise is recorded. A resume
+   * requests it first: the files cannot have changed, and the resumed load needs it. A transient error is retryable, because the
+   * rows that are loaded already stay in the detached head.
+   */
+  private void prepareRowsExecution(boolean resume) throws SQLException, TooManyResourcesClaimed, WebClientException {
+    checkRowsImportSettings();
+    try {
+      if (!resume) {
+        rowsManifest = loadAndValidateManifest(true);
+        decideWriterCapacityRequest();
+        targetVersion = loadVersionOfFreshRowsRun();
+      }
+      else {
+        decideWriterCapacityRequest();
+        rowsManifest = loadAndValidateManifest(false);
+        long persistedVersion = loadTargetVersionFromTaskInput();
+        //Without task items (no rows), no version was persisted
+        targetVersion = persistedVersion >= 0 ? persistedVersion : loadVersionOfFreshRowsRun();
+      }
+      clearLazyTableFlag(space());
+    }
+    catch (Exception e) {
+      StepException transientFailure = toRetryableIfTransient("Unable to prepare the import of the row files into space "
+          + getSpaceId(), e);
+      if (transientFailure != null)
+        throw transientFailure;
+      throw e;
+    }
+  }
+
+  /**
+   * Fails before the load if the setting of the later leaf index builds is invalid. Without a detached head no row was loaded, so the
+   * failure is not retryable; a detached head may hold rows of an earlier attempt, then it is retryable and the head is kept.
+   */
+  void checkRowsImportSettings() throws WebClientException, SQLException, TooManyResourcesClaimed {
+    String value = leafMaintenanceWorkMem();
+    if (isValidLeafMaintenanceWorkMem(value))
+      return;
+    checkLeafMaintenanceWorkMem(value, isDetachedHashedHead(loadHeadLayout()));
+  }
+
+  /**
+   * A fresh run after an earlier attempt reuses the version of the detached head that attempt prepared, which its rows carry as the
+   * column default. Otherwise, the version is taken as for the other formats.
+   */
+  private long loadVersionOfFreshRowsRun() throws SQLException, TooManyResourcesClaimed, WebClientException {
+    if (isDetachedHashedHead(loadHeadLayout())) {
+      String versionDefault = runReadQuerySync(ImportQueryBuilder.buildLoadImportVersionDefaultQuery(getSchema(db()),
+          getRootTableName(space()) + HEAD_TABLE_SUFFIX), db(), 0, rs -> rs.next() ? rs.getString(1) : null);
+      if (versionDefault != null) {
+        long version = parseVersionDefault(versionDefault);
+        infoLog(STEP_EXECUTE, "Reusing the version " + version + " of the detached head of an earlier attempt.");
+        return version;
+      }
+    }
+    return getOrIncreaseVersionSequence();
+  }
+
+  /**
+   * @param versionDefault The text of the default of the column version, e.g. {@code 5} or {@code '5'::bigint}
+   */
+  static long parseVersionDefault(String versionDefault) {
+    String text = versionDefault.trim();
+    if (text.endsWith("::bigint"))
+      text = text.substring(0, text.length() - "::bigint".length());
+    if (text.length() > 1 && text.startsWith("'") && text.endsWith("'"))
+      text = text.substring(1, text.length() - 1);
+    try {
+      return Long.parseLong(text);
+    }
+    catch (NumberFormatException e) {
+      throw new StepException("Unexpected default of the column version of the detached head: " + versionDefault).withRetryable(false);
+    }
+  }
+
+  /**
+   * Loads and checks the manifest of the row files against the listing of the input set and, if requested, the first line of the
+   * first file. A broken input is a content error, which is not retryable; a failed read is retryable.
+   */
+  RowsManifest loadAndValidateManifest(boolean checkFirstLine) {
+    List<Input> inputs;
+    try {
+      inputs = loadRowsInputs();
+    }
+    catch (SdkException e) {
+      throw retryableStepFailure("Unable to list the row files", e);
+    }
+    Input manifestInput = inputs.stream()
+        .filter(input -> input.getS3Key().endsWith("/" + RowsManifest.MANIFEST_NAME))
+        .findFirst()
+        .orElseThrow(() -> rowsContentError("The manifest " + RowsManifest.MANIFEST_NAME + " of the row files is missing."));
+    String manifestKey = manifestInput.getS3Key();
+    String prefix = manifestKey.substring(0, manifestKey.length() - RowsManifest.MANIFEST_NAME.length());
+    byte[] content;
+    try {
+      content = loadManifestContent(manifestInput.getS3Bucket(), manifestKey);
+    }
+    catch (NoSuchKeyException e) {
+      throw rowsContentError("The manifest " + manifestKey + " was listed, but does not exist.");
+    }
+    catch (IOException | SdkException e) {
+      throw retryableStepFailure("Unable to read the manifest " + manifestKey, e);
+    }
+    Map<String, Long> objectSizes = new HashMap<>();
+    for (Input input : inputs)
+      if (input.getS3Key().startsWith(prefix))
+        objectSizes.put(input.getS3Key().substring(prefix.length()), input.getByteSize());
+    RowsManifest manifest;
+    List<String> messages;
+    try {
+      manifest = RowsManifest.parse(content);
+      messages = manifest.validate(objectSizes, retainMetadata, ROWS_FORMAT_VERSION);
+    }
+    catch (RuntimeException e) {
+      throw rowsContentError("The manifest " + manifestKey + " is invalid: " + e.getMessage());
+    }
+    if (!messages.isEmpty())
+      throw rowsContentError("The manifest " + manifestKey + " is invalid: " + String.join(" ", messages));
+    if (checkFirstLine && !manifest.files().isEmpty()) {
+      RowsFile first = manifest.files().stream().min(Comparator.comparing(RowsFile::fileNo)).get();
+      Input firstInput = inputs.stream()
+          .filter(input -> input.getS3Key().equals(prefix + first.name()))
+          .findFirst()
+          .orElseThrow(() -> rowsContentError("The row file " + prefix + first.name() + " of the manifest is missing."));
+      RowsFileHead head;
+      try {
+        head = readFirstRowsLine((S3DataFile) firstInput);
+      }
+      catch (IOException | SdkException e) {
+        throw retryableStepFailure("Unable to read the row file " + firstInput.getS3Key(), e);
+      }
+      List<String> lineMessages = ImportFilesQuickValidator.checkRowsFileHead(firstInput.getS3Key(), head);
+      if (!lineMessages.isEmpty())
+        throw rowsContentError(String.join(" ", lineMessages));
+    }
+    return manifest;
+  }
+
+  private StepException rowsContentError(String message) {
+    errorLog(STEP_EXECUTE, null, message);
+    return new StepException(message).withRetryable(false);
+  }
+
+  protected List<Input> loadRowsInputs() {
+    return loadInputs(UploadUrl.class);
+  }
+
+  protected byte[] loadManifestContent(String bucket, String key) throws IOException {
+    return S3Client.getInstance(bucket).loadObjectContent(key);
+  }
+
+  protected RowsFileHead readFirstRowsLine(S3DataFile file) throws IOException {
+    return ImportFilesQuickValidator.readRowsFileHead(file);
+  }
+
+  /**
+   * Replaces the empty head of the space table by a detached head with {@link XyzSpaceTableHelper#HASHED_HEAD_LEAF_COUNT} leaves and
+   * sets the defaults of the columns the row files do not contain, in one transaction. Both are idempotent, so a resume runs them
+   * again. A space table with rows fails not retryable.
+   */
+  private void prepareDetachedHashedHead() throws SQLException, TooManyResourcesClaimed, WebClientException {
+    try {
+      String schema = getSchema(db());
+      String rootTable = getRootTableName(space());
+      infoLog(STEP_EXECUTE, "ensureDbResources - Import of row files: preparing the detached head with " + HASHED_HEAD_LEAF_COUNT
+          + " leaves and version " + targetVersion + ".");
+      runBatchWriteQuerySync(SQLQuery.batchOf(
+          XyzSpaceTableHelper.buildPrepareDetachedHashedHeadQuery(schema, rootTable, HASHED_HEAD_LEAF_COUNT),
+          ImportQueryBuilder.buildSetImportColumnDefaultsQuery(schema, rootTable + HEAD_TABLE_SUFFIX, targetVersion, space().getOwner())
+      ), db(), 0);
+    }
+    catch (Exception e) {
+      if (e instanceof SQLException sqlException && hasSqlState(sqlException, SQLError.IMPORT_TARGET_NOT_EMPTY.errorCode))
+        throw new StepException("The target layer " + getSpaceId() + " is not empty, the import of the row files cannot load it.", e)
+            .withRetryable(false);
+      StepException transientFailure = toRetryableIfTransient("Unable to prepare the detached head of space " + getSpaceId(), e);
+      if (transientFailure != null)
+        throw transientFailure;
+      throw e;
+    }
+  }
+
+  private static boolean hasSqlState(SQLException e, String sqlState) {
+    for (SQLException current = e; current != null; current = current.getNextException())
+      if (sqlState.equals(current.getSQLState()))
+        return true;
+    return e.getCause() instanceof SQLException cause && cause != e && hasSqlState(cause, sqlState);
+  }
+
   @Override
   protected void ensureDbResources() throws SQLException, TooManyResourcesClaimed, WebClientException {
     if (targetVersion < 0)
@@ -574,7 +794,10 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
       //finalCleanUp() removes the cache, so that the writes after the import get values of i in their insert order again.
       runWriteQuerySync(buildSetISequenceCacheQuery(EMPTY_LAYER_IMPORT_I_SEQUENCE_CACHE), db(), 0);
 
-      if (!format.equals(FAST_IMPORT_INTO_EMPTY)) {
+      if (format == ROWS_JSONB_V1)
+        //The row files hold final rows, which the COPY loads into the detached hash-partitioned head without a trigger
+        prepareDetachedHashedHead();
+      else if (!format.equals(FAST_IMPORT_INTO_EMPTY)) {
         //Import into an empty, non-composite, layer - the targetVersion gets persisted in the trigger.
         //NOTE: The trigger is (re)created on every resume as well, because it might have been dropped in between,
         //e.g., together with the outdated script version its trigger function belongs to.
@@ -630,6 +853,9 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
     if (isUserInputsExpected() && inputs.isEmpty()) {
       throw new StepException("No valid inputs of type 'UploadUrl' found.");
     }
+    if (format == ROWS_JSONB_V1)
+      return createRowsTaskItems((List<Input>) inputs);
+
     List<ImportInput> taskItems = new ArrayList<>();
     for (Input input : (List<Input>) inputs) {
       if (input instanceof S3DataFile) {
@@ -640,6 +866,61 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
       }
     }
     return taskItems;
+  }
+
+  /**
+   * One task per row file, which carries the rows of the file from the manifest for the check after the load. The manifest is no task.
+   */
+  private List<ImportInput> createRowsTaskItems(List<Input> inputs) {
+    if (rowsManifest == null)
+      throw new StepException("The manifest of the row files was not loaded.").withRetryable(false);
+    Map<String, Long> rowsByName = new HashMap<>();
+    for (RowsFile file : rowsManifest.files())
+      rowsByName.put(file.name(), file.rows());
+    List<ImportInput> taskItems = new ArrayList<>();
+    for (Input input : inputs) {
+      String name = input.getS3Key().substring(input.getS3Key().lastIndexOf('/') + 1);
+      if (!(input instanceof S3DataFile) || RowsManifest.MANIFEST_NAME.equals(name))
+        continue;
+      taskItems.add(new ImportInput(input.getS3Bucket(), input.getS3Key(), bucketRegion(input.getS3Bucket()), input.getByteSize(),
+          targetVersion, rowsByName.get(name)));
+    }
+    return taskItems;
+  }
+
+  /**
+   * Compares the rows the tasks have loaded with the rows the manifest lists for their files.
+   *
+   * @throws StepException not retryable, on a difference or if a task item carries no row count
+   */
+  static void checkLoadedRowCount(List<FinalizedTaskItem<ImportInput, ImportOutput>> items) {
+    if (items.stream().anyMatch(item -> item.input().expectedRows() == null))
+      throw new StepException("The task items carry no row counts, the loaded rows cannot be checked.").withRetryable(false);
+    long expected = items.stream().mapToLong(item -> item.input().expectedRows()).sum();
+    long loaded = items.stream().mapToLong(item -> item.output().extractRowCount()).sum();
+    if (expected != loaded)
+      throw new StepException("Loaded " + loaded + " rows, the manifest lists " + expected).withRetryable(false);
+  }
+
+  /**
+   * A COPY of a row file that fails for its content fails the same way on every attempt.
+   */
+  @Override
+  protected boolean isRetryableAsyncFailure() {
+    return isRetryableFailure(format, getStatus().getErrorCode());
+  }
+
+  static boolean isRetryableFailure(Format format, String sqlState) {
+    return format != ROWS_JSONB_V1 || sqlState == null || !ROWS_CONTENT_ERROR_STATES.contains(sqlState);
+  }
+
+  /**
+   * A row import that fails for good drops the detached head with the rows loaded so far, so the layer is empty again.
+   */
+  @Override
+  protected void onFatalAsyncFailure() {
+    if (format == ROWS_JSONB_V1)
+      dropDetachedHashedHead();
   }
 
   @Override
@@ -909,6 +1190,17 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
 
   @Override
   protected void processFinalizedTasks(List<FinalizedTaskItem<ImportInput, ImportOutput>> finalizedTaskItems)throws IOException, WebClientException {
+    if (format == ROWS_JSONB_V1) {
+      try {
+        checkLoadedRowCount(finalizedTaskItems);
+      }
+      catch (StepException e) {
+        errorLog(STEP_ON_ASYNC_SUCCESS, e, e.getMessage());
+        dropDetachedHashedHead();
+        throw e;
+      }
+    }
+
     //Nothing to import (e.g., an empty category of a patch): nothing written, so all counts are 0
     FeatureStatistics statistics = withWrittenFeatures(new FeatureStatistics(), List.of());
 
@@ -1046,7 +1338,17 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
   }
 
   public boolean useFeatureWriter() throws WebClientException {
-    return loadTargetSpaceFeatureCount() > 0 || space().getExtension() != null;
+    //The row format reads no statistics: a resumed load must not see the rows already in the detached head as data of the layer
+    return usesFeatureWriter(format, format == ROWS_JSONB_V1 ? 0 : loadTargetSpaceFeatureCount(), space().getExtension() != null);
+  }
+
+  /**
+   * @return Whether an import writes with the FeatureWriter: into a composite layer, and for the formats other than
+   *     {@link Format#ROWS_JSONB_V1} into a layer with features. The emptiness of the layer of a row import is checked when the job is
+   *     compiled and, under a lock, when the detached head is prepared.
+   */
+  static boolean usesFeatureWriter(Format format, long featureCount, boolean hasExtension) {
+    return hasExtension || format != ROWS_JSONB_V1 && featureCount > 0;
   }
 
   public boolean useExpressImport() throws WebClientException {
@@ -1080,6 +1382,16 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
    *
    * @see #qualifiesForRowFlow(Format, boolean, TableLayout, long)
    */
+  /**
+   * Computes the estimates of the input size and the file count from the current input sets and keeps them, so that a compiler can
+   * replace the input sets, e.g., by the row files of a conversion, and the step keeps the estimates of its original inputs. A value
+   * that was set before stays.
+   */
+  public void freezeInputEstimates() {
+    getUncompressedUploadBytesEstimation();
+    countFiles();
+  }
+
   public boolean qualifiesForRowFlow() throws WebClientException {
     boolean hasDataOrExtension = loadTargetSpaceFeatureCount() > 0 || space().getExtension() != null;
     TableLayout tableLayout = ConnectorParameters.fromMap(loadConnector(space()).params).getTableLayout();

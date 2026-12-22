@@ -25,7 +25,9 @@ import com.here.xyz.jobs.RuntimeStatus;
 import com.here.xyz.jobs.steps.Step;
 import com.here.xyz.jobs.steps.StepGraph;
 import com.here.xyz.jobs.steps.impl.AnalyzeSpaceTable;
+import com.here.xyz.jobs.steps.impl.AttachHashedHead;
 import com.here.xyz.jobs.steps.impl.CreateIndex;
+import com.here.xyz.jobs.steps.impl.transport.BuildHashedHeadIndexes;
 import com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace;
 import com.here.xyz.jobs.service.Config;
 
@@ -59,6 +61,14 @@ final class WriterCapacityTestJobs {
 
   static AnalyzeSpaceTable analyze(String spaceId, State state) {
     return withState(new AnalyzeSpaceTable().withSpaceId(spaceId), state);
+  }
+
+  static BuildHashedHeadIndexes buildLeafIndexes(String spaceId, State state) {
+    return withState(new BuildHashedHeadIndexes().withSpaceId(spaceId), state);
+  }
+
+  static AttachHashedHead attach(String spaceId, State state) {
+    return withState(new AttachHashedHead().withSpaceId(spaceId), state);
   }
 
   static <S extends Step> S withState(S step, State state) {

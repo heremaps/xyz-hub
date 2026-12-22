@@ -33,14 +33,30 @@ import com.here.xyz.jobs.datasets.files.FileInputSettings;
 import com.here.xyz.jobs.datasets.files.GeoJson;
 import com.here.xyz.jobs.service.Config;
 import com.here.xyz.jobs.steps.CompilationStepGraph;
+import com.here.xyz.jobs.steps.JobCompiler.CompilationError;
+import com.here.xyz.jobs.steps.Step;
+import com.here.xyz.jobs.steps.Step.InputSet;
+import com.here.xyz.jobs.steps.impl.AttachHashedHead;
 import com.here.xyz.jobs.steps.impl.DropIndexes;
+import com.here.xyz.jobs.steps.impl.transport.BuildHashedHeadIndexes;
 import com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace;
+import com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format;
+import com.here.xyz.jobs.steps.impl.transport.rows.ConvertGeoJsonToRows;
+import com.here.xyz.jobs.steps.impl.transport.rows.RemoveRowFiles;
+import com.here.xyz.models.hub.Ref;
+import com.here.xyz.util.db.pg.IndexHelper.SystemIndex;
+import java.util.ArrayList;
+import java.util.Collections;
 import com.here.xyz.models.hub.Space;
 import java.util.List;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Compiler tests for {@link ImportFromFiles} that verify a user-provided {@code context} filter on the
@@ -70,6 +86,93 @@ public class ImportFromFilesTest extends JobTest {
     //Composite space extending the base space -> import into it uses a staged writer
     createSpace(new Space().withId(SPACE_ID_EXT).withVersionsToKeep(10)
         .withExtension(new Space.Extension().withSpaceId(SPACE_ID)), false);
+  }
+
+  @AfterEach
+  public void resetFlow() {
+    Config.instance.EMPTY_LAYER_IMPORT_FLOW = null;
+  }
+
+  /**
+   * The step classes of an import into an empty layer on the trigger path, as before the row flow was added.
+   */
+  private static List<String> triggerGraph() {
+    List<String> classes = new ArrayList<>(List.of("DropIndexes", "TaskedImportFilesToSpace"));
+    classes.addAll(Collections.nCopies(SystemIndex.values().length, "CreateIndex"));
+    classes.add("AnalyzeSpaceTable");
+    return classes;
+  }
+
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(strings = "TRIGGER")
+  public void theTriggerPathIsUnchanged(String flow) {
+    Config.instance.EMPTY_LAYER_IMPORT_FLOW = flow;
+    Assertions.assertEquals(triggerGraph(), stepClasses(compile(SPACE_ID, null)));
+    Assertions.assertEquals(List.of("TaskedImportFilesToSpace"), stepClasses(compile(SPACE_ID_EXT, null)));
+  }
+
+  @Test
+  public void theRowFlowConvertsLoadsIndexesAndAttaches() {
+    Config.instance.EMPTY_LAYER_IMPORT_FLOW = "ROWS";
+    List<Step> steps = compile(SPACE_ID, null).stepStream().toList();
+
+    List<String> expected = new ArrayList<>(List.of("DropIndexes", "ConvertGeoJsonToRows", "TaskedImportFilesToSpace", "RemoveRowFiles",
+        "BuildHashedHeadIndexes", "AttachHashedHead"));
+    expected.addAll(Collections.nCopies(SystemIndex.values().length, "CreateIndex"));
+    expected.add("AnalyzeSpaceTable");
+    Assertions.assertEquals(expected, steps.stream().map(step -> step.getClass().getSimpleName()).toList());
+    Assertions.assertNull(((DropIndexes) steps.get(0)).getIndexWhiteList());
+    ConvertGeoJsonToRows convert = (ConvertGeoJsonToRows) steps.get(1);
+    TaskedImportFilesToSpace importStep = (TaskedImportFilesToSpace) steps.get(2);
+    Assertions.assertEquals(List.of(new InputSet()), convert.getInputSets());
+    Assertions.assertEquals(importStep.isRetainMetadata(), convert.isRetainMetadata());
+    Assertions.assertEquals(importStep.getEntityPerLine(), convert.getEntityPerLine());
+    Assertions.assertEquals(Format.ROWS_JSONB_V1, importStep.getFormat());
+    Assertions.assertEquals(List.of(new InputSet(convert.getOutputSet(ConvertGeoJsonToRows.ROWS))), importStep.getInputSets());
+    Assertions.assertEquals(convert.getId(), ((RemoveRowFiles) steps.get(3)).getConversionStepId());
+    BuildHashedHeadIndexes build = (BuildHashedHeadIndexes) steps.get(4);
+    Assertions.assertEquals(importStep.getUncompressedUploadBytesEstimation(), build.getUncompressedUploadBytesEstimation());
+    Assertions.assertEquals(List.of(new InputSet(build.getOutputSet(BuildHashedHeadIndexes.INDEX_PLAN))),
+        ((AttachHashedHead) steps.get(5)).getInputSets());
+  }
+
+  /**
+   * The estimates of the import are those of its original inputs, also once its input set is the conversion's output.
+   */
+  @Test
+  public void theRowFlowKeepsTheEstimatesOfTheImport() {
+    Config.instance.EMPTY_LAYER_IMPORT_FLOW = "ROWS";
+    long estimate = 20L * 1024 * 1024 * 1024;
+    TaskedImportFilesToSpace importStep = new TaskedImportFilesToSpace()
+        .withSpaceId(SPACE_ID)
+        .withVersionRef(new Ref(Ref.HEAD))
+        .withFileCount(100)
+        .withUncompressedUploadBytesEstimation(estimate)
+        .withInputSets(List.of(new InputSet()));
+
+    List<Step> steps = ImportFromFiles.compileTaskedImportSteps(importStep).stepStream().toList();
+
+    Assertions.assertEquals(Format.ROWS_JSONB_V1, importStep.getFormat());
+    Assertions.assertEquals(estimate, importStep.getUncompressedUploadBytesEstimation());
+    Assertions.assertEquals(100, importStep.getFileCount());
+    Assertions.assertEquals(estimate, ((BuildHashedHeadIndexes) steps.get(4)).getUncompressedUploadBytesEstimation());
+  }
+
+  @Test
+  public void theRowFlowLeavesACompositeLayerToTheFeatureWriter() {
+    Config.instance.EMPTY_LAYER_IMPORT_FLOW = "ROWS";
+    Assertions.assertEquals(List.of("TaskedImportFilesToSpace"), stepClasses(compile(SPACE_ID_EXT, null)));
+  }
+
+  @Test
+  public void preparedRowFilesAreACompilationError() {
+    TaskedImportFilesToSpace importStep = new TaskedImportFilesToSpace().withSpaceId(SPACE_ID).withFormat(Format.ROWS_JSONB_V1);
+    Assertions.assertThrows(CompilationError.class, () -> ImportFromFiles.compileTaskedImportSteps(importStep));
+  }
+
+  private static List<String> stepClasses(CompilationStepGraph graph) {
+    return graph.stepStream().map(step -> step.getClass().getSimpleName()).toList();
   }
 
   /**

@@ -20,6 +20,13 @@ package com.here.xyz.jobs.steps.impl.transport.tasks.inputs;
 
 import com.here.xyz.jobs.steps.impl.transport.tasks.TaskPayload;
 
-public record ImportInput(String s3Bucket, String s3Key, String s3Region, long fileByteSize, long targetVersion)
+/**
+ * @param expectedRows The rows of the file as its manifest lists them, only for the row format; null for the other formats and for
+ *     the task items of a step that ran with a previous version
+ */
+public record ImportInput(String s3Bucket, String s3Key, String s3Region, long fileByteSize, long targetVersion, Long expectedRows)
         implements TaskPayload {
+  public ImportInput(String s3Bucket, String s3Key, String s3Region, long fileByteSize, long targetVersion) {
+    this(s3Bucket, s3Key, s3Region, fileByteSize, targetVersion, null);
+  }
 }

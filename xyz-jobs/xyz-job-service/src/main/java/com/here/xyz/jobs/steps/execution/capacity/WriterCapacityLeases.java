@@ -24,8 +24,10 @@ import static com.here.xyz.jobs.RuntimeInfo.State.RUNNING;
 import com.here.xyz.jobs.Job;
 import com.here.xyz.jobs.steps.Step;
 import com.here.xyz.jobs.steps.impl.AnalyzeSpaceTable;
+import com.here.xyz.jobs.steps.impl.AttachHashedHead;
 import com.here.xyz.jobs.steps.impl.CreateIndex;
 import com.here.xyz.jobs.steps.impl.SpaceBasedStep;
+import com.here.xyz.jobs.steps.impl.transport.BuildHashedHeadIndexes;
 import com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace;
 import java.util.ArrayList;
 import java.util.List;
@@ -37,8 +39,8 @@ import java.util.TreeMap;
  * Derives the leases on the raised writer capacity from the running jobs of the job store.
  * <p>
  * An import step of a RUNNING job has a lease if it has requested the raised capacity for a known cluster, and if the import step or
- * any index step ({@link CreateIndex}, {@link AnalyzeSpaceTable}) of the same job and layer has not ended yet. A lease expires after the
- * configured maximum time since the request, also if the steps still run.
+ * any index step ({@link CreateIndex}, {@link AnalyzeSpaceTable}, {@link BuildHashedHeadIndexes}, {@link AttachHashedHead}) of the same
+ * job and layer has not ended yet. A lease expires after the configured maximum time since the request, also if the steps still run.
  * </p>
  */
 public final class WriterCapacityLeases {
@@ -90,9 +92,18 @@ public final class WriterCapacityLeases {
 
   private static boolean layerInProgress(TaskedImportFilesToSpace importStep, List<Step> steps) {
     return steps.stream()
-        .filter(step -> step == importStep || (step instanceof CreateIndex || step instanceof AnalyzeSpaceTable)
+        .filter(step -> step == importStep || isIndexStep(step)
             && Objects.equals(((SpaceBasedStep<?>) step).getSpaceId(), importStep.getSpaceId()))
         .anyMatch(step -> step.getStatus() != null && !step.getStatus().getState().isFinal());
+  }
+
+  /**
+   * The steps after an import that build the indexes of its layer: CreateIndex and AnalyzeSpaceTable, and for an import of row files
+   * the index builds of the leaves of the detached head and its attach.
+   */
+  private static boolean isIndexStep(Step step) {
+    return step instanceof CreateIndex || step instanceof AnalyzeSpaceTable || step instanceof BuildHashedHeadIndexes
+        || step instanceof AttachHashedHead;
   }
 
   private static String processType(Job job) {

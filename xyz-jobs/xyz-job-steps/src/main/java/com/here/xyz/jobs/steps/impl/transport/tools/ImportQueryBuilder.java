@@ -174,6 +174,28 @@ public class ImportQueryBuilder extends TaskedSpaceBasedQueryBuilder {
         .withVariable("headTable", headTable);
   }
 
+  /**
+   * Sets the defaults of the columns version, author and operation of a head that an import of row files loads, which the row files
+   * do not contain. On a partitioned head, they reach all its leaves. See {@link #buildDropImportColumnDefaultsQuery(String, String)}.
+   */
+  public static SQLQuery buildSetImportColumnDefaultsQuery(String schema, String headTable, long version, String author) {
+    return new SQLQuery("ALTER TABLE ${schema}.${headTable} ALTER COLUMN version SET DEFAULT ${{version}}, "
+        + "ALTER COLUMN author SET DEFAULT ${{author}}, ALTER COLUMN operation SET DEFAULT 'I'")
+        .withVariable("schema", schema)
+        .withVariable("headTable", headTable)
+        .withQueryFragment("version", Long.toString(version))
+        .withQueryFragment("author", author == null ? "NULL" : "'" + author.replace("'", "''") + "'");
+  }
+
+  /**
+   * Reads the default of the column version of the given head as text, e.g. {@code 5}; no row if it has none.
+   */
+  public static SQLQuery buildLoadImportVersionDefaultQuery(String schema, String headTable) {
+    return new SQLQuery("SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid "
+        + "AND a.attnum = d.adnum WHERE d.adrelid = to_regclass(#{head}) AND a.attname = 'version'")
+        .withNamedParameter("head", "\"" + schema.replace("\"", "\"\"") + "\".\"" + headTable.replace("\"", "\"\"") + "\"");
+  }
+
   public SQLQuery buildCreateImportTriggerForEmptyLayers(String targetAuthor, long targetSpaceVersion, boolean retainMetadata){
     return new SQLQuery("CREATE OR REPLACE TRIGGER insertTrigger BEFORE INSERT ON ${schema}.${table} "
             + "FOR EACH ROW EXECUTE PROCEDURE ${triggerFunction}('${{author}}', ${{spaceVersion}}, ${{retainMetadata}});")
