@@ -25,6 +25,7 @@ import com.here.xyz.models.geojson.implementation.FeatureCollection;
 import com.here.xyz.util.db.SQLQuery;
 import com.here.xyz.util.db.datasource.DataSourceProvider;
 import java.sql.SQLException;
+import java.util.Collection;
 
 public class GetFeaturesById extends GetFeatures<GetFeaturesByIdEvent, FeatureCollection> {
 
@@ -43,5 +44,10 @@ public class GetFeaturesById extends GetFeatures<GetFeaturesByIdEvent, FeatureCo
   @Override
   protected SQLQuery buildFilterWhereClause(GetFeaturesByIdEvent event) {
     return buildIdsFilter(event.getIds(), "ids");
+  }
+
+  @Override
+  protected Collection<String> idsToGroup(GetFeaturesByIdEvent event) {
+    return event.getIds();
   }
 }

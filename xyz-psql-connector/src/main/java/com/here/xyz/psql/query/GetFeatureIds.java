@@ -26,6 +26,7 @@ import com.here.xyz.responses.XyzResponse;
 import com.here.xyz.util.db.SQLQuery;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -47,6 +48,11 @@ public class GetFeatureIds extends GetFeatures<GetFeaturesByIdEvent, GetFeatureI
   @Override
   protected SQLQuery buildFilterWhereClause(GetFeaturesByIdEvent event) {
     return buildIdsFilter(event.getIds(), "ids");
+  }
+
+  @Override
+  protected Collection<String> idsToGroup(GetFeaturesByIdEvent event) {
+    return event.getIds();
   }
 
   @Override

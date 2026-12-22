@@ -49,14 +49,19 @@ import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.http.SdkHttpResponse;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest.Builder;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsRequest;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.MultipartUpload;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Object;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
@@ -270,6 +275,49 @@ public class S3Client {
     client.putObject(requestBuilder.build(), RequestBody.fromBytes(content));
   }
 
+  /**
+   * Opens a stream that writes one object as a multipart upload, see {@link S3MultipartOutputStream}.
+   *
+   * @param s3Key The key of the object to write
+   * @param partBytes The bytes per upload part, at least 5 MiB for S3 (except for the last part)
+   * @param maxPartsInFlight The parts uploaded at the same time at most
+   */
+  public S3MultipartOutputStream multipartOutputStream(String s3Key, int partBytes, int maxPartsInFlight) {
+    return new S3MultipartOutputStream(client, bucketName, s3Key, partBytes, maxPartsInFlight);
+  }
+
+  /**
+   * Aborts every multipart upload that is still open under the specified prefix, which removes its stored parts.
+   *
+   * @param prefix The key prefix of the uploads to abort
+   * @return The number of aborted uploads
+   */
+  public int abortMultipartUploads(String prefix) {
+    int aborted = 0;
+    String keyMarker = null;
+    String uploadIdMarker = null;
+    ListMultipartUploadsResponse response;
+    do {
+      response = client.listMultipartUploads(ListMultipartUploadsRequest.builder()
+          .bucket(bucketName)
+          .prefix(prefix)
+          .keyMarker(keyMarker)
+          .uploadIdMarker(uploadIdMarker)
+          .build());
+      for (MultipartUpload upload : response.uploads()) {
+        client.abortMultipartUpload(AbortMultipartUploadRequest.builder()
+            .bucket(bucketName)
+            .key(upload.key())
+            .uploadId(upload.uploadId())
+            .build());
+        aborted++;
+      }
+      keyMarker = response.nextKeyMarker();
+      uploadIdMarker = response.nextUploadIdMarker();
+    } while (Boolean.TRUE.equals(response.isTruncated()));
+    return aborted;
+  }
+
   public HeadObjectResponse loadMetadata(String key) {
     return S3ClientHelper.loadMetadata(client, bucketName, key);
   }
@@ -330,6 +378,34 @@ public class S3Client {
   public Page<S3ObjectSummary> scanFolder(String folderPath, String nextPageToken, int limit) {
     return S3ClientHelper.scanFolder(client, bucketName, folderPath, nextPageToken, limit);
   }
+
+  /**
+   * Lists all objects under the prefix (recursively, all pages) with their size, ETag and time of the last modification.
+   */
+  public List<S3Object> listObjectDetails(String prefix) {
+    return listFolder(prefix, null).objects();
+  }
+
+  /**
+   * Lists the objects under the prefix and, with a delimiter, the common prefixes up to the next delimiter, all pages.
+   *
+   * @param delimiter The delimiter, e.g. "/" to list one level of a "folder"; null to list recursively
+   */
+  public FolderListing listFolder(String prefix, String delimiter) {
+    List<S3Object> objects = new ArrayList<>();
+    List<String> prefixes = new ArrayList<>();
+    ListObjectsV2Request request = ListObjectsV2Request.builder().bucket(bucketName).prefix(prefix).delimiter(delimiter).build();
+    ListObjectsV2Response response;
+    do {
+      response = client.listObjectsV2(request);
+      objects.addAll(response.contents());
+      response.commonPrefixes().forEach(commonPrefix -> prefixes.add(commonPrefix.prefix()));
+      request = request.toBuilder().continuationToken(response.nextContinuationToken()).build();
+    } while (Boolean.TRUE.equals(response.isTruncated()));
+    return new FolderListing(objects, prefixes);
+  }
+
+  public record FolderListing(List<S3Object> objects, List<String> prefixes) {}
 
   /**
    * Checks if the provided S3 key is a folder. A key is considered a folder if it has other objects under it

@@ -39,12 +39,33 @@ public class FetchExistingIds extends QueryRunner<FetchIdsInput, List<String>> {
     super(input);
   }
 
+  /**
+   * On a hash-partitioned head, one {@code UNION ALL} arm per group of {@link HashLeafIdGroups}, so that each id is looked up in its
+   * own leaf only.
+   */
   @Override
   protected SQLQuery buildQuery(FetchIdsInput input) throws SQLException, ErrorResponseException {
-    return new SQLQuery("SELECT id FROM ${schema}.${table} WHERE id = ANY(#{ids})")
-        .withVariable(SCHEMA, getSchema())
-        .withVariable(TABLE, input.targetTable)
-        .withNamedParameter("ids", input.idsToFetch.toArray(new String[0]));
+    List<List<String>> idGroups = loadIdGroups(input);
+    if (idGroups == null)
+      return new SQLQuery("SELECT id FROM ${schema}.${table} WHERE id = ANY(#{ids})")
+          .withVariable(SCHEMA, getSchema())
+          .withVariable(TABLE, input.targetTable)
+          .withNamedParameter("ids", input.idsToFetch.toArray(new String[0]));
+
+    List<SQLQuery> arms = new ArrayList<>();
+    for (List<String> group : idGroups)
+      arms.add(new SQLQuery("SELECT id FROM ${schema}.${table} WHERE ${{ids}}")
+          .withVariable(SCHEMA, getSchema())
+          .withVariable(TABLE, input.targetTable)
+          .withQueryFragment("ids", HashLeafIdGroups.buildIdListFilter(group, "ids_g" + arms.size())));
+    return HashLeafIdGroups.unionAll(arms);
+  }
+
+  /**
+   * @return The ids to fetch grouped by the leaf of the head of the target table, or null to keep one filter over all ids
+   */
+  protected List<List<String>> loadIdGroups(FetchIdsInput input) {
+    return HashLeafIdGroups.load(getDataSourceProvider(), isUseReadReplica(), getSchema(), input.targetTable, input.idsToFetch);
   }
 
   @Override

@@ -6,6 +6,9 @@
     "LOCALSTACK_ENDPOINT": "http://localstack:4566",
     "LOCAL_DB_HOST_OVERRIDE": "postgres",
     "JOB_API_ENDPOINT": "http://host.docker.internal:7070",
+    "ROW_CONVERSION_WORKER_ARN": "arn:aws:lambda:us-east-1:000000000000:function:job-step-row-worker",
+    "ROW_CONVERSION_MAX_WORKERS_PER_STEP": "4",
+    "ROW_CONVERSION_PART_BYTES": "268435456",
     "_JAVA_OPTIONS": "-Xshare:off -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=0.0.0.0:5050"
   }
 }

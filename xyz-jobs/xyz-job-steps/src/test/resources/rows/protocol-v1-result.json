@@ -1,0 +1,16 @@
+{
+  "protocolVersion": 1,
+  "rulesVersion": 1,
+  "run": "3",
+  "attempt": 0,
+  "startedAt": 1765843200000,
+  "endedAt": 1765843260000,
+  "entries": [
+    {"fileNo": 12, "outcome": "OK", "rows": 60000, "bytes": 250000000, "etag": "\"0123456789abcdef0123456789abcdef-4\"",
+      "skippedDeleted": 2, "generatedIds": 0, "invalidGeometries": 1, "seconds": 41.5, "part": 0},
+    {"fileNo": 13, "outcome": "TRANSIENT", "seconds": 12.0, "inputKey": "inputs/b.geojsonl", "message": "SdkClientException: timeout"},
+    {"inputNo": 4, "outcome": "OK", "inflatedBytes": 1234567890, "etag": "\"fedcba9876543210fedcba9876543210-19\"", "seconds": 30.25},
+    {"fileNo": 14, "outcome": "NOT_RUN", "addedByALaterBuild": 1}
+  ],
+  "addedByALaterBuild": true
+}

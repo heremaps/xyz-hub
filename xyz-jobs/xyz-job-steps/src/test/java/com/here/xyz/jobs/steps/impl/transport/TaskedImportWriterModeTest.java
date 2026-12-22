@@ -26,6 +26,9 @@ import static com.here.xyz.events.ContextAwareEvent.SpaceContext.X;
 import static com.here.xyz.events.UpdateStrategy.OnExists.RETAIN;
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.EntityPerLine.Feature;
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.EntityPerLine.FeatureCollection;
+import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format.FAST_IMPORT_INTO_EMPTY;
+import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format.GEOJSON;
+import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format.ROWS_JSONB_V1;
 import static com.here.xyz.util.db.ConnectorParameters.TableLayout.NEW_LAYOUT;
 import static com.here.xyz.util.db.ConnectorParameters.TableLayout.OLD_LAYOUT;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -96,6 +99,19 @@ class TaskedImportWriterModeTest {
         true, Feature, DEFAULT_UPDATE_STRATEGY, OLD_LAYOUT, X));
     assertFalse(TaskedImportFilesToSpace.supportsExpressImport(
         true, Feature, DEFAULT_UPDATE_STRATEGY, OLD_LAYOUT, SUPER));
+  }
+
+  @Test
+  void qualifiesForTheRowFlowOnlyAsAGeoJsonImportIntoAnEmptyRootOfTheOldLayout() {
+    assertTrue(TaskedImportFilesToSpace.qualifiesForRowFlow(GEOJSON, false, OLD_LAYOUT, 0));
+    assertTrue(TaskedImportFilesToSpace.qualifiesForRowFlow(GEOJSON, false, null, 0));
+    assertFalse(TaskedImportFilesToSpace.qualifiesForRowFlow(FAST_IMPORT_INTO_EMPTY, false, OLD_LAYOUT, 0));
+    assertFalse(TaskedImportFilesToSpace.qualifiesForRowFlow(ROWS_JSONB_V1, false, OLD_LAYOUT, 0));
+    //Features in the head, or a composite layer
+    assertFalse(TaskedImportFilesToSpace.qualifiesForRowFlow(GEOJSON, true, OLD_LAYOUT, 0));
+    assertFalse(TaskedImportFilesToSpace.qualifiesForRowFlow(GEOJSON, false, NEW_LAYOUT, 0));
+    //An empty head whose root still holds rows, e.g. after deletions
+    assertFalse(TaskedImportFilesToSpace.qualifiesForRowFlow(GEOJSON, false, OLD_LAYOUT, 1));
   }
 
   @Test

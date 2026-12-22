@@ -101,7 +101,10 @@ public abstract class TaskedSpaceBasedStep<T extends TaskedSpaceBasedStep, I ext
   public static final Integer MAX_UNKNOWN_TASK_QUERY_CHECKS = 3;
   /** Maximum number of retry attempts, for a server side killed single, before failing retry handling. */
   public static final Integer MAX_TASK_RETRY_ATTEMPTS = 3;
-  /** Hard ceiling for the concurrency of a single step, regardless of its configured {@link #threadCount}. */
+  /**
+   * Hard ceiling for the concurrency of a single step, regardless of its configured {@link #threadCount}, unless the step overrides
+   * {@link #getMaxThreadCount()}.
+   */
   public static final int MAX_THREAD_COUNT = 25;
   /**
    * Number of tasks a step is allowed to run concurrently right after it was started or resumed. Never exceeds the
@@ -547,9 +550,31 @@ public abstract class TaskedSpaceBasedStep<T extends TaskedSpaceBasedStep, I ext
    * @param scalingElapsedMillis Milliseconds elapsed since the concurrency ramp-up of the step started.
    */
   protected int getCurrentMaxThreadCount(long scalingElapsedMillis) {
-    long maxThreadCount = Math.min(threadCount, MAX_THREAD_COUNT);
+    return rampedThreadCount(getMaxThreadCount(), getInitialThreadCount(), scalingElapsedMillis);
+  }
+
+  /**
+   * The concurrency limit the ramp-up of the step grows to. By default, the configured {@link #threadCount}, capped at
+   * {@link #MAX_THREAD_COUNT}. It is evaluated again on every state check, so a step may return a value that changes over time.
+   */
+  protected int getMaxThreadCount() {
+    return Math.min(threadCount, MAX_THREAD_COUNT);
+  }
+
+  /**
+   * The concurrency limit at the start of the ramp-up. By default, {@link #INITIAL_THREAD_COUNT}.
+   */
+  protected int getInitialThreadCount() {
+    return INITIAL_THREAD_COUNT;
+  }
+
+  /**
+   * The concurrency limit of a ramp-up that starts with {@code initialThreadCount} tasks and grows by {@link #THREAD_SCALE_INCREMENT}
+   * for every completed {@link #THREAD_SCALE_COOLDOWN_TIME} interval, up to {@code maxThreadCount}. Never less than 1.
+   */
+  public static int rampedThreadCount(int maxThreadCount, int initialThreadCount, long scalingElapsedMillis) {
     long elapsedIntervals = scalingElapsedMillis / THREAD_SCALE_COOLDOWN_TIME;
-    long scaledThreadCount = INITIAL_THREAD_COUNT + elapsedIntervals * THREAD_SCALE_INCREMENT;
+    long scaledThreadCount = initialThreadCount + elapsedIntervals * THREAD_SCALE_INCREMENT;
 
     return (int) Math.max(Math.min(maxThreadCount, scaledThreadCount), 1);
   }
@@ -666,10 +691,11 @@ public abstract class TaskedSpaceBasedStep<T extends TaskedSpaceBasedStep, I ext
           QueryBuildingException, WebClientException, SQLException, InvalidGeometryException {
     List<TaskProgress<I>> claimedInitialTasks = new ArrayList<>();
     //No task of this step is running yet, also not on a resume, which resets the task items that were not finalized
-    int initialThreadCount = limitByDatabaseTaskSlots(getCurrentMaxThreadCount(0), 0, STEP_EXECUTE);
+    int currentMaxThreadCount = getCurrentMaxThreadCount(0);
+    int initialThreadCount = limitByDatabaseTaskSlots(currentMaxThreadCount, 0, STEP_EXECUTE);
 
-    infoLog(STEP_EXECUTE, "Starting with a concurrency of " + initialThreadCount + " (configured threadCount: "
-            + threadCount + ")");
+    infoLog(STEP_EXECUTE, "Starting with a concurrency of " + initialThreadCount + " (current maximum: " + currentMaxThreadCount
+            + ", configured threadCount: " + threadCount + ")");
 
     //Claim the initial task set
     for (int i = 0; i < initialThreadCount; i++) {

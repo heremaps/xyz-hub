@@ -81,6 +81,42 @@ public class Config extends BaseConfig {
   public String STEP_PLUGINS;
 
   /**
+   * The estimated uncompressed input size (in bytes) from which an import into an empty layer requests the raised minimum capacity of
+   * its database writer. The job service raises the minimum capacity of the writer for such an import and restores it afterward.
+   * Unset or <= 0: no import requests it.
+   */
+  public Long WRITER_CAPACITY_MIN_INPUT_BYTES;
+
+  /**
+   * The number of tasks an import into an empty layer runs with once its database writer has the raised capacity. That is the case
+   * only if all three conditions are met:
+   * <ul>
+   *   <li>the import has requested the raised writer capacity (see {@link #WRITER_CAPACITY_MIN_INPUT_BYTES}),</li>
+   *   <li>the minimum capacity of the writer's cluster is at least {@link #EMPTY_LAYER_IMPORT_MIN_WRITER_ACU},</li>
+   *   <li>the writer's current capacity (CloudWatch {@code ServerlessDatabaseCapacity}, role WRITER) is at least
+   *   {@link #EMPTY_LAYER_IMPORT_MIN_WRITER_ACU}.</li>
+   * </ul>
+   * The conditions are checked again on every state check of the step. Running tasks are never stopped because of them.
+   * Values above {@code TaskedImportFilesToSpace#MAX_EMPTY_LAYER_IMPORT_THREAD_COUNT} (64) are reduced to it. A higher limit needs a
+   * change of the task claim path (the step lock is held until the claim's commit) and a code change.
+   * Unset or <= 0: no import runs with more tasks than the default.
+   */
+  public Integer EMPTY_LAYER_IMPORT_THREAD_COUNT;
+
+  /**
+   * Whether an import into an empty layer that runs with {@link #EMPTY_LAYER_IMPORT_THREAD_COUNT} tasks starts them all at once,
+   * instead of ramping up its concurrency step by step. Unset: false.
+   */
+  public Boolean EMPTY_LAYER_IMPORT_NO_RAMP_UP;
+
+  /**
+   * The capacity (in ACUs) the minimum capacity and the current capacity of the database writer need to have, before an import into an
+   * empty layer runs with {@link #EMPTY_LAYER_IMPORT_THREAD_COUNT} tasks. It has to be the minimum capacity the job service raises the
+   * writer to. Unset or <= 0: no import runs with more tasks than the default.
+   */
+  public Integer EMPTY_LAYER_IMPORT_MIN_WRITER_ACU;
+
+  /**
    * The maximum number of task queries that may run on one database instance at the same time, up to which an import that
    * writes with the FeatureWriter (PLV8) starts additional tasks. The task queries of all tasked steps and jobs on the database
    * are counted. Unset or <= 0: no limit.
@@ -94,6 +130,20 @@ public class Config extends BaseConfig {
    * Unset or negative: no SET is sent, the database's value applies.
    */
   public Integer CREATE_INDEX_MAX_PARALLEL_MAINTENANCE_WORKERS;
+  /**
+   * The ARN of the worker function of the conversion of GeoJSON inputs into rows (ConvertGeoJsonToRows). Required for that step.
+   */
+  public String ROW_CONVERSION_WORKER_ARN;
+  /**
+   * The workers one conversion step runs at the same time at most, 1 to 1,000. Unset: 100. Read when a conversion plans, a resume
+   * keeps the value of its plan.
+   */
+  public Integer ROW_CONVERSION_MAX_WORKERS_PER_STEP;
+  /**
+   * The bytes of an uncompressed input one part of a conversion covers, 16 MiB to 256 MiB. Unset: 256 MiB. Read when a conversion
+   * plans, a resume keeps the value of its plan.
+   */
+  public Long ROW_CONVERSION_PART_BYTES;
 
   public List<String> stepPlugins() {
     return fromCommaSeparatedList(STEP_PLUGINS);

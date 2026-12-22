@@ -101,6 +101,13 @@ public class Config extends com.here.xyz.jobs.steps.Config {
    * Whether steps in a StepGraph can be executed in parallel at all within the target environment.
    */
   public boolean PARALLEL_STEPS_SUPPORTED = true;
+  /**
+   * How imports into empty layers are compiled: {@code TRIGGER} (the default) compiles every import into an empty layer as today,
+   * with the insert trigger; {@code ROWS} compiles every qualifying one into the row flow, which converts the inputs into final
+   * rows first and loads them without the trigger. Any other value is logged as an error and gives {@code TRIGGER}.
+   * It is read when a job is compiled, so a compiled job keeps its step graph, and a resume continues on it.
+   */
+  public String EMPTY_LAYER_IMPORT_FLOW = "TRIGGER";
 
   /**
    * Whether the scheduler compares the access plans of two jobs instead of their resource keys to decide whether they may run
@@ -122,6 +129,31 @@ public class Config extends com.here.xyz.jobs.steps.Config {
    * A string that contains the full qualified class names of Job plugins, separated by comma
    */
   public String JOB_PLUGINS;
+
+  /**
+   * The RDS clusters whose writer minimum capacity the job service may raise for imports that request it
+   * (see {@link com.here.xyz.jobs.steps.Config#WRITER_CAPACITY_MIN_INPUT_BYTES}), each with the minimum capacity (in ACUs) it is
+   * restored to afterward. The expected format is a JSON object, e.g. {@code {"cluster-id": 0.5}}.
+   * Unset or empty: the job service changes no cluster.
+   */
+  public Map<String, Double> WRITER_CAPACITY_CLUSTERS;
+
+  /**
+   * The minimum capacity (in ACUs) the job service raises the writer of a cluster to while an import that requested it runs. Capped at
+   * the cluster's maximum capacity. It has to be the value of {@link #EMPTY_LAYER_IMPORT_MIN_WRITER_ACU} of the step Lambda.
+   */
+  public double WRITER_CAPACITY_RAISED_MIN_ACU = 128;
+
+  /**
+   * The minutes a raised cluster keeps the raised minimum capacity after its last import that requested it has ended.
+   */
+  public int WRITER_CAPACITY_RESTORE_GRACE_MINUTES = 10;
+
+  /**
+   * The hours after which the request of an import does not keep the minimum capacity raised anymore, also if the import is still
+   * running.
+   */
+  public int WRITER_CAPACITY_MAX_LEASE_HOURS = 120;
 
   public List<String> jobPlugins() {
     return fromCommaSeparatedList(JOB_PLUGINS);

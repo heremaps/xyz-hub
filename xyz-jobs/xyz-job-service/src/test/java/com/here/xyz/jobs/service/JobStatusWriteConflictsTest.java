@@ -206,6 +206,25 @@ public class JobStatusWriteConflictsTest {
   }
 
   @Test
+  public void statusUpdatesOfARunningStepKeepTheGreatestProgress() throws Exception {
+    Job job = storeJob(PREFIX + "_progress", RUNNING, RUNNING);
+    String stepId = job.getSteps().stepStream().findFirst().get().getId();
+
+    await(await(Job.load(job.getId())).updateStepStatus(stepId, new RuntimeInfo().withState(RUNNING).withEstimatedProgress(0.4f),
+        true));
+    assertEquals(0.4f, await(Job.load(job.getId())).getStepById(stepId).getStatus().getEstimatedProgress());
+
+    //The form of an EMR job run state event, which carries no progress
+    await(await(Job.load(job.getId())).updateStepStatus(stepId, new RuntimeInfo().withState(RUNNING), true));
+    assertEquals(0.4f, await(Job.load(job.getId())).getStepById(stepId).getStatus().getEstimatedProgress());
+
+    //A final state does not take the progress of the update
+    await(await(Job.load(job.getId())).updateStepStatus(stepId, new RuntimeInfo().withState(FAILED).withEstimatedProgress(0.9f),
+        false));
+    assertEquals(0.4f, await(Job.load(job.getId())).getStepById(stepId).getStatus().getEstimatedProgress());
+  }
+
+  @Test
   public void succeededStepsAreCountedAfterParallelCompletions() throws Exception {
     Job job = storeJob(PREFIX + "_parallel", RUNNING, RUNNING);
     //All step updates load the job before any of the others stores its update
