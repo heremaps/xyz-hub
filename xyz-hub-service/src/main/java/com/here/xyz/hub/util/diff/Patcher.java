@@ -30,7 +30,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import org.apache.commons.lang3.exception.ExceptionUtils;
 
 /**
  * The class provides methods to extract differences from {@link java.util.Map} and {@link java.util.List} instances, merge differences and
@@ -38,6 +37,12 @@ import org.apache.commons.lang3.exception.ExceptionUtils;
  * primitive values.
  */
 public class Patcher {
+
+  /**
+   * The message of a merge conflict. It goes into the response, so it names no values: the differences contain the stored state of
+   * the feature, which the caller may not be allowed to read.
+   */
+  public static final String MERGE_CONFLICT = "Conflict while merging the changes with the stored state of the feature.";
 
   /**
    * An empty ignore key list.
@@ -237,7 +242,7 @@ public class Patcher {
     }
 
     if (diffA.getClass() != diffB.getClass()) {
-      throw new MergeConflictException("Conflict while merging " + diffA + " with " + diffB);
+      throw new MergeConflictException(MERGE_CONFLICT);
     }
 
     if (diffA instanceof DiffList) {
@@ -264,7 +269,7 @@ public class Patcher {
         if (valueA == null || valueB == null || valueA.getClass() != valueB.getClass() || !valueA.equals(valueB)) {
           switch(cr) {
             case ERROR:
-              throw new MergeConflictException("Conflict while merging " + diffA + " with " + diffB);
+              throw new MergeConflictException(MERGE_CONFLICT);
             case RETAIN:
               return diffA;
             case REPLACE:
@@ -346,12 +351,12 @@ public class Patcher {
         // If in any item is found that is remove or insert, we expect that all further items are as well remove or insert
         if ((a instanceof Remove) || (b instanceof Remove)) {
           if (insertFound) {
-            throw new MergeConflictException("Conflict while merging " + a + " with " + b + ", collision on index " + i + ".");
+            throw new MergeConflictException(MERGE_CONFLICT + " Collision on index " + i + ".");
           }
           removeFound = true;
         } else if ((a instanceof Insert) || (b instanceof Insert)) {
           if (removeFound) {
-            throw new MergeConflictException("Conflict while merging " + a + " with " + b + ", collision on index " + i + ".");
+            throw new MergeConflictException(MERGE_CONFLICT + " Collision on index " + i + ".");
           }
           insertFound = true;
         }
@@ -359,10 +364,10 @@ public class Patcher {
         // If we found remove, we expect only removes
         if (removeFound) {
           if (!(a instanceof Remove)) {
-            throw new MergeConflictException("Conflict while merging " + a + " with " + b + ", collision on index " + i + ".");
+            throw new MergeConflictException(MERGE_CONFLICT + " Collision on index " + i + ".");
           }
           if (i < MIN && !(b instanceof Remove)) {
-            throw new MergeConflictException("Conflict while merging " + a + " with " + b + ", collision on index " + i + ".");
+            throw new MergeConflictException(MERGE_CONFLICT + " Collision on index " + i + ".");
           }
           mergeDiff.add(a);
           continue;
@@ -371,14 +376,14 @@ public class Patcher {
         // If we found insert, we expect only inserts
         if (insertFound) {
           if (!(a instanceof Insert)) {
-            throw new MergeConflictException("Conflict while merging " + a + " with " + b + ", collision on index " + i + ".");
+            throw new MergeConflictException(MERGE_CONFLICT + " Collision on index " + i + ".");
           }
           mergeDiff.newLength++;
           mergeDiff.add(a);
 
           if (i < MIN) {
             if (!(b instanceof Insert)) {
-              throw new MergeConflictException("Conflict while merging " + a + " with " + b + ", collision on index " + i + ".");
+              throw new MergeConflictException(MERGE_CONFLICT + " Collision on index " + i + ".");
             }
             mergeDiff.newLength++;
             mergeDiff.add(b);
@@ -406,12 +411,12 @@ public class Patcher {
         if (a instanceof Update) {
           final Object newA = ((Update) a).newValue();
           if (!(b instanceof Update)) {
-            throw new MergeConflictException("Conflict while merging " + a + " with " + b + ", collision on index " + i + ".");
+            throw new MergeConflictException(MERGE_CONFLICT + " Collision on index " + i + ".");
           }
 
           final Object newB = ((Update) b).newValue();
           if (!Objects.equals(newA, newB)) {
-            throw new MergeConflictException("Conflict while merging " + a + " with " + b + ", collision on index " + i + ".");
+            throw new MergeConflictException(MERGE_CONFLICT + " Collision on index " + i + ".");
           }
           mergeDiff.add(a);
           continue;
@@ -420,7 +425,7 @@ public class Patcher {
         // If a is an map difference, we expect b to be one either and that we can merge them
         if (a instanceof DiffMap) {
           if (!(b instanceof DiffMap)) {
-            throw new MergeConflictException("Conflict while merging " + a + " with " + b + ", collision on index " + i + ".");
+            throw new MergeConflictException(MERGE_CONFLICT + " Collision on index " + i + ".");
           }
           mergeDiff.add(mergeMapDifferences((DiffMap) a, (DiffMap) b, cr));
           continue;
@@ -429,19 +434,20 @@ public class Patcher {
         // If a is an list difference, we expect b to be one either and that we can merge them
         if (a instanceof DiffList) {
           if (!(b instanceof DiffList)) {
-            throw new MergeConflictException("Conflict while merging " + a + " with " + b + ", collision on index " + i + ".");
+            throw new MergeConflictException(MERGE_CONFLICT + " Collision on index " + i + ".");
           }
           mergeDiff.add(mergeListDifferences((DiffList) a, (DiffList) b, cr));
           continue;
         }
 
         // We must not reach this point
-        throw new MergeConflictException("Conflict while merging " + a + " with " + b + ", collision on index " + i + ".");
+        throw new MergeConflictException(MERGE_CONFLICT + " Collision on index " + i + ".");
       }
     } catch (MergeConflictException e) {
       throw e;
     } catch (Exception e) {
-      throw new MergeConflictException("Unexpected exception while merging:\n" + ExceptionUtils.getStackTrace(e));
+      //No details: the message goes into the response, and the values of the differences are stored content
+      throw new MergeConflictException("Unexpected exception while merging the changes with the stored state of the feature.");
     }
     return mergeDiff;
   }

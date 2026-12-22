@@ -146,9 +146,10 @@ public class RestSpaceWriter extends SpaceWriter {
               throw new SQLException(errorMessage, FEATURE_NOT_EXISTS.errorCode, e);
             case "The record {" + TEST_FEATURE_ID + "} exists.", "ERROR: Feature with ID " + TEST_FEATURE_ID + " exists!":
               throw new SQLException(errorMessage, FEATURE_EXISTS.errorCode, e);
-            case "Conflict while merging someConflictingValue with someValue":
-              throw new SQLException(errorMessage, MERGE_CONFLICT_ERROR.errorCode, e);
             default:
+              //The Hub's merge conflict message names no values (Patcher.MERGE_CONFLICT)
+              if (errorMessage != null && errorMessage.startsWith("Conflict while merging"))
+                throw new SQLException(errorMessage, MERGE_CONFLICT_ERROR.errorCode, e);
               throw e;
           }
         }

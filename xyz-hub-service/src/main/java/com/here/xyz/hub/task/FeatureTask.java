@@ -680,6 +680,8 @@ public abstract class FeatureTask<T extends Event<?>, X extends FeatureTask<T, ?
     public TaskPipeline<ConditionalOperation> createPipeline() {
       return TaskPipeline.create(this)
           .then(FeatureTaskHandler::resolveSpace)
+          //Before anything is read from the space, the full check follows after loadObjects
+          .then(FeatureAuthorization::authorizeFeatureAccess)
           .then(FeatureTaskHandler::registerRequestMemory)
           .then(FeatureTaskHandler::throttle)
           .then(this::resolveVersionRef)
@@ -687,12 +689,16 @@ public abstract class FeatureTask<T extends Event<?>, X extends FeatureTask<T, ?
           .then(FeatureTaskHandler::checkPreconditions)
           .then(FeatureTaskHandler::prepareModifyFeatureOp)
           .then(FeatureTaskHandler::preprocessConditionalOp)
+          //The strategies of the entries are known now, the features aren't loaded yet
+          .then(FeatureAuthorization::authorizeStrategies)
           .then(FeatureTaskHandler::loadObjects)
+          //Right after loading: the operations of the entries, and so the required rights, depend only on the loaded features and
+          //the strategies. Every response that depends on the stored features (404, 409, 400) comes after this check.
+          .then(Authorization::authorizeComposite)
+          .then(FeatureAuthorization::authorize)
           .then(FeatureTaskHandler::verifyResourceExists)
           .then(FeatureTaskHandler::updateTags)
           .then(FeatureTaskHandler::processConditionalOp)
-          .then(Authorization::authorizeComposite)
-          .then(FeatureAuthorization::authorize)
           .then(FeatureTaskHandler::enforceUsageQuotas)
           .then(FeatureTaskHandler::extractUnmodifiedFeatures)
           .then(FeatureTaskHandler::injectMinVersion)
