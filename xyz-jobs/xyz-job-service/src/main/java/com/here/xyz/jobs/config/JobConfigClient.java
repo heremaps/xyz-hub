@@ -172,6 +172,16 @@ public abstract class JobConfigClient implements Initializable {
   public abstract Future<Void> updateStatus(Job job, State expectedPreviousState);
 
   /**
+   * Updates the status, the access plan and the calculated resource loads of the specified job atomically, by ensuring a specific
+   * previous state. Nothing else of the job is changed.
+   * @param job The job of which to update the status object, the access plan and the resource loads
+   * @param expectedPreviousState The previous state of the job's status or null if the previous state should not be checked
+   * @return A future which succeeds if the update was performed and fails if there was an error or the previous state was not matching
+   *  (see {@link #isStateConflict(Throwable)})
+   */
+  public abstract Future<Void> updateStatusAndAccessPlan(Job job, State expectedPreviousState);
+
+  /**
    * Updates only the pending reason in the status of the specified job ({@link RuntimeStatus#getPendingReason()}).
    * The update is conditional on the job's stored state being PENDING. It does not change the status' update time
    * ({@link RuntimeStatus#getUpdatedAt()}), nor any other part of the job.
@@ -182,6 +192,30 @@ public abstract class JobConfigClient implements Initializable {
    *  not PENDING (see {@link #isStateConflict(Throwable)})
    */
   public abstract Future<Void> updatePendingReason(Job job, PendingReason pendingReason);
+
+  /**
+   * Updates the pending reason in the status of the specified job ({@link RuntimeStatus#getPendingReason()}) and its access plan in
+   * one write. Like {@link #updatePendingReason(Job, PendingReason)}, the update is conditional on the job's stored state being PENDING
+   * and does not change the status' update time. Nothing else of the job is changed, also not its steps or its resource loads.
+   *
+   * @param job The job of which to store the access plan, a null access plan removes the stored one
+   * @param pendingReason The new pending reason, must not be null
+   * @return A future which succeeds if the update was performed and fails if there was an error or the stored state of the job was
+   *  not PENDING (see {@link #isStateConflict(Throwable)})
+   */
+  public abstract Future<Void> updatePendingReasonAndAccessPlan(Job job, PendingReason pendingReason);
+
+  /**
+   * Updates only the number of transient replan failures of the specified job ({@link Job#getTransientReplanFailures()}).
+   * Like {@link #updatePendingReason(Job, PendingReason)}, the update is conditional on the job's stored state being PENDING and does
+   * not change the status' update time, nor any other part of the job.
+   *
+   * @param job The job of which to update the number
+   * @param transientReplanFailures The new number, 0 removes the stored one
+   * @return A future which succeeds if the update was performed and fails if there was an error or the stored state of the job was
+   *  not PENDING (see {@link #isStateConflict(Throwable)})
+   */
+  public abstract Future<Void> updateTransientReplanFailures(Job job, int transientReplanFailures);
 
   /**
    * Updates only one step of the specified job without overwriting the whole job configuration.

@@ -215,6 +215,27 @@ public class InMemJobConfigClient extends JobConfigClient {
   }
 
   @Override
+  public synchronized Future<Void> updateStatusAndAccessPlan(Job job, State expectedPreviousState) {
+    Job storedJob = copy(jobMap.get(job.getId()));
+    if (expectedPreviousState != null && (storedJob == null || storedJob.getStatus().getState() != expectedPreviousState))
+      return Future.failedFuture(stateConflict(job, expectedPreviousState));
+    if (storedJob == null) {
+      jobMap.put(job.getId(), copy(job));
+      return Future.succeededFuture();
+    }
+    Map<String, Object> storedJobData = storedJob.toMap(Static.class);
+    Map<String, Object> jobData = job.toMap(Static.class);
+    storedJobData.put("status", job.getStatus().toMap());
+    for (String field : List.of("accessPlan", "calculatedResourceLoads"))
+      if (jobData.get(field) != null)
+        storedJobData.put(field, jobData.get(field));
+      else
+        storedJobData.remove(field);
+    jobMap.put(job.getId(), XyzSerializable.fromMap(storedJobData, Job.class));
+    return Future.succeededFuture();
+  }
+
+  @Override
   public synchronized Future<Void> updatePendingReason(Job job, PendingReason pendingReason) {
     Job storedJob = copy(jobMap.get(job.getId()));
     if (storedJob == null || storedJob.getStatus().getState() != State.PENDING)
@@ -224,6 +245,39 @@ public class InMemJobConfigClient extends JobConfigClient {
     storedJob.getStatus()
         .withPendingReason(pendingReason)
         .setUpdatedAt(jobMap.get(job.getId()).getStatus().getUpdatedAt());
+    jobMap.put(job.getId(), storedJob);
+    return Future.succeededFuture();
+  }
+
+  @Override
+  public synchronized Future<Void> updatePendingReasonAndAccessPlan(Job job, PendingReason pendingReason) {
+    Job storedJob = jobMap.get(job.getId());
+    if (storedJob == null || storedJob.getStatus().getState() != State.PENDING)
+      return Future.failedFuture(stateConflict(job, State.PENDING));
+    Map<String, Object> storedJobData = storedJob.toMap(Static.class);
+    Object accessPlan = job.toMap(Static.class).get("accessPlan");
+    if (accessPlan != null)
+      storedJobData.put("accessPlan", accessPlan);
+    else
+      storedJobData.remove("accessPlan");
+    Job updatedJob = XyzSerializable.fromMap(storedJobData, Job.class);
+    //Like the DynamoJobConfigClient, keep the stored update time (the deserialization may have touched the status)
+    updatedJob.getStatus()
+        .withPendingReason(pendingReason)
+        .setUpdatedAt(storedJob.getStatus().getUpdatedAt());
+    jobMap.put(job.getId(), updatedJob);
+    return Future.succeededFuture();
+  }
+
+  @Override
+  public synchronized Future<Void> updateTransientReplanFailures(Job job, int transientReplanFailures) {
+    Job storedJob = copy(jobMap.get(job.getId()));
+    if (storedJob == null || storedJob.getStatus().getState() != State.PENDING)
+      return Future.failedFuture(stateConflict(job, State.PENDING));
+
+    storedJob.setTransientReplanFailures(transientReplanFailures);
+    //Like the DynamoJobConfigClient, keep the stored update time (the deserialization of the copy may have touched the status)
+    storedJob.getStatus().setUpdatedAt(jobMap.get(job.getId()).getStatus().getUpdatedAt());
     jobMap.put(job.getId(), storedJob);
     return Future.succeededFuture();
   }

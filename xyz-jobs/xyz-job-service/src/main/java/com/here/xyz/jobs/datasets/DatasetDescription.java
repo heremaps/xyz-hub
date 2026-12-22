@@ -36,6 +36,7 @@ import com.here.xyz.jobs.datasets.filters.FilteringSource;
 import com.here.xyz.filters.Filters;
 import com.here.xyz.jobs.datasets.streams.Notifications;
 import com.here.xyz.jobs.steps.Config;
+import com.here.xyz.jobs.steps.JobCompiler.CompilationError;
 import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.models.hub.Ref;
 import com.here.xyz.models.hub.Space.Extension;
@@ -103,6 +104,32 @@ public abstract class DatasetDescription implements Typed {
     return Future.succeededFuture();
   }
 
+  /**
+   * Replaces each version ref of this dataset by its pin in the specified record, and resolves and records the refs that are not
+   * pinned yet.
+   * {@link com.here.xyz.jobs.steps.JobCompiler#compile(com.here.xyz.jobs.Job)} calls it on a copy of the source before each
+   * compilation of a job whose compiler supports to be compiled again right before the start (see
+   * {@link com.here.xyz.jobs.steps.compiler.JobCompilationInterceptor#supportsReplan()}), so that all compilations of the job read
+   * the same versions.
+   * The default implementation has nothing to pin.
+   *
+   * @param pinRecord The pins of the job, to be filled with the pins of the refs that are not pinned yet
+   * @return A future that succeeds when all refs of this dataset are pinned
+   */
+  public Future<Void> pin(PinRecord pinRecord) {
+    return Future.succeededFuture();
+  }
+
+  /**
+   * A map, identified by its ID, read at its version ref.
+   * <p>
+   * Its version ref is not pinned (see {@link #pin(PinRecord)}): the Hub resolves version refs only for spaces, and nothing in the job
+   * service defines which versioned resource the ID of a map refers to. Resolving the ID as a space ID would pin the version of a space
+   * that happens to have that ID, or fail if there is none. None of the compilers of the job service reads a map.
+   * A compiler that supports the replan (see {@link com.here.xyz.jobs.steps.compiler.JobCompilationInterceptor#supportsReplan()}) and
+   * reads a map has to pin it itself, e.g., with a subclass that overrides {@link #pin(PinRecord)}. Otherwise, each compilation of its
+   * jobs resolves the ref again.
+   */
   public static class Map extends Identifiable implements VersionedSource<Map> {
     private Ref versionRef = new Ref(Ref.HEAD);
 
@@ -196,6 +223,41 @@ public abstract class DatasetDescription implements Typed {
             this.extendedSpaceId = Optional.ofNullable(extendedSpaceId);
             return Future.succeededFuture();
           });
+    }
+
+    /**
+     * Pins the version ref of this space, unless it is null or depicts all versions.
+     * A ref that is not pinned yet is resolved in the context of the space's filters, which is the context that the steps resolve the
+     * ref with (see TaskedSpaceBasedStep#prepare).
+     */
+    @Override
+    public Future<Void> pin(PinRecord pinRecord) {
+      Ref ref = getVersionRef();
+      if (ref == null || ref.isAllVersions() || getKey() == null)
+        return Future.succeededFuture();
+      Ref existingPin = pinRecord.getPinnedRef(getKey(), ref);
+      Future<Ref> pinned = existingPin != null ? Future.succeededFuture(existingPin) : resolveVersionRef(ref).map(resolvedRef -> {
+        pinRecord.putPinnedRef(getKey(), ref, resolvedRef);
+        return resolvedRef;
+      });
+      return pinned.map(pinnedRef -> {
+        setVersionRef(pinnedRef);
+        return null;
+      });
+    }
+
+    private Future<Ref> resolveVersionRef(Ref ref) {
+      if (ref.isOnlyNumeric())
+        return Future.succeededFuture(ref);
+      return ASYNC.run(() -> {
+        try {
+          return HubWebClient.getInstance(Config.instance.HUB_ENDPOINT).resolveRef(getId(),
+              getFilters() != null ? getFilters().getContext() : null, ref);
+        }
+        catch (WebClientException e) {
+          throw new CompilationError("Unable to pin the version ref \"" + ref + "\" of space " + getId() + ": " + e.getMessage(), e);
+        }
+      });
     }
 
     public Future<String> loadExtendedId() {
