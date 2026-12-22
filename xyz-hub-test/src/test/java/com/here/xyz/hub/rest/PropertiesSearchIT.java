@@ -20,6 +20,7 @@
 package com.here.xyz.hub.rest;
 
 import static com.here.xyz.hub.auth.TestAuthenticator.AuthProfile.ACCESS_OWNER_1_ADMIN;
+import static com.here.xyz.hub.auth.TestAuthenticator.TEST_SUFFIX;
 import static com.here.xyz.hub.connectors.test.TestStorageConnector.ILLEGAL_ARGUMENT_SPACE;
 import static com.here.xyz.util.service.BaseHttpServerVerticle.HeaderValues.APPLICATION_GEO_JSON;
 import static com.here.xyz.util.service.BaseHttpServerVerticle.HeaderValues.APPLICATION_JSON;
@@ -320,9 +321,11 @@ public class PropertiesSearchIT extends TestSpaceWithFeature {
 
   @Test
   public void errorTest() {
-    cleanUpId = ILLEGAL_ARGUMENT_SPACE;
+    //VPropertiesSearchIT inherits this test, and failsafe may run both classes at once in different forks
+    final String spaceId = ILLEGAL_ARGUMENT_SPACE + TEST_SUFFIX;
+    cleanUpId = spaceId;
     createSpace(new JsonObject()
-        .put("id", ILLEGAL_ARGUMENT_SPACE)
+        .put("id", spaceId)
         .put("title", "My Demo Space")
         .put("storage", new JsonObject().put("id", "test"))
         .toString());
@@ -331,7 +334,7 @@ public class PropertiesSearchIT extends TestSpaceWithFeature {
         .accept(APPLICATION_GEO_JSON)
         .headers(getAuthHeaders(ACCESS_OWNER_1_ADMIN))
         .when()
-        .get(getSpacesPath() + "/" + ILLEGAL_ARGUMENT_SPACE + "/search?p.capacity=gt=50000")
+        .get(getSpacesPath() + "/" + spaceId + "/search?p.capacity=gt=50000")
         .then()
         .statusCode(400);
   }
