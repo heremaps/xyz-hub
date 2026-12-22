@@ -36,12 +36,30 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.here.xyz.XyzSerializable;
 import com.here.xyz.events.UpdateStrategy;
 import com.here.xyz.jobs.steps.Config;
+import com.here.xyz.jobs.steps.S3DataFile;
 import com.here.xyz.jobs.steps.execution.StepException;
+import com.here.xyz.jobs.steps.impl.transport.TaskedSpaceBasedStep.FinalizedTaskItem;
+import com.here.xyz.jobs.steps.impl.transport.rows.RowsManifest;
+import com.here.xyz.jobs.steps.impl.transport.rows.RowsManifest.RowsFile;
+import com.here.xyz.jobs.steps.impl.transport.tasks.TaskPayload;
+import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.ImportInput;
+import com.here.xyz.jobs.steps.impl.transport.tasks.outputs.ImportOutput;
+import com.here.xyz.jobs.steps.impl.transport.tools.ImportFilesQuickValidator.RowsFileHead;
+import com.here.xyz.jobs.steps.inputs.Input;
+import com.here.xyz.jobs.steps.inputs.UploadUrl;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import software.amazon.awssdk.core.exception.SdkClientException;
 import com.here.xyz.util.service.BaseHttpServerVerticle.ValidationException;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class TaskedImportWriterModeTest {
 
@@ -132,6 +150,161 @@ class TaskedImportWriterModeTest {
       step.setExpressImport(expressImport);
 
       assertThrows(StepException.class, step::useExpressImport);
+    }
+  }
+  @Test
+  void theRowFormatUsesTheFeatureWriterOnlyForACompositeLayer() {
+    assertFalse(TaskedImportFilesToSpace.usesFeatureWriter(ROWS_JSONB_V1, 0, false));
+    //The rows already loaded into the detached head must not switch a resumed load to the FeatureWriter
+    assertFalse(TaskedImportFilesToSpace.usesFeatureWriter(ROWS_JSONB_V1, 10, false));
+    assertTrue(TaskedImportFilesToSpace.usesFeatureWriter(ROWS_JSONB_V1, 0, true));
+    assertTrue(TaskedImportFilesToSpace.usesFeatureWriter(GEOJSON, 10, false));
+    assertFalse(TaskedImportFilesToSpace.usesFeatureWriter(GEOJSON, 0, false));
+    //The writer capacity and the task count of an import into an empty layer apply to the row format as well
+    assertTrue(TaskedImportFilesToSpace.requestsWriterCapacity(TaskedImportFilesToSpace.usesFeatureWriter(ROWS_JSONB_V1, 0, false),
+        2L << 30, 1L << 30));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"22P04", "22P02", "22003", "22023", "22021", "23502"})
+  void aContentErrorOfTheCopyIsFatalOnlyForTheRowFormat(String sqlState) {
+    assertFalse(TaskedImportFilesToSpace.isRetryableFailure(ROWS_JSONB_V1, sqlState));
+    assertTrue(TaskedImportFilesToSpace.isRetryableFailure(GEOJSON, sqlState));
+    assertTrue(TaskedImportFilesToSpace.isRetryableFailure(FAST_IMPORT_INTO_EMPTY, sqlState));
+  }
+
+  @Test
+  void otherFailuresOfTheRowFormatStayRetryable() {
+    for (String sqlState : new String[] {"08006", "38000", "XX000", null})
+      assertTrue(TaskedImportFilesToSpace.isRetryableFailure(ROWS_JSONB_V1, sqlState), sqlState);
+  }
+
+  @Test
+  void theLoadedRowsMustMatchTheManifest() {
+    TaskedImportFilesToSpace.checkLoadedRowCount(List.of());
+    TaskedImportFilesToSpace.checkLoadedRowCount(List.of(item(3L, 3), item(2L, 2)));
+    StepException mismatch = assertThrows(StepException.class,
+        () -> TaskedImportFilesToSpace.checkLoadedRowCount(List.of(item(3L, 3), item(3L, 2))));
+    assertFalse(mismatch.isRetryable());
+    assertEquals("Loaded 5 rows, the manifest lists 6", mismatch.getMessage());
+    assertFalse(assertThrows(StepException.class, () -> TaskedImportFilesToSpace.checkLoadedRowCount(List.of(item(null, 2))))
+        .isRetryable());
+  }
+
+  @Test
+  void aTaskItemWithoutRowCountDeserializesWithNull() throws Exception {
+    TaskPayload input = XyzSerializable.deserialize("{\"type\":\"ImportInput\",\"s3Bucket\":\"b\",\"s3Key\":\"k\","
+        + "\"s3Region\":\"r\",\"fileByteSize\":1,\"targetVersion\":2}", TaskPayload.class);
+    assertEquals(new ImportInput("b", "k", "r", 1, 2, null), input);
+  }
+
+  @Test
+  void parsesTheVersionDefaultOfTheDetachedHead() {
+    assertEquals(5, TaskedImportFilesToSpace.parseVersionDefault("5"));
+    assertEquals(5, TaskedImportFilesToSpace.parseVersionDefault("'5'::bigint"));
+    assertThrows(StepException.class, () -> TaskedImportFilesToSpace.parseVersionDefault("nextval('x')"));
+  }
+
+  @Test
+  void aValidManifestAndFirstLinePass() {
+    ManifestStep step = new ManifestStep(manifest(2, file(1, 2)), "a\t{}\t\\N\t1\n");
+    assertEquals(2L, step.loadAndValidateManifest(true).rowCount());
+    assertEquals(1, step.firstLineReads);
+    step.loadAndValidateManifest(false);
+    assertEquals(1, step.firstLineReads, "A resume does not read the first line again");
+  }
+
+  @Test
+  void aManifestWithoutRowsReadsNoFile() {
+    ManifestStep step = new ManifestStep(manifest(0), List.of(), null);
+    assertEquals(List.of(), step.loadAndValidateManifest(true).files());
+    assertEquals(0, step.firstLineReads);
+  }
+
+  @Test
+  void brokenInputsAreContentErrors() {
+    ManifestStep noManifest = new ManifestStep(manifest(2, file(1, 2)), "a\t{}\t\\N\t1\n");
+    noManifest.inputs.remove(0);
+    assertContentError(noManifest, "_manifest.json");
+    assertContentError(new ManifestStep("{".getBytes(StandardCharsets.UTF_8), List.of(), null), "is invalid");
+    //rowCount differs from the sum of the files
+    assertContentError(new ManifestStep(manifest(3, file(1, 2)), "a\t{}\t\\N\t1\n"), "is invalid");
+    //A first line with three fields
+    assertContentError(new ManifestStep(manifest(2, file(1, 2)), "a\t{}\t1\n"), RowsManifest.fileName(1));
+  }
+
+  @Test
+  void failedReadsAreRetryable() {
+    ManifestStep failingRead = new ManifestStep(manifest(2, file(1, 2)), null);
+    failingRead.readFailure = new IOException("Connection reset");
+    assertTrue(assertThrows(StepException.class, () -> failingRead.loadAndValidateManifest(true)).isRetryable());
+    ManifestStep failingListing = new ManifestStep(manifest(2, file(1, 2)), null);
+    failingListing.listingFailure = SdkClientException.create("Unable to connect");
+    assertTrue(assertThrows(StepException.class, () -> failingListing.loadAndValidateManifest(true)).isRetryable());
+  }
+
+  private static void assertContentError(ManifestStep step, String expectedInMessage) {
+    StepException e = assertThrows(StepException.class, () -> step.loadAndValidateManifest(true));
+    assertFalse(e.isRetryable(), e.getMessage());
+    assertTrue(e.getMessage().contains(expectedInMessage), e.getMessage());
+  }
+
+  private static FinalizedTaskItem<ImportInput, ImportOutput> item(Long expectedRows, long loadedRows) {
+    return new FinalizedTaskItem<>(1, new ImportInput("b", "k", "r", 1, 1, expectedRows),
+        new ImportOutput(loadedRows + " rows imported", 1, 1));
+  }
+
+  private static RowsFile file(long fileNo, long rows) {
+    return new RowsFile(RowsManifest.fileName(fileNo), fileNo, rows, 10L);
+  }
+
+  private static byte[] manifest(long rowCount, RowsFile... files) {
+    return new RowsManifest(RowsManifest.FORMAT, 1, "test", 1L, false, rowCount, 0L, 0L, null, List.of(files)).toJson();
+  }
+
+  /**
+   * An import of row files whose listing, manifest and first line come from memory.
+   */
+  private static class ManifestStep extends TaskedImportFilesToSpace {
+    private static final String PREFIX = "job/convert/outputs/rows/";
+    final List<Input> inputs = new ArrayList<>();
+    final byte[] manifest;
+    final String firstLine;
+    int firstLineReads;
+    IOException readFailure;
+    RuntimeException listingFailure;
+
+    ManifestStep(byte[] manifest, String firstLine) {
+      this(manifest, List.of(file(1, 2)), firstLine);
+    }
+
+    ManifestStep(byte[] manifest, List<RowsFile> files, String firstLine) {
+      this.manifest = manifest;
+      this.firstLine = firstLine;
+      withFormat(ROWS_JSONB_V1);
+      inputs.add(new UploadUrl().withS3Bucket("bucket").withS3Key(PREFIX + RowsManifest.MANIFEST_NAME).withByteSize(manifest.length));
+      for (RowsFile file : files)
+        inputs.add(new UploadUrl().withS3Bucket("bucket").withS3Key(PREFIX + file.name()).withByteSize(file.uncompressedBytes()));
+    }
+
+    @Override
+    protected List<Input> loadRowsInputs() {
+      if (listingFailure != null)
+        throw listingFailure;
+      return inputs;
+    }
+
+    @Override
+    protected byte[] loadManifestContent(String bucket, String key) {
+      return manifest;
+    }
+
+    @Override
+    protected RowsFileHead readFirstRowsLine(S3DataFile file) throws IOException {
+      firstLineReads++;
+      if (readFailure != null)
+        throw readFailure;
+      return new RowsFileHead(firstLine.getBytes(StandardCharsets.UTF_8), true, null);
     }
   }
 }

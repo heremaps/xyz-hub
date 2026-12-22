@@ -320,4 +320,11 @@ class ImportQueryBuilderTest {
         + "ALTER COLUMN operation DROP DEFAULT", ImportQueryBuilder.buildDropImportColumnDefaultsQuery("xyz", "t_head")
         .withLabelsEnabled(false).substitute().text());
   }
+
+  @Test
+  void setsTheColumnDefaultsOfTheLoadWithAnEscapedAuthor() {
+    assertEquals("ALTER TABLE \"xyz\".\"t_head\" ALTER COLUMN version SET DEFAULT 7, ALTER COLUMN author SET DEFAULT 'o''wner', "
+        + "ALTER COLUMN operation SET DEFAULT 'I'", ImportQueryBuilder.buildSetImportColumnDefaultsQuery("xyz", "t_head", 7, "o'wner")
+        .withLabelsEnabled(false).substitute().text());
+  }
 }
