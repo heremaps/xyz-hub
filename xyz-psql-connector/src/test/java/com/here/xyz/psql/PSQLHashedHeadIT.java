@@ -223,6 +223,37 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
   }
 
   @Test
+  public void fullStatisticsOfAHashedHeadSumTheLeavesBehindALegacyCopyOnTheSearchPath() throws Exception {
+    //As on databases with copies of the statistics functions in "public" from before the script schemas, which comes first on the
+    //connector's search path. Created in a transaction that is rolled back, so that no other test sees the copy.
+    String legacySchema = PREFIX + "_legacy";
+    try (Connection connection = LAMBDA.dataSourceProvider.getWriter().getConnection();
+        Statement statement = connection.createStatement()) {
+      connection.setAutoCommit(false);
+      try {
+        statement.execute("CREATE SCHEMA \"" + legacySchema + "\"");
+        statement.execute("""
+            CREATE FUNCTION "%s".xyz_statistic_xl_space(schema TEXT, spaceid TEXT, tablesamplecnt INTEGER)
+              RETURNS TABLE(tablesize JSONB, geometrytypes JSONB, properties JSONB, tags JSONB, count JSONB, bbox JSONB, searchable TEXT)
+            AS $$ SELECT jsonb_build_object('value', pg_total_relation_size(format('%%I.%%I', schema, spaceid)), 'estimated', true),
+                '{"value": [], "estimated": true}'::JSONB, '{"value": [], "estimated": true}'::JSONB,
+                '{"value": [], "estimated": true}'::JSONB, '{"value": 0, "estimated": true}'::JSONB,
+                '{"value": "", "estimated": true}'::JSONB, 'ALL' $$ LANGUAGE sql
+            """.formatted(legacySchema));
+        statement.execute("SELECT set_config('search_path', '\"" + legacySchema + "\", ' || current_setting('search_path'), true)");
+        long byteSize = queryLong(statement, "SELECT (tablesize->>'value')::BIGINT FROM xyz_statistic_space('" + SCHEMA + "', '"
+            + HASHED + "', false, '{}')");
+        assertEquals(queryLong(statement, "SELECT xyz_tree_total_relation_size(" + regclass(head(HASHED)) + ")"), byteSize);
+        assertTrue(byteSize > 0, "byteSize " + byteSize);
+      }
+      finally {
+        connection.rollback();
+        connection.setAutoCommit(true);
+      }
+    }
+  }
+
+  @Test
   public void fullStatisticsOfASingleHeadAreTodays() throws Exception {
     StatisticsResponse statistics = fullStatistics(SINGLE);
     long reltuples = queryLong("SELECT reltuples::BIGINT FROM pg_class WHERE oid = " + regclass(head(SINGLE)));

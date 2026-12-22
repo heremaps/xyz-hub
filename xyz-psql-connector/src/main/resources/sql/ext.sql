@@ -1555,11 +1555,16 @@ $BODY$
 
 		estimate_cnt := xyz_tree_reltuples(format('%I.%I', $1, xyz_get_head_table(schema, spaceid))::regclass);
 
-		IF estimate_cnt > big_space_threshold THEN
-			RETURN QUERY EXECUTE 'select * from xyz_statistic_xl_space('''||schema||''', ''' || xyz_get_head_table(schema, spaceid) || ''' , '||tablesamplecnt||')';
-		ELSE
-			RETURN QUERY EXECUTE 'select * from xyz_statistic_xs_space('''||schema||''',''' || xyz_get_head_table(schema, spaceid) || ''')';
-		END IF;
+		/** The size of all leaves of the head, taken here and not from the functions below: the connector's search path has "public"
+		    before the script schemas, and a database can hold legacy copies of xyz_statistic_xl_space and xyz_statistic_xs_space in
+		    "public", which take pg_total_relation_size() of the head, 0 for a hash-partitioned head. xyz_tree_total_relation_size()
+		    exists only in the script schemas. */
+		RETURN QUERY EXECUTE 'select jsonb_build_object(''value'', xyz_tree_total_relation_size($1), ''estimated'', true), '
+			|| 's.geometrytypes, s.properties, s.tags, s.count, s.bbox, s.searchable from '
+			|| CASE WHEN estimate_cnt > big_space_threshold
+				THEN 'xyz_statistic_xl_space('''||schema||''', ''' || xyz_get_head_table(schema, spaceid) || ''' , '||tablesamplecnt||') s'
+				ELSE 'xyz_statistic_xs_space('''||schema||''',''' || xyz_get_head_table(schema, spaceid) || ''') s' END
+			USING format('%I.%I', schema, xyz_get_head_table(schema, spaceid))::regclass;
         END;
 $BODY$
   LANGUAGE plpgsql VOLATILE;
