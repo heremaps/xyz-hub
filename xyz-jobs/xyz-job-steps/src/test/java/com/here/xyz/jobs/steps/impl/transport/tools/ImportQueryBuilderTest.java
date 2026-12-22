@@ -249,6 +249,28 @@ class ImportQueryBuilderTest {
   }
 
   @Test
+  void loadsTheRowFormatIntoTheHeadPartitionAndTheOtherFormatsAsBefore() {
+    ImportQueryBuilder queryBuilder = importQueryBuilder();
+    ImportInput input = new ImportInput("bucket", "key", "region", 10, 2);
+
+    Map<String, Object> rows = queryBuilder.buildImportTaskQuery(Format.ROWS_JSONB_V1, 1, input, "{}", "lambda", "region", false,
+        "PERFORM 1;").getNamedParameters();
+    Map<String, Object> intoEmptyLayer = queryBuilder.buildImportTaskQuery(Format.GEOJSON, 1, input, "{}", "lambda", "region", false,
+        "PERFORM 1;").getNamedParameters();
+    Map<String, Object> intoTemporaryTable = queryBuilder.buildImportTaskQuery(Format.GEOJSON, 1, input, "{}", "lambda", "region",
+        true, "PERFORM 1;").getNamedParameters();
+
+    assertEquals("xyz.\"target_table_head\"", rows.get("targetTable"));
+    assertEquals("ROWS_JSONB_V1", rows.get("format"));
+    assertEquals(false, rows.get("replaceTargetContents"));
+    assertEquals("xyz.\"target_table\"", intoEmptyLayer.get("targetTable"));
+    assertEquals("GEOJSON", intoEmptyLayer.get("format"));
+    assertEquals(false, intoEmptyLayer.get("replaceTargetContents"));
+    assertEquals("xyz.\"" + queryBuilder.getTemporaryDataTableName(1) + "\"", intoTemporaryTable.get("targetTable"));
+    assertEquals(true, intoTemporaryTable.get("replaceTargetContents"));
+  }
+
+  @Test
   void createsTheTaskTableWithACommittedOutputColumn() {
     assertTrue(importQueryBuilder().buildTaskTableStatement().substitute().text().contains("committed_output JSONB"));
   }

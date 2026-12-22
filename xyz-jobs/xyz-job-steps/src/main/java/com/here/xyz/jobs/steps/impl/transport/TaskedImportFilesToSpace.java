@@ -44,6 +44,7 @@ import com.here.xyz.jobs.steps.Config;
 import com.here.xyz.jobs.steps.S3DataFile;
 import com.here.xyz.jobs.steps.claims.Claim;
 import com.here.xyz.jobs.steps.execution.StepException;
+import com.here.xyz.jobs.steps.execution.db.WriterCapacityMetric;
 import com.here.xyz.jobs.steps.impl.tools.ResourceAndTimeCalculator;
 import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.ImportInput;
 import com.here.xyz.jobs.steps.impl.transport.tasks.outputs.ImportOutput;
@@ -75,6 +76,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.DoubleSupplier;
 
 /**
  * This step imports a set of user provided inputs and imports their data into a specified space. This step produces exactly one output of
@@ -101,9 +103,21 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
     addOutputSets(List.of(new OutputSet(STATISTICS, USER, true), new OutputSet(WRITTEN_COUNTS, SYSTEM, true)));
   }
 
-  //TODO: Work with enriched files which have a custom format. Here we plan to import into empty layers without using Triggers.
+  /**
+   * The format of the input files.
+   * <ul>
+   *   <li>{@link #GEOJSON}: one GeoJSON feature or feature collection per line.</li>
+   *   <li>{@link #FAST_IMPORT_INTO_EMPTY}: CSV rows with all columns of the space table.</li>
+   *   <li>{@link #ROWS_JSONB_V1}: the final rows of an import into an empty layer, as written by the conversion of GeoJSON inputs
+   *   (row format version 1). PostgreSQL COPY text format in UTF-8, one row per line ending with {@code \n}, no header, the
+   *   tab-separated columns {@code id}, {@code jsondata}, {@code geo} (hex EWKB or {@code \N}) and {@code i}. The files are
+   *   uncompressed and are loaded into the head partition of the space table, which provides {@code version}, {@code author} and
+   *   {@code operation} by column defaults. The input set holds the data files {@code rows-<fileNo, 11 digits>.tsv} and the
+   *   manifest {@code _manifest.json} ({@link com.here.xyz.jobs.steps.impl.transport.rows.RowsManifest}).</li>
+   * </ul>
+   */
   public enum Format {
-    GEOJSON, FAST_IMPORT_INTO_EMPTY
+    GEOJSON, FAST_IMPORT_INTO_EMPTY, ROWS_JSONB_V1
   }
 
   @JsonView({Internal.class, Static.class})
@@ -144,6 +158,30 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
 
   @JsonView({Internal.class, Static.class})
   private Boolean expressImport;
+
+  /**
+   * Whether this import requests the raised minimum capacity of its database writer, see {@link #decideWriterCapacityRequest()}.
+   * The job service reads it from the job store.
+   */
+  @JsonView({Internal.class, Static.class})
+  private boolean writerCapacityRequested;
+
+  //When the import has requested the raised writer capacity (epoch ms), 0 if it did not request it.
+  //NOTE: status.startedAt can not be used instead, it gets reset by every RUNNING heartbeat of a STATE_CHECK.
+  @JsonView({Internal.class, Static.class})
+  private long writerCapacityRequestedAt = 0;
+
+  @JsonView({Internal.class, Static.class})
+  private String writerClusterId;
+
+  @JsonView({Internal.class, Static.class})
+  private long inputByteSize = -1;
+
+  @JsonView({Internal.class, Static.class})
+  private int inputFileCount = -1;
+
+  @JsonIgnore
+  private boolean writerCapacityReachedLogged;
 
   //Compilers can decide max allowed import size. Set default to 200G for normal use-case
   @JsonIgnore
@@ -280,6 +318,195 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
     return limit != null && limit > 0 && useFeatureWriter() && !useExpressImport() ? limit : null;
   }
 
+  public boolean isWriterCapacityRequested() {
+    return writerCapacityRequested;
+  }
+
+  public void setWriterCapacityRequested(boolean writerCapacityRequested) {
+    this.writerCapacityRequested = writerCapacityRequested;
+  }
+
+  public TaskedImportFilesToSpace withWriterCapacityRequested(boolean writerCapacityRequested) {
+    setWriterCapacityRequested(writerCapacityRequested);
+    return this;
+  }
+
+  public long getWriterCapacityRequestedAt() {
+    return writerCapacityRequestedAt;
+  }
+
+  public void setWriterCapacityRequestedAt(long writerCapacityRequestedAt) {
+    this.writerCapacityRequestedAt = writerCapacityRequestedAt;
+  }
+
+  public TaskedImportFilesToSpace withWriterCapacityRequestedAt(long writerCapacityRequestedAt) {
+    setWriterCapacityRequestedAt(writerCapacityRequestedAt);
+    return this;
+  }
+
+  public String getWriterClusterId() {
+    return writerClusterId;
+  }
+
+  public void setWriterClusterId(String writerClusterId) {
+    this.writerClusterId = writerClusterId;
+  }
+
+  public TaskedImportFilesToSpace withWriterClusterId(String writerClusterId) {
+    setWriterClusterId(writerClusterId);
+    return this;
+  }
+
+  public long getInputByteSize() {
+    return inputByteSize;
+  }
+
+  public void setInputByteSize(long inputByteSize) {
+    this.inputByteSize = inputByteSize;
+  }
+
+  public TaskedImportFilesToSpace withInputByteSize(long inputByteSize) {
+    setInputByteSize(inputByteSize);
+    return this;
+  }
+
+  public int getInputFileCount() {
+    return inputFileCount;
+  }
+
+  public void setInputFileCount(int inputFileCount) {
+    this.inputFileCount = inputFileCount;
+  }
+
+  public TaskedImportFilesToSpace withInputFileCount(int inputFileCount) {
+    setInputFileCount(inputFileCount);
+    return this;
+  }
+
+  /**
+   * Decides whether this import requests the raised minimum capacity of its database writer and records the decision together with
+   * the input size and the writer's cluster. The job service raises the writer's minimum capacity while such an import (and the index
+   * steps of its layer) runs, see {@link Config#WRITER_CAPACITY_MIN_INPUT_BYTES}.
+   * The size is taken from the actual inputs, not from {@link #getUncompressedUploadBytesEstimation()}, which returns the estimation
+   * a compiler may have set instead.
+   * A resume makes the decision again.
+   */
+  private void decideWriterCapacityRequest() throws WebClientException {
+    List<Input> inputs = loadInputs(UploadUrl.class);
+    Long minInputBytes = Config.instance == null ? null : Config.instance.WRITER_CAPACITY_MIN_INPUT_BYTES;
+    inputByteSize = estimatedUncompressedInputBytes(inputs);
+    inputFileCount = inputs.size();
+    writerCapacityRequested = requestsWriterCapacity(useFeatureWriter(), inputByteSize, minInputBytes);
+    writerClusterId = writerCapacityRequested ? dbWriter().getClusterId() : null;
+    writerCapacityRequestedAt = writerCapacityRequested ? Core.currentTimeMillis() : 0;
+    infoLog(STEP_EXECUTE, "Writer capacity request: requested=" + writerCapacityRequested + " inputBytes=" + inputByteSize
+        + " files=" + inputFileCount + " threshold=" + minInputBytes + " cluster=" + writerClusterId);
+  }
+
+  /**
+   * @return The estimated uncompressed size of all {@link UploadUrl} inputs, see {@link UploadUrl#getEstimatedUncompressedByteSize()}
+   */
+  static long estimatedUncompressedInputBytes(List<? extends Input> inputs) {
+    return inputs.stream()
+        .filter(input -> input instanceof UploadUrl)
+        .mapToLong(input -> ((UploadUrl) input).getEstimatedUncompressedByteSize())
+        .sum();
+  }
+
+  /**
+   * An import into an empty layer (not written with the FeatureWriter) requests the raised writer capacity if its estimated
+   * uncompressed input has at least the configured size.
+   *
+   * @param featureWriter Whether the import writes with the FeatureWriter, i.e., into a layer with data or into a composite layer
+   * @param inputBytes The estimated uncompressed size of the inputs
+   * @param minInputBytes The configured minimum size, null or a value {@code <= 0} if no import requests it
+   */
+  static boolean requestsWriterCapacity(boolean featureWriter, long inputBytes, Long minInputBytes) {
+    return !featureWriter && minInputBytes != null && minInputBytes > 0 && inputBytes >= minInputBytes;
+  }
+
+  /**
+   * The hard limit of {@link Config#EMPTY_LAYER_IMPORT_THREAD_COUNT}. A higher limit needs a change of the task claim path, which holds
+   * the step lock until the claim's commit.
+   */
+  static final int MAX_EMPTY_LAYER_IMPORT_THREAD_COUNT = 64;
+
+  /**
+   * The concurrency limits of an import.
+   *
+   * @param maxThreadCount The limit the ramp-up grows to
+   * @param initialThreadCount The limit at the start of the ramp-up
+   * @param writerCapacityReached Whether the import runs with the task count for a writer with the raised capacity
+   */
+  record EmptyLayerConcurrency(int maxThreadCount, int initialThreadCount, boolean writerCapacityReached) {}
+
+  /**
+   * An import that has requested the raised writer capacity runs with {@link Config#EMPTY_LAYER_IMPORT_THREAD_COUNT} tasks (at most
+   * {@link #MAX_EMPTY_LAYER_IMPORT_THREAD_COUNT}), and without ramp-up if {@link Config#EMPTY_LAYER_IMPORT_NO_RAMP_UP} is set, once the
+   * minimum capacity and the current capacity of its writer are at least {@link Config#EMPTY_LAYER_IMPORT_MIN_WRITER_ACU}.
+   * Otherwise, it keeps the default limits. The current capacity is only read if all other conditions are met.
+   *
+   * @param leased Whether the import has requested the raised writer capacity for a known cluster
+   * @param writerMinUnits The minimum capacity of the writer's cluster
+   * @param writerCurrentUnits Reads the current capacity of the writer, -1 if it is unknown
+   * @param threadCount The setting {@link Config#EMPTY_LAYER_IMPORT_THREAD_COUNT}
+   * @param noRampUp The setting {@link Config#EMPTY_LAYER_IMPORT_NO_RAMP_UP}
+   * @param minWriterAcu The setting {@link Config#EMPTY_LAYER_IMPORT_MIN_WRITER_ACU}
+   * @param defaultMax The default limit the ramp-up grows to
+   * @param defaultInitial The default limit at the start of the ramp-up
+   */
+  static EmptyLayerConcurrency emptyLayerConcurrency(boolean leased, double writerMinUnits, DoubleSupplier writerCurrentUnits,
+      Integer threadCount, Boolean noRampUp, Integer minWriterAcu, int defaultMax, int defaultInitial) {
+    boolean writerCapacityReached = leased
+        && threadCount != null && threadCount > 0
+        && minWriterAcu != null && minWriterAcu > 0
+        && writerMinUnits >= minWriterAcu
+        && writerCurrentUnits.getAsDouble() >= minWriterAcu;
+    if (!writerCapacityReached)
+      return new EmptyLayerConcurrency(defaultMax, defaultInitial, false);
+    int maxThreadCount = Math.min(threadCount, MAX_EMPTY_LAYER_IMPORT_THREAD_COUNT);
+    return new EmptyLayerConcurrency(maxThreadCount, Boolean.TRUE.equals(noRampUp) ? maxThreadCount : defaultInitial, true);
+  }
+
+  @Override
+  protected int getMaxThreadCount() {
+    return currentConcurrency().maxThreadCount();
+  }
+
+  @Override
+  protected int getInitialThreadCount() {
+    return currentConcurrency().initialThreadCount();
+  }
+
+  /**
+   * The concurrency limits valid right now, see {@link #emptyLayerConcurrency(boolean, double, DoubleSupplier, Integer, Boolean, Integer,
+   * int, int)}. Evaluated on every call, so that the limits follow the writer's capacity.
+   */
+  private EmptyLayerConcurrency currentConcurrency() {
+    int defaultMax = super.getMaxThreadCount();
+    int defaultInitial = super.getInitialThreadCount();
+    EmptyLayerConcurrency defaults = new EmptyLayerConcurrency(defaultMax, defaultInitial, false);
+    if (!writerCapacityRequested || writerClusterId == null || Config.instance == null)
+      return defaults;
+    try {
+      Config config = Config.instance;
+      double writerMinUnits = dbWriter().getMinUnits();
+      EmptyLayerConcurrency concurrency = emptyLayerConcurrency(true, writerMinUnits,
+          () -> WriterCapacityMetric.currentWriterUnits(writerClusterId), config.EMPTY_LAYER_IMPORT_THREAD_COUNT,
+          config.EMPTY_LAYER_IMPORT_NO_RAMP_UP, config.EMPTY_LAYER_IMPORT_MIN_WRITER_ACU, defaultMax, defaultInitial);
+      if (concurrency.writerCapacityReached() && !writerCapacityReachedLogged) {
+        writerCapacityReachedLogged = true;
+        infoLog(STEP_EXECUTE, "Writer capacity reached: cluster=" + writerClusterId + " minCapacity=" + writerMinUnits
+            + " maxThreadCount=" + concurrency.maxThreadCount() + " initialThreadCount=" + concurrency.initialThreadCount());
+      }
+      return concurrency;
+    }
+    catch (WebClientException e) {
+      warnLog(STEP_EXECUTE, "Could not check the writer capacity, keeping the default concurrency. Reason: " + e.getMessage());
+      return defaults;
+    }
+  }
+
   @Override
   protected void prepareLazyTables() throws WebClientException, TooManyResourcesClaimed {
     materializeTablesOrFail(space(), FULL);
@@ -287,6 +514,7 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
 
   @Override
   protected void prepareExecution(boolean resume) throws SQLException, TooManyResourcesClaimed, WebClientException {
+    decideWriterCapacityRequest();
     if (!resume) {
       //Fresh execution => retrieve a new version
       targetVersion = getOrIncreaseVersionSequence();
@@ -844,6 +1072,44 @@ public class TaskedImportFilesToSpace extends TaskedSpaceBasedStep<TaskedImportF
         && (tableLayout == null || tableLayout == TableLayout.OLD_LAYOUT);
   }
 
+
+  /**
+   * Whether this import qualifies for the row flow, which converts the inputs into final rows and loads them without the trigger.
+   * It reads the same feature count and extension as {@link #useFeatureWriter()}, but does not call it. The full statistics of the
+   * root table are loaded only if all other conditions hold.
+   *
+   * @see #qualifiesForRowFlow(Format, boolean, TableLayout, long)
+   */
+  public boolean qualifiesForRowFlow() throws WebClientException {
+    boolean hasDataOrExtension = loadTargetSpaceFeatureCount() > 0 || space().getExtension() != null;
+    TableLayout tableLayout = ConnectorParameters.fromMap(loadConnector(space()).params).getTableLayout();
+    return qualifiesForRowFlow(format, hasDataOrExtension, tableLayout, 0)
+        && qualifiesForRowFlow(format, hasDataOrExtension, tableLayout, loadRootMaxVersion());
+  }
+
+  /**
+   * @param hasDataOrExtension Whether the target has features in its head or is a composite layer
+   * @param rootMaxVersion The highest version over the whole root table, including the history; 0 if it holds no row
+   * @return true exactly for a GeoJSON import into a layer of the old table layout (or none) whose root table holds no row and which
+   *  is no composite layer. A layer whose root holds rows while its head is empty does not qualify.
+   */
+  static boolean qualifiesForRowFlow(Format format, boolean hasDataOrExtension, TableLayout tableLayout, long rootMaxVersion) {
+    return format == GEOJSON
+        && !hasDataOrExtension
+        && (tableLayout == null || tableLayout == TableLayout.OLD_LAYOUT)
+        && rootMaxVersion <= 0;
+  }
+
+  /**
+   * @return The highest version over the whole root table, including the history, from the full statistics (the fast statistics
+   *  read only the head); 0 if the root holds no row, as versions start at 1. An unknown version is returned as
+   *  {@link Long#MAX_VALUE}, which does not qualify for the row flow.
+   */
+  private long loadRootMaxVersion() throws WebClientException {
+    StatisticsResponse statistics = loadSpaceStatistics(getSpaceId(), EXTENSION, false);
+    return statistics.getMaxVersion() != null && statistics.getMaxVersion().getValue() != null
+        ? statistics.getMaxVersion().getValue() : Long.MAX_VALUE;
+  }
 
   static boolean isDefaultUpdateStrategy(UpdateStrategy updateStrategy) {
     return updateStrategy != null

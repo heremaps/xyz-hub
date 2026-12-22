@@ -28,10 +28,12 @@
  *   - csv_json_wkb: Returns columns 'jsondata,geo' with default CSV options.
  *   - csv_geojson: Returns column 'jsondata' with default CSV options.
  *   - geojson: Returns column 'jsondata' with custom CSV options (special delimiter and quote).
+ *   - rows_jsonb_v1: Returns the columns 'id,jsondata,geo,i' with the text format: one final row per line, tab-separated,
+ *     \N for NULL, no header (row format version 1 of an import into an empty layer).
  *
  * Raises an exception if the format is not supported.
  *
- * @param format TEXT: The format type (e.g., 'csv_json_wkb', 'csv_geojson', 'geojson').
+ * @param format TEXT: The format type (e.g., 'csv_json_wkb', 'csv_geojson', 'geojson', 'rows_jsonb_v1').
  * @return TABLE(plugin_columns TEXT, plugin_options TEXT)
  */
 CREATE OR REPLACE FUNCTION s3_plugin_config(format TEXT)
@@ -54,9 +56,12 @@ BEGIN
     ELSEIF format = 'fast_import_into_empty' THEN
         plugin_columns := 'id,author,version,operation,jsondata,geo,searchable';
         plugin_options := 'DELIMITER '','' CSV ENCODING  ''UTF8'' QUOTE ''"'' ESCAPE '''''''' ';
+    ELSEIF format = 'rows_jsonb_v1' THEN
+        plugin_columns := 'id,jsondata,geo,i';
+        plugin_options := '(FORMAT text, ENCODING ''UTF8'')';
     ELSE
         RAISE EXCEPTION 'Format ''%'' not supported! ',format
-            USING HINT = 'geojson | csv_geojson | csv_json_wkb are available',
+            USING HINT = 'geojson | csv_geojson | csv_json_wkb | rows_jsonb_v1 are available',
                 ERRCODE = 'XYZ40';
     END IF;
 
@@ -600,6 +605,13 @@ BEGIN
     RETURN import_statistics;
 
     EXCEPTION WHEN OTHERS THEN
+        -- A row file never changes after it was written, so a row the COPY rejects for its content fails the same way on every
+        -- attempt: raise it at once, with the object key. The other formats retry 22P02 and 22P04 as before.
+        IF lower(format) = 'rows_jsonb_v1' AND SQLSTATE IN ('22P04', '22P02', '22003', '22023', '22021', '23502') THEN
+            GET STACKED DIAGNOSTICS error_detail = PG_EXCEPTION_DETAIL;
+            RAISE EXCEPTION 'Import of % failed: %', s3_key, SQLERRM USING ERRCODE = SQLSTATE, DETAIL = error_detail;
+        END IF;
+
         IF NOT is_retryable_s3_error(SQLSTATE, SQLERRM) THEN
             RAISE;
         END IF;

@@ -37,6 +37,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.zip.GZIPInputStream;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -83,6 +85,108 @@ public class ImportFilesQuickValidator {
       catch (IOException e) {
         logger.warn("Error closing the S3 stream of file {}", s3File.getS3Key(), e);
       }
+    }
+  }
+
+  /**
+   * The start of a row file (format ROWS_JSONB_V1), as read by {@link #readRowsFileHead(S3DataFile)}.
+   *
+   * @param prefix The first bytes of the object, at most 4 MiB + 1
+   * @param wholeObject Whether the prefix is the whole object
+   * @param contentEncoding The Content-Encoding metadata of the object, or {@code null}
+   */
+  public record RowsFileHead(byte[] prefix, boolean wholeObject, String contentEncoding) {}
+
+  /**
+   * Reads the start of a row file for {@link #checkRowsFileHead(String, RowsFileHead)}. It checks nothing, so that a caller can tell
+   * a failed read, which is transient, from a broken file, which is a content error.
+   *
+   * @throws IOException or an SDK exception of the S3 client, if the object cannot be read
+   */
+  public static RowsFileHead readRowsFileHead(S3DataFile s3File) throws IOException {
+    //No range: the read is bounded by stopping it, as in validateCompression()
+    ResponseInputStream<GetObjectResponse> s3InputStream = S3Client.getInstance(s3File.getS3Bucket())
+        .streamObjectContent(s3File.getS3Key());
+    try {
+      byte[] prefix = s3InputStream.readNBytes(VALIDATE_LINE_MAX_LINE_SIZE_BYTES + 1);
+      return new RowsFileHead(prefix, prefix.length < VALIDATE_LINE_MAX_LINE_SIZE_BYTES + 1, s3InputStream.response().contentEncoding());
+    }
+    finally {
+      try {
+        S3Client.abortS3Streaming(s3InputStream);
+      }
+      catch (IOException e) {
+        logger.warn("Error closing the S3 stream of file {}", s3File.getS3Key(), e);
+      }
+    }
+  }
+
+  /**
+   * Checks the start of a row file: it must be uncompressed and its first line must be a valid row ({@link #checkRowsLine(String)}).
+   * A first line which is longer than the prefix is not checked: the COPY checks every line.
+   *
+   * @param objectName The name of the object, for the messages
+   * @return One message per broken rule, each naming the object; empty if the start of the file is valid
+   */
+  public static List<String> checkRowsFileHead(String objectName, RowsFileHead head) {
+    List<String> messages = new ArrayList<>();
+    if (head.contentEncoding() != null && !head.contentEncoding().isBlank())
+      messages.add("Row file " + objectName + " has the metadata 'Content-Encoding: " + head.contentEncoding()
+          + "', but row files must be uncompressed and without it.");
+    if (isGzipped(head.prefix()))
+      messages.add("Row file " + objectName + " starts with the gzip bytes 1f 8b, but row files must be uncompressed.");
+    if (!messages.isEmpty())
+      return messages;
+
+    byte[] prefix = head.prefix();
+    int lineEnd = 0;
+    while (lineEnd < prefix.length && prefix[lineEnd] != '\n')
+      lineEnd++;
+    if (lineEnd == prefix.length) {
+      if (head.wholeObject())
+        messages.add("Row file " + objectName + ": the last line does not end with \\n.");
+      else
+        logger.info("Row file {}: first line longer than 4 MiB, field count left to the COPY", objectName);
+      return messages;
+    }
+    for (String message : checkRowsLine(new String(prefix, 0, lineEnd + 1, StandardCharsets.UTF_8)))
+      messages.add("Row file " + objectName + ": " + message);
+    return messages;
+  }
+
+  /**
+   * Checks one line of a row file: four tab-separated fields ({@code id}, {@code jsondata}, {@code geo}, {@code i}), ending with
+   * {@code \n} and not {@code \r\n}, the fourth a positive integer. The messages contain no content of the line.
+   *
+   * @param line The line including its line ending
+   * @return One message per broken rule; empty if the line is valid
+   */
+  public static List<String> checkRowsLine(String line) {
+    List<String> messages = new ArrayList<>();
+    String content = line;
+    if (line.endsWith("\r\n")) {
+      messages.add("the line ends with \\r\\n, expected \\n.");
+      content = line.substring(0, line.length() - 2);
+    }
+    else if (line.endsWith("\n"))
+      content = line.substring(0, line.length() - 1);
+    else
+      messages.add("the line does not end with \\n.");
+
+    String[] fields = content.split("\t", -1);
+    if (fields.length != 4)
+      messages.add("the line has " + fields.length + " tab-separated fields, expected 4 (id, jsondata, geo, i).");
+    else if (!isPositiveLong(fields[3]))
+      messages.add("the fourth field (i) is not a positive integer.");
+    return messages;
+  }
+
+  private static boolean isPositiveLong(String value) {
+    try {
+      return Long.parseLong(value) > 0;
+    }
+    catch (NumberFormatException e) {
+      return false;
     }
   }
 

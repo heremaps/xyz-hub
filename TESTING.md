@@ -85,9 +85,13 @@ mvn -o clean install -Pdocker -DskipTests=true -DdockerComposeFile=docker-compos
 
 AWS_ACCESS_KEY_ID=localstack AWS_SECRET_ACCESS_KEY=localstack AWS_DEFAULT_REGION=us-east-1 \
   ./xyz-jobs/xyz-job-steps/src/main/bash/deployLocalLambda.sh
+AWS_ACCESS_KEY_ID=localstack AWS_SECRET_ACCESS_KEY=localstack AWS_DEFAULT_REGION=us-east-1 \
+  ./xyz-jobs/xyz-job-steps/src/main/bash/deployLocalLambda.sh false xyz-job-steps-fat 'com.here.xyz.jobs.steps.impl.transport.rows.RowConversionWorker::handleRequest' job-step-row-worker
 
 mvn -o verify -DskipTests=false -pl xyz-jobs/xyz-job-steps
 ```
+
+The second deployment is the worker function of the conversion of GeoJSON inputs into rows, from the same jar.
 
 The affected classes call `sendLambdaStepRequestBlock` or `waitTillTaskItemsAreFinalized`:
 `TaskedImportStepTest`, `CopySpaceStepsTest`, `ExportTestBase` and its subclasses, `CreateIndexStepTest`,

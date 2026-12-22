@@ -1,0 +1,15 @@
+{
+  "protocolVersion": 1,
+  "jobId": "job-v1",
+  "stepId": "s_v1",
+  "bucket": "jobs-bucket",
+  "round": 2,
+  "rulesVersion": 1,
+  "run": "7c2",
+  "batch": 7,
+  "attempt": 1,
+  "slots": 50,
+  "subset": [41, 42],
+  "settings": {"retainMetadata": true, "producedAt": 1765843200000, "entityPerLine": "Feature"},
+  "addedByALaterBuild": {"any": "value"}
+}

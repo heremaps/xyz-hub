@@ -54,8 +54,11 @@ import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 public class ImportFromFiles implements JobCompilationInterceptor {
+  private static final Logger logger = LogManager.getLogger();
   public static Set<Class<? extends Space>> allowedTargetTypes = new HashSet<>(Set.of(Space.class));
 
   @Override
@@ -146,6 +149,22 @@ public class ImportFromFiles implements JobCompilationInterceptor {
 
     return wrappedStepGraph;
 
+  }
+
+  /**
+   * @return Whether the job service setting {@code EMPTY_LAYER_IMPORT_FLOW} selects the row flow for imports into empty layers:
+   *  true only for {@code ROWS}, in any case. Without a job service config, for an unset value and for {@code TRIGGER} it is false;
+   *  any other value is logged as an error and gives false, so that a typo keeps the trigger path.
+   */
+  public static boolean rowFlowSelected() {
+    com.here.xyz.jobs.service.Config config = com.here.xyz.jobs.service.Config.instance;
+    String flow = config == null ? null : config.EMPTY_LAYER_IMPORT_FLOW;
+    if (flow == null || flow.isBlank() || flow.equalsIgnoreCase("TRIGGER"))
+      return false;
+    if (flow.equalsIgnoreCase("ROWS"))
+      return true;
+    logger.error("Unknown value \"{}\" of the setting EMPTY_LAYER_IMPORT_FLOW, imports into empty layers use TRIGGER.", flow);
+    return false;
   }
 
   public static CompilationStepGraph compileTaskedImportSteps(TaskedImportFilesToSpace importFilesStep) {

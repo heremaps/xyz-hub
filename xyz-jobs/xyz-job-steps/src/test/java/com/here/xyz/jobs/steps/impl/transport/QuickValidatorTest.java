@@ -24,23 +24,28 @@ import static com.here.xyz.jobs.util.test.StepTestBase.S3ContentType.TEXT_CSV;
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.EntityPerLine.Feature;
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.EntityPerLine.FeatureCollection;
 import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format.GEOJSON;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.here.xyz.Payload;
 import com.here.xyz.jobs.steps.Config;
 import com.here.xyz.jobs.steps.impl.transport.tools.ImportFilesQuickValidator;
+import com.here.xyz.jobs.steps.impl.transport.tools.ImportFilesQuickValidator.RowsFileHead;
 import com.here.xyz.jobs.util.test.StepTestBase;
 import com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.EntityPerLine;
 import com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format;
 import com.here.xyz.jobs.steps.inputs.UploadUrl;
 import com.here.xyz.util.service.BaseHttpServerVerticle.ValidationException;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 
 public class QuickValidatorTest extends StepTestBase {
 
@@ -253,6 +258,33 @@ public class QuickValidatorTest extends StepTestBase {
         .withS3Bucket(Config.instance.JOBS_S3_BUCKET)
         .withS3Key(s3Key)
         .withCompressed(gzip));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void readRowsFileHeadReturnsTheFirstBytesAndTheContentEncoding(boolean gzip) throws IOException {
+    String s3Key = generateTestS3Key("rows-00000000001.tsv");
+    byte[] content = "a1\t{}\t\\N\t16777217\n".getBytes(StandardCharsets.UTF_8);
+    //If gzip is true, the content is compressed and uploaded with "Content-Encoding: gzip"
+    uploadFileToS3(s3Key, TEXT_CSV, content, gzip);
+
+    RowsFileHead head = ImportFilesQuickValidator.readRowsFileHead(rowsFile(s3Key));
+
+    if (gzip)
+      assertTrue(Payload.isGzipped(head.prefix()));
+    else
+      assertArrayEquals(content, head.prefix());
+    assertTrue(head.wholeObject());
+    assertEquals(gzip ? "gzip" : null, head.contentEncoding());
+  }
+
+  @Test
+  public void readRowsFileHeadOfAMissingObjectThrowsTheExceptionOfTheS3Client() {
+    assertThrows(NoSuchKeyException.class, () -> ImportFilesQuickValidator.readRowsFileHead(rowsFile(generateTestS3Key("missing.tsv"))));
+  }
+
+  private static UploadUrl rowsFile(String s3Key) {
+    return new UploadUrl().withS3Bucket(Config.instance.JOBS_S3_BUCKET).withS3Key(s3Key);
   }
 
   private static void checkValidationException(ValidationException e, String message) {

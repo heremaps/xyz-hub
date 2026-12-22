@@ -24,6 +24,7 @@ import static com.here.xyz.jobs.steps.execution.LambdaBasedStep.ExecutionMode.SY
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.here.xyz.jobs.steps.impl.S3MetricsCollectorStep;
 import com.here.xyz.jobs.steps.impl.transport.CompressFiles;
+import com.here.xyz.jobs.steps.impl.transport.rows.RemoveRowFiles;
 import com.here.xyz.jobs.steps.resources.Load;
 import com.here.xyz.util.service.BaseHttpServerVerticle.ValidationException;
 import java.util.List;
@@ -33,7 +34,8 @@ import java.util.List;
  */
 @JsonSubTypes({
     @JsonSubTypes.Type(value = CompressFiles.class),
-    @JsonSubTypes.Type(value = S3MetricsCollectorStep.class)
+    @JsonSubTypes.Type(value = S3MetricsCollectorStep.class),
+    @JsonSubTypes.Type(value = RemoveRowFiles.class)
 })
 public abstract class SyncLambdaStep<T extends SyncLambdaStep> extends LambdaBasedStep<T> {
 
