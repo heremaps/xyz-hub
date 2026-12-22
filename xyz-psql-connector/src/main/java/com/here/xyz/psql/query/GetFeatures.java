@@ -36,14 +36,18 @@ import com.here.xyz.events.SelectiveEvent;
 import com.here.xyz.models.geojson.implementation.FeatureCollection;
 import com.here.xyz.models.hub.Ref;
 import com.here.xyz.psql.DatabaseWriter.ModificationType;
+import com.here.xyz.psql.query.helpers.HashLeafIdGroups;
 import com.here.xyz.responses.XyzResponse;
 import com.here.xyz.util.db.ConnectorParameters;
+import com.here.xyz.util.db.ConnectorParameters.TableLayout;
 import com.here.xyz.util.db.SQLQuery;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 public abstract class GetFeatures<E extends ContextAwareEvent, R extends XyzResponse> extends ExtendedSpace<E, R> {
@@ -52,6 +56,9 @@ public abstract class GetFeatures<E extends ContextAwareEvent, R extends XyzResp
   public static final String NO_GEOMETRY = "!geometry";
   public static long MAX_BIGINT = Long.MAX_VALUE;
   private boolean historyEnabled;
+  //The group of ids of the arm being built by a grouped read, see #buildQuery(E)
+  private List<String> currentIdGroup;
+  private int currentIdGroupNo;
 
   public GetFeatures(E event) throws SQLException, ErrorResponseException {
     super(event);
@@ -59,8 +66,60 @@ public abstract class GetFeatures<E extends ContextAwareEvent, R extends XyzResp
     historyEnabled = event.getVersionsToKeep() > 1;
   }
 
+  /**
+   * Reads the requested ids of a hash-partitioned head by group, one {@code UNION ALL} arm per leaf that holds any of them, so that
+   * each id is looked up in its own leaf only (see {@link HashLeafIdGroups}). Each arm is today's query with every id filter
+   * restricted to the ids of its group. The groups are disjoint, and a composite read decides per id, so the arms together return
+   * exactly the rows of today's query. Today's query is kept for every other case.
+   */
   @Override
   protected SQLQuery buildQuery(E event) throws SQLException, ErrorResponseException {
+    List<List<String>> idGroups = groupsIds(event) ? loadIdGroups(event) : null;
+    if (idGroups == null)
+      return buildSingleQuery(event);
+
+    List<SQLQuery> arms = new ArrayList<>();
+    try {
+      for (int groupNo = 0; groupNo < idGroups.size(); groupNo++) {
+        currentIdGroup = idGroups.get(groupNo);
+        currentIdGroupNo = groupNo;
+        arms.add(buildSingleQuery(event));
+      }
+    }
+    finally {
+      currentIdGroup = null;
+    }
+    return HashLeafIdGroups.unionAll(arms);
+  }
+
+  /**
+   * Whether the ids of this read may be grouped: only for a read by ids of today's columns whose rows need no order or limit across
+   * all ids.
+   */
+  private boolean groupsIds(E event) {
+    return getTableLayout() == TableLayout.OLD_LAYOUT
+        && idsToGroup(event) != null
+        && buildOuterOrderByFragment(event).isEmpty()
+        && buildLimitFragment(event).text().isEmpty();
+  }
+
+  /**
+   * @return The ids to group by hash partition, or null if this read does not filter by {@link #buildIdsFilter(Collection, String)}
+   *  only
+   */
+  protected Collection<String> idsToGroup(E event) {
+    return null;
+  }
+
+  /**
+   * @return The ids of {@link #idsToGroup(ContextAwareEvent)} grouped by the leaf of the head of the space's table, or null to keep
+   *  one filter over all ids
+   */
+  protected List<List<String>> loadIdGroups(E event) {
+    return HashLeafIdGroups.load(getDataSourceProvider(), isUseReadReplica(), getSchema(), getDefaultTable(event), idsToGroup(event));
+  }
+
+  private SQLQuery buildSingleQuery(E event) throws SQLException, ErrorResponseException {
     SQLQuery filterWhereClause = buildFilterWhereClause(event);
 
     SQLQuery query;
@@ -161,6 +220,13 @@ public abstract class GetFeatures<E extends ContextAwareEvent, R extends XyzResp
    * Builds an ID filter with a caller-specific parameter name to avoid collisions in composed queries.
    */
   protected SQLQuery buildIdsFilter(Collection<String> ids, String parameterName) {
+    if (currentIdGroup != null) {
+      //An arm of a grouped read: only the requested ids of the arm's group, one parameter name per arm
+      Set<String> requested = ids instanceof Set<String> idSet ? idSet : new HashSet<>(ids);
+      return HashLeafIdGroups.buildIdListFilter(currentIdGroup.stream().filter(requested::contains).toList(),
+          parameterName + "_g" + currentIdGroupNo);
+    }
+
     return new SQLQuery("id = ANY(#{" + parameterName + "})")
         .withNamedParameter(parameterName, ids.toArray(new String[0]));
   }
