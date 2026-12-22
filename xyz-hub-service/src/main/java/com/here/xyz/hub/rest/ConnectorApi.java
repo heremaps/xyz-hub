@@ -99,7 +99,7 @@ public class ConnectorApi extends Api {
                 if (ar.failed()) {
                   sendErrorResponse(context, ar.cause());
                 } else {
-                  sendResponse(context, OK, ar.result());
+                  sendResponse(context, OK, ConnectorAuthorization.filterManageableConnectors(context, ar.result()));
                 }
               }
           );
@@ -108,7 +108,7 @@ public class ConnectorApi extends Api {
                 if (ar.failed()) {
                   sendErrorResponse(context, ar.cause());
                 } else {
-                  sendResponse(context, OK, ar.result());
+                  sendResponse(context, OK, ConnectorAuthorization.filterManageableConnectors(context, ar.result()));
                 }
               }
           );
@@ -225,12 +225,34 @@ public class ConnectorApi extends Api {
       CompletableFuture.allOf(futureList.toArray(new CompletableFuture[0]))
           .thenRun(() -> {
             try {
+              if (connectorIds == null || connectorIds.isEmpty()) {
+                List<AttributeMap> manageRights = getManageConnectorRights(context);
+                if (manageRights == null || manageRights.isEmpty())
+                  throw new HttpException(FORBIDDEN, "Insufficient rights to list connectors.");
+              }
               evaluateRights(Context.getMarker(context), requestRights, Context.getJWT(context).getXyzHubMatrix());
               handler.handle(Future.succeededFuture());
             } catch (HttpException e) {
               handler.handle(Future.failedFuture(e));
             }
           });
+    }
+
+    private static List<AttributeMap> getManageConnectorRights(RoutingContext context) {
+      XyzHubActionMatrix tokenRights = Context.getJWT(context).getXyzHubMatrix();
+      return tokenRights == null ? null : tokenRights.get(XyzHubActionMatrix.MANAGE_CONNECTORS);
+    }
+
+    private static List<Connector> filterManageableConnectors(RoutingContext context, List<Connector> connectors) {
+      List<AttributeMap> manageRights = getManageConnectorRights(context);
+      return connectors.stream()
+          .filter(connector -> {
+            AttributeMap resource = connector.owner != null
+                ? XyzHubAttributeMap.forIdValues(connector.owner, connector.id)
+                : XyzHubAttributeMap.forIdValues(connector.id);
+            return manageRights.stream().anyMatch(access -> access.matches(resource));
+          })
+          .collect(Collectors.toList());
     }
 
     private static CompletableFuture<Void> checkConnector(RoutingContext context, XyzHubActionMatrix requestRights, String connectorId) {

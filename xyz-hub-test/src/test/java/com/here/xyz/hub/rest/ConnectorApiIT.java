@@ -264,6 +264,41 @@ public class ConnectorApiIT extends RestAssuredTest {
   }
 
   @Test
+  public void listConnectorsRequiresManageRights() {
+    addTestConnector();
+    addConnector(AuthProfile.ACCESS_OWNER_1_WITH_MANAGE_CONNECTORS_WITH_PREFIX_ID,
+        "/xyz/hub/connectors/embeddedConnectorWithOtherId.json")
+        .statusCode(CREATED.code());
+
+    given()
+        .accept(APPLICATION_JSON)
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_1_READ_ALL_FEATURES))
+        .when()
+        .get("/connectors")
+        .then()
+        .statusCode(FORBIDDEN.code());
+
+    given()
+        .accept(APPLICATION_JSON)
+        .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_1_WITH_MANAGE_CONNECTORS_WITH_PREFIX_ID))
+        .when()
+        .get("/connectors")
+        .then()
+        .statusCode(OK.code())
+        .body("id", hasItem("xyz-connector"))
+        .body("id", not(hasItem("test-connector")));
+
+    given()
+        .accept(APPLICATION_JSON)
+        .headers(getAuthHeaders(AuthProfile.ACCESS_ALL))
+        .when()
+        .get("/connectors")
+        .then()
+        .statusCode(OK.code())
+        .body("id", hasItem("test-connector"));
+  }
+
+  @Test
   public void createConnectorWithSufficientAndMorePreciseRights() {
     addTestConnector();
 
