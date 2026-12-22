@@ -1,0 +1,15 @@
+{"id":"f-json","properties":{"a":}}
+{"id":"f-deleted-o","properties":{"@ns:com:here:xyz":{"deleted":"o"}}}
+{"id":"f-deleted-object","properties":{"@ns:com:here:xyz":{"deleted":{}}}}
+{"id":"f-deleted-float","properties":{"@ns:com:here:xyz":{"deleted":1.0}}}
+{"id":"f-nul","properties":{"a":"\u0000"}}
+{"id":"f-surrogate","properties":{"a":"\ud800"}}
+{"id":"f-no-coordinates","geometry":{"type":"Point"}}
+{"id":"f-one-ordinate","geometry":{"type":"Point","coordinates":[1]}}
+{"id":"f-type","geometry":{"type":"Circle","coordinates":[1,2]}}
+{"id":"f-scalar-geometry","geometry":"x"}
+{"id":"f-crs-bowtie","geometry":{"type":"Polygon","coordinates":[[[0,0],[1,1],[1,0.000000001],[0,1],[0,0]]],"crs":{"type":"name","properties":{"name":"EPSG:3857"}}}}
+{"id":"f-crs-empty","geometry":{"type":"Point","coordinates":[1,2],"crs":{}}}
+{"id":"f-crs-empty-properties","geometry":{"type":"Point","coordinates":[1,2],"crs":{"type":"name","properties":{}}}}
+{"id":"f-crs-code-range","geometry":{"type":"Point","coordinates":[1,2],"crs":{"type":"name","properties":{"name":"EPSG:99999999999"}}}}
+{"id":"f-crs-upper-keys-bowtie","geometry":{"type":"Polygon","coordinates":[[[0,0],[1,1],[1,0.000000001],[0,1],[0,0]]],"CRS":{"TYPE":"name","Properties":{"NAME":"EPSG:3857"}}}}

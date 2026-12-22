@@ -130,6 +130,20 @@ public class Config extends BaseConfig {
    * Unset or negative: no SET is sent, the database's value applies.
    */
   public Integer CREATE_INDEX_MAX_PARALLEL_MAINTENANCE_WORKERS;
+  /**
+   * The ARN of the worker function of the conversion of GeoJSON inputs into rows (ConvertGeoJsonToRows). Required for that step.
+   */
+  public String ROW_CONVERSION_WORKER_ARN;
+  /**
+   * The workers one conversion step runs at the same time at most, 1 to 1,000. Unset: 100. Read when a conversion plans, a resume
+   * keeps the value of its plan.
+   */
+  public Integer ROW_CONVERSION_MAX_WORKERS_PER_STEP;
+  /**
+   * The bytes of an uncompressed input one part of a conversion covers, 16 MiB to 256 MiB. Unset: 256 MiB. Read when a conversion
+   * plans, a resume keeps the value of its plan.
+   */
+  public Long ROW_CONVERSION_PART_BYTES;
 
   public List<String> stepPlugins() {
     return fromCommaSeparatedList(STEP_PLUGINS);
