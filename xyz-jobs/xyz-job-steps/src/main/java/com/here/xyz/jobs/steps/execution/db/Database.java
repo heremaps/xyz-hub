@@ -73,15 +73,17 @@ public class Database extends ExecutionResource {
   private DatabaseRole role;
   private String clusterId;
   private String instanceId;
+  private double minUnits;
   private double maxUnits;
   private Map<String, Object> connectorDbSettingsMap;
   private DatabaseSettings dbSettings;
   private DataSourceProvider usedDataSourceProvider;
   private static Set<Database> usedDbs = new HashSet<>();
 
-  private Database(String clusterId, String instanceId, double maxUnits, Map<String, Object> connectorDbSettingsMap) {
+  private Database(String clusterId, String instanceId, double minUnits, double maxUnits, Map<String, Object> connectorDbSettingsMap) {
     this.clusterId = clusterId;
     this.instanceId = instanceId;
+    this.minUnits = minUnits;
     this.maxUnits = maxUnits;
     this.connectorDbSettingsMap = connectorDbSettingsMap;
   }
@@ -224,14 +226,14 @@ public class Database extends ExecutionResource {
 
         if (rdsClusterId == null) {
           logger.warn("No cluster ID detected for hostname of DB \"" + connector.id + "\". Taking it into account as simple writer DB.");
-          databases.add(new Database(null, null, 128, connectorDbSettingsMap)
+          databases.add(new Database(null, null, 0, 128, connectorDbSettingsMap)
               .withName(connector.id)
               .withRole(WRITER));
 
           //TODO: Ensure that we always have a reader for all Databases (by using the read Only user or replica_host if present) and then - if there is none - it is not supported for a good reason
           //Adding a virtual readReplica for local testing (same db but ro user)
           if(connector.id.equals("psql") && (connectorDbSettings.runsLocal())) {
-            databases.add(new Database(null, null, 128, connectorDbSettingsMap)
+            databases.add(new Database(null, null, 0, 128, connectorDbSettingsMap)
                     .withName(connector.id)
                     .withRole(READER));
           }
@@ -243,6 +245,7 @@ public class Database extends ExecutionResource {
               final DatabaseRole role = instance.isClusterWriter() ? WRITER : READER;
 
               databases.add(new Database(rdsClusterId, instance.dbInstanceIdentifier(),
+                      dbCluster.serverlessV2ScalingConfiguration().minCapacity(),
                       dbCluster.serverlessV2ScalingConfiguration().maxCapacity(), connectorDbSettingsMap)
                       .withName(connector.id)
                       .withRole(role));
@@ -304,6 +307,22 @@ public class Database extends ExecutionResource {
   @Override
   protected double getMaxUnits() {
     return maxUnits;
+  }
+
+  /**
+   * @return The ID of the RDS cluster this database belongs to, or null if it does not belong to an RDS cluster (e.g., a local
+   *  database)
+   */
+  public String getClusterId() {
+    return clusterId;
+  }
+
+  /**
+   * @return The minimum capacity (in ACUs) of the cluster's Serverless v2 scaling configuration at the time this database was loaded,
+   *  0 if it does not belong to an RDS cluster
+   */
+  public double getMinUnits() {
+    return minUnits;
   }
 
   @Override

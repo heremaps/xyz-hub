@@ -21,6 +21,7 @@ package com.here.xyz.jobs.util;
 
 import com.here.xyz.util.service.NettyDefaults;
 import com.here.xyz.util.service.aws.AwsClientFactoryBase;
+import software.amazon.awssdk.services.cloudwatch.CloudWatchClient;
 import software.amazon.awssdk.services.cloudwatchevents.CloudWatchEventsClient;
 import software.amazon.awssdk.services.emrserverless.EmrServerlessClient;
 import software.amazon.awssdk.services.s3control.S3ControlClient;
@@ -31,6 +32,7 @@ public class AwsClientFactory extends AwsClientFactoryBase {
   private static SfnClient sfnClient;
   private static SfnAsyncClient asyncSfnClient;
   private static CloudWatchEventsClient cloudwatchEventsClient;
+  private static CloudWatchClient cloudwatchClient;
   private static EmrServerlessClient emrServerlessClient;
   private static S3ControlClient s3ControlClient;
 
@@ -51,6 +53,12 @@ public class AwsClientFactory extends AwsClientFactoryBase {
     if (cloudwatchEventsClient == null)
       cloudwatchEventsClient = prepareClient(CloudWatchEventsClient.builder()).build();
     return cloudwatchEventsClient;
+  }
+
+  public static CloudWatchClient cloudwatchClient() {
+    if (cloudwatchClient == null)
+      cloudwatchClient = prepareClient(CloudWatchClient.builder()).build();
+    return cloudwatchClient;
   }
 
   public static EmrServerlessClient emrServerlessClient() {
