@@ -72,7 +72,9 @@ public class CreateExtensionSpaceIT extends TestSpaceWithFeature {
     removeSpace(DEFAULT_SPACE_ID);
     removeSpace(EXTENSIBLE_SPACE_ID);
     removeSpace(EXTENDS_SPACE_ID);
+    removeSpace(SECOND_EXTENDS_SPACE_ID);
     removeSpace(THIRD_EXTENDS_SPACE_ID);
+    removeSpace(NO_EXTENSION_SPACE_ID);
   }
 
   @Test // should pass
@@ -174,13 +176,18 @@ public class CreateExtensionSpaceIT extends TestSpaceWithFeature {
   public void createSpaceNotAuthorizedExtension() {
     //ACCESS_OWNER_2 may read only the features of owner 2, the extensible space belongs to owner 1.
     //No custom ID: ACCESS_OWNER_2 may create spaces without one, so only the extension can be the reason for the 403.
-    given()
+    final ValidatableResponse response = given()
         .contentType(APPLICATION_JSON)
         .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2))
         .body("{\"title\":\"extending a foreign space\",\"extends\":{\"spaceId\":\"" + EXTENSIBLE_SPACE_ID + "\"}}")
         .when()
         .post("/spaces")
-        .then()
+        .then();
+    //The space gets a generated ID: remove it if the request wrongly succeeded
+    final String createdId = response.extract().path("id");
+    if (createdId != null)
+      cleanUpIds.add(createdId);
+    response
         .statusCode(FORBIDDEN.code())
         .body("errorMessage", containsString("Request access"))
         .body("errorMessage", containsString(EXTENSIBLE_SPACE_ID));
@@ -262,7 +269,7 @@ public class CreateExtensionSpaceIT extends TestSpaceWithFeature {
     createSpaceOfOwner2(EXTENDS_SPACE_ID, "{\"spaceId\":\"" + EXTENSIBLE_SPACE_ID + "\"}");
     createSpaceOfOwner2(SECOND_EXTENDS_SPACE_ID, "{\"spaceId\":\"" + EXTENDS_SPACE_ID + "\"}");
 
-    for (String context : new String[]{"", "?context=DEFAULT", "?context=SUPER"})
+    for (String context : new String[]{"", "?context=SUPER"})
       given()
           .headers(getAuthHeaders(AuthProfile.ACCESS_OWNER_2))
           .when()

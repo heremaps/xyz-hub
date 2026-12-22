@@ -25,6 +25,7 @@ import static io.netty.handler.codec.http.HttpResponseStatus.FORBIDDEN;
 import static io.netty.handler.codec.http.HttpResponseStatus.UNAUTHORIZED;
 
 import com.here.xyz.hub.spi.Modules;
+import com.here.xyz.models.hub.Space;
 import com.here.xyz.hub.task.Task;
 import com.here.xyz.hub.task.TaskPipeline.Callback;
 import com.here.xyz.models.hub.jwt.ActionMatrix;
@@ -89,8 +90,7 @@ public abstract class Authorization {
    * @param requestRights The rights the request requires
    * @param extendedSpaces The spaces the composite space extends, may be null
    */
-  static void requireReadingExtendedSpaces(XyzHubActionMatrix requestRights,
-      Collection<? extends com.here.xyz.models.hub.Space> extendedSpaces) {
+  static void requireReadingExtendedSpaces(XyzHubActionMatrix requestRights, Collection<? extends Space> extendedSpaces) {
     if (extendedSpaces == null)
       return;
     extendedSpaces.stream()

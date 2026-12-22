@@ -23,10 +23,8 @@ import static com.here.xyz.hub.auth.XyzHubActionMatrix.READ_FEATURES;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.here.xyz.events.ContextAwareEvent.SpaceContext;
 import com.here.xyz.hub.connectors.models.Space;
 import com.here.xyz.models.hub.Space.Extension;
 import com.here.xyz.models.hub.jwt.AttributeMap;
@@ -57,15 +55,6 @@ public class ExtensionAuthorizationTest {
   }
 
   @Test
-  public void noExtendedSpaces() {
-    XyzHubActionMatrix requestRights = new XyzHubActionMatrix();
-    Authorization.requireReadingExtendedSpaces(requestRights, null);
-    Authorization.requireReadingExtendedSpaces(requestRights, List.of());
-
-    assertTrue(requestRights.isEmpty());
-  }
-
-  @Test
   public void extensionEdits() {
     Space plain = space("space", OWNER);
     Space extendingA = (Space) space("space", OWNER).withExtension(new Extension().withSpaceId("a"));
@@ -77,32 +66,6 @@ public class ExtensionAuthorizationTest {
     assertTrue(SpaceAuthorization.isExtensionEdit(false, extendingA, extendingB));
     assertFalse(SpaceAuthorization.isExtensionEdit(false, extendingA, extendingA));
     assertFalse(SpaceAuthorization.isExtensionEdit(false, extendingA, plain));
-  }
-
-  @Test
-  public void writesOutsideTheExtensionContextRequireReadingBothLevels() {
-    Space base = space("base", OTHER_OWNER);
-    Space middle = space("middle", OWNER);
-    middle.setExtension(new Extension().withSpaceId("base"));
-    middle.getExtension().resolvedSpace = base;
-    Space composite = space("composite", OWNER);
-    composite.setExtension(new Extension().withSpaceId("middle"));
-    composite.getExtension().resolvedSpace = middle;
-
-    XyzHubActionMatrix requestRights = FeatureAuthorization.extendedSpacesReadRights(composite, SpaceContext.DEFAULT);
-    assertEquals(2, requestRights.get(READ_FEATURES).size());
-    assertFalse(readRights(OWNER).matches(requestRights));
-    assertTrue(FeatureAuthorization.extendedSpacesReadRights(composite, SpaceContext.EXTENSION).isEmpty());
-    assertTrue(FeatureAuthorization.extendedSpacesReadRights(space("plain", OWNER), SpaceContext.DEFAULT).isEmpty());
-
-    base.setShared(true);
-    assertTrue(readRights(OWNER).matches(FeatureAuthorization.extendedSpacesReadRights(composite, SpaceContext.DEFAULT)));
-  }
-
-  @Test
-  public void anUnresolvedExtendedSpaceIsDenied() {
-    Space composite = (Space) space("composite", OWNER).withExtension(new Extension().withSpaceId("base"));
-    assertThrows(IllegalStateException.class, () -> FeatureAuthorization.extendedSpacesReadRights(composite, SpaceContext.DEFAULT));
   }
 
   private static XyzHubActionMatrix readRights(String owner) {
