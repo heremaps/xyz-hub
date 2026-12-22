@@ -32,6 +32,7 @@ import com.here.xyz.util.Hasher;
 import com.here.xyz.util.db.ConnectorParameters.TableLayout;
 import com.here.xyz.util.db.SQLQuery;
 import com.here.xyz.util.db.pg.IndexHelper.SystemIndex;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -47,6 +48,18 @@ public class XyzSpaceTableHelper {
   public static final String GLOBAL_VERSION_PROPERTY_KEY = "globalVersion";
   public static final String REFERENCES_PROPERTY_KEY = "references";
   public static final long HEAD_TABLE_PARTION_COUNT = 10;
+  /**
+   * The number of hash partitions (leaves) of a hash-partitioned head, which the import into an empty layer creates.
+   * Readers do not rely on this constant but take the leaves of a table from the catalog, so a later change of the count only
+   * applies to new tables.
+   */
+  public static final int HASHED_HEAD_LEAF_COUNT = 16;
+  /**
+   * The suffix of the leaves of a hash-partitioned head: they are named {@code <table>_head_h<remainder>}, a name which no
+   * history partition {@code <table>_p<N>} can have.
+   */
+  public static final String HASHED_HEAD_LEAF_SUFFIX = "_h";
+  private static final int MAX_IDENTIFIER_BYTES = 63;
   public static final long PARTITION_SIZE = 100_000;
   public static final String HISTORY_PARTITION_LOCK_TIMEOUT = "200ms";
 
@@ -355,6 +368,85 @@ public class XyzSpaceTableHelper {
     }
 
     throw new IllegalArgumentException("Unsupported Table Layout: " + layout);
+  }
+
+  /**
+   * @return The name of the leaf with the given remainder of the hash-partitioned head of the given space table
+   */
+  public static String hashedHeadLeafName(String rootTable, int remainder) {
+    return rootTable + HEAD_TABLE_SUFFIX + HASHED_HEAD_LEAF_SUFFIX + remainder;
+  }
+
+  /**
+   * Checks that the leaves of a hash-partitioned head of the given space table get distinct names. PostgreSQL truncates names
+   * longer than 63 bytes, so two leaves of a long table name could end up with the same name.
+   *
+   * @throws IllegalArgumentException if there is no leaf or the name of a leaf would be longer than 63 bytes
+   */
+  static void checkHashedHeadNames(String rootTable, int leaves) {
+    if (leaves < 1)
+      throw new IllegalArgumentException("A hashed head needs at least one leaf, got " + leaves);
+    String longestLeafName = hashedHeadLeafName(rootTable, leaves - 1);
+    if (longestLeafName.getBytes(StandardCharsets.UTF_8).length > MAX_IDENTIFIER_BYTES)
+      throw new IllegalArgumentException("The leaf name " + longestLeafName + " of the hashed head of " + rootTable
+          + " is longer than " + MAX_IDENTIFIER_BYTES + " bytes");
+  }
+
+  /**
+   * Replaces the head partition of an empty space table by a head that is hash-partitioned by id into the given number of
+   * leaves {@code <table>_head_h<remainder>}, the head layout of the import into empty layers. For tests and tools: the import
+   * itself uses its own prepare and attach statements.
+   * <p>
+   * The query fails if the table holds any row. The indexes and constraints of the root table cascade to the new leaves.
+   * The query is a single DO block without bind parameters or variables, so its substituted text can be executed as is.
+   * </p>
+   *
+   * @param leaves The number of leaves, e.g. {@link #HASHED_HEAD_LEAF_COUNT}
+   * @param idCollateC Whether to change the collation of the column id of the table and its history partitions to "C" first,
+   *     keeping the storage and compression of the column
+   */
+  public static List<SQLQuery> buildReplaceEmptyHeadWithHashedHeadQueries(String schema, String rootTable, int leaves,
+      boolean idCollateC) {
+    checkHashedHeadNames(rootTable, leaves);
+    String schemaLiteral = "'" + escapeLiteral(schema) + "'";
+    String headTable = rootTable + HEAD_TABLE_SUFFIX;
+    StringBuilder block = new StringBuilder("DO $hh$\n"
+        + "DECLARE\n"
+        + "  root_table TEXT := format('%I.%I', " + schemaLiteral + ", '" + escapeLiteral(rootTable) + "');\n"
+        + "  head_table TEXT := format('%I.%I', " + schemaLiteral + ", '" + escapeLiteral(headTable) + "');\n"
+        + "  has_rows BOOLEAN;\n"
+        + "  restore_statements TEXT[];\n"
+        + "  restore_statement TEXT;\n"
+        + "BEGIN\n"
+        + "  EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s LIMIT 1)', root_table) INTO has_rows;\n"
+        + "  IF has_rows THEN\n"
+        + "    RAISE EXCEPTION 'The space table % is not empty, its head cannot be replaced', root_table;\n"
+        + "  END IF;\n"
+        + "  EXECUTE format('DROP TABLE IF EXISTS %s', head_table);\n");
+    if (idCollateC)
+      //ALTER COLUMN ... TYPE resets the storage and compression of the column, and SET COMPRESSION on the root does not reach
+      //existing partitions, so both are restored on each table of the tree
+      block.append("  SELECT array_agg(format("
+          + "'ALTER TABLE ONLY %I.%I ALTER COLUMN id SET STORAGE %s, ALTER COLUMN id SET COMPRESSION %s', n.nspname, c.relname,\n"
+          + "      CASE a.attstorage WHEN 'p' THEN 'PLAIN' WHEN 'e' THEN 'EXTERNAL' WHEN 'm' THEN 'MAIN' ELSE 'EXTENDED' END,\n"
+          + "      CASE a.attcompression WHEN 'l' THEN 'lz4' WHEN 'p' THEN 'pglz' ELSE 'DEFAULT' END))\n"
+          + "    INTO restore_statements\n"
+          + "    FROM pg_partition_tree(root_table::REGCLASS) t\n"
+          + "      JOIN pg_class c ON c.oid = t.relid\n"
+          + "      JOIN pg_namespace n ON n.oid = c.relnamespace\n"
+          + "      JOIN pg_attribute a ON a.attrelid = t.relid AND a.attname = 'id';\n"
+          + "  EXECUTE format('ALTER TABLE %s ALTER COLUMN id TYPE TEXT COLLATE \"C\"', root_table);\n"
+          + "  FOREACH restore_statement IN ARRAY restore_statements LOOP\n"
+          + "    EXECUTE restore_statement;\n"
+          + "  END LOOP;\n");
+    block.append("  EXECUTE format('CREATE TABLE %s PARTITION OF %s (CONSTRAINT %I CHECK (next_version = 9223372036854775807::BIGINT)) "
+        + "FOR VALUES FROM (max_bigint()) TO (MAXVALUE) PARTITION BY HASH (id)', head_table, root_table, '"
+        + escapeLiteral(headTable + "_nv") + "');\n");
+    for (int remainder = 0; remainder < leaves; remainder++)
+      block.append("  EXECUTE format('CREATE TABLE %I.%I PARTITION OF %s FOR VALUES WITH (MODULUS " + leaves + ", REMAINDER "
+          + remainder + ")', " + schemaLiteral + ", '" + escapeLiteral(hashedHeadLeafName(rootTable, remainder)) + "', head_table);\n");
+    block.append("END $hh$");
+    return List.of(new SQLQuery(block.toString()));
   }
 
   public record TableComment(String spaceId, TableLayout tableLayout) implements XyzSerializable{
