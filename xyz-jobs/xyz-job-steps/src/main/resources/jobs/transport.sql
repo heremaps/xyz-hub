@@ -179,6 +179,7 @@ $BODY$;
  *     aws_s3 raises it if the connection to S3 breaks while the object is being streamed,
  *     e.g. "peer closed connection without sending TLS close_notify". 38000 itself is a generic code
  *     used by extensions and PL handlers, so only the aws_s3 stream failures are matched by message.
+ *     Added also a special case for S3 503 SlowDown.
  */
 CREATE OR REPLACE FUNCTION is_retryable_s3_error(state TEXT, message TEXT)
     RETURNS BOOLEAN
@@ -196,7 +197,8 @@ AS $BODY$
         '58000'
     )
     OR (state = 'XX000' AND COALESCE(message, '') ILIKE '%pre-signed url%')
-    OR (state = '38000' AND COALESCE(message, '') ILIKE 'S3 stream failed%');
+    OR (state = '38000' AND COALESCE(message, '') ILIKE 'S3 stream failed%')
+    OR (state = '38000' AND COALESCE(message, '') ILIKE '%reduce your request rate%');
 $BODY$;
 
 /**
