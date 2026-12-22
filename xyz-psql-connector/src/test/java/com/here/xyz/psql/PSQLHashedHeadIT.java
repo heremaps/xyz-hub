@@ -241,10 +241,13 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
                 '{"value": "", "estimated": true}'::JSONB, 'ALL' $$ LANGUAGE sql
             """.formatted(legacySchema));
         statement.execute("SELECT set_config('search_path', '\"" + legacySchema + "\", ' || current_setting('search_path'), true)");
-        long byteSize = queryLong(statement, "SELECT (tablesize->>'value')::BIGINT FROM xyz_statistic_space('" + SCHEMA + "', '"
-            + HASHED + "', false, '{}')");
+        String[] sizeAndCount = queryString(statement, "SELECT (tablesize->>'value') || ':' || (count->>'value') "
+            + "FROM xyz_statistic_space('" + SCHEMA + "', '" + HASHED + "', false, '{}')").split(":");
+        long byteSize = Long.parseLong(sizeAndCount[0]);
         assertEquals(queryLong(statement, "SELECT xyz_tree_total_relation_size(" + regclass(head(HASHED)) + ")"), byteSize);
         assertTrue(byteSize > 0, "byteSize " + byteSize);
+        assertEquals(queryLong(statement, "SELECT xyz_tree_reltuples(" + regclass(head(HASHED)) + ")::BIGINT"),
+            Long.parseLong(sizeAndCount[1]));
       }
       finally {
         connection.rollback();
@@ -650,6 +653,12 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
     return Long.parseLong(queryString(sql));
   }
 
+  static String queryString(Statement statement, String sql) throws SQLException {
+    try (ResultSet result = statement.executeQuery(sql)) {
+      result.next();
+      return result.getString(1);
+    }
+  }
   static long queryLong(Statement statement, String sql) throws SQLException {
     try (ResultSet result = statement.executeQuery(sql)) {
       result.next();
