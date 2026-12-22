@@ -27,6 +27,8 @@ import static com.here.xyz.jobs.RuntimeInfo.State.RUNNING;
 import static com.here.xyz.jobs.RuntimeInfo.State.SUCCEEDED;
 import static com.here.xyz.jobs.steps.execution.capacity.WriterCapacityTestJobs.INPUT_BYTES;
 import static com.here.xyz.jobs.steps.execution.capacity.WriterCapacityTestJobs.analyze;
+import static com.here.xyz.jobs.steps.execution.capacity.WriterCapacityTestJobs.attach;
+import static com.here.xyz.jobs.steps.execution.capacity.WriterCapacityTestJobs.buildLeafIndexes;
 import static com.here.xyz.jobs.steps.execution.capacity.WriterCapacityTestJobs.createIndex;
 import static com.here.xyz.jobs.steps.execution.capacity.WriterCapacityTestJobs.job;
 import static com.here.xyz.jobs.steps.execution.capacity.WriterCapacityTestJobs.requestingImport;
@@ -72,6 +74,18 @@ class WriterCapacityLeasesTest {
         requestingImport("layer", CLUSTER, NOW, SUCCEEDED),
         createIndex("layer", RUNNING),
         analyze("layer", PENDING))).of(CLUSTER).size());
+  }
+
+  @Test
+  void runningLeafIndexBuildOrAttachOfTheLayerKeepsTheLease() {
+    assertEquals(1, leases(job("job1", RUNNING,
+        requestingImport("layer", CLUSTER, NOW, SUCCEEDED),
+        buildLeafIndexes("layer", RUNNING),
+        attach("layer", PENDING))).of(CLUSTER).size());
+    assertEquals(1, leases(job("job1", RUNNING,
+        requestingImport("layer", CLUSTER, NOW, SUCCEEDED),
+        buildLeafIndexes("layer", SUCCEEDED),
+        attach("layer", RUNNING))).of(CLUSTER).size());
   }
 
   @Test

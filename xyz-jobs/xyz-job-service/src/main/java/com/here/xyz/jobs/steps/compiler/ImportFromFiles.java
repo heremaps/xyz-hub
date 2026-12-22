@@ -20,6 +20,8 @@
 package com.here.xyz.jobs.steps.compiler;
 
 import static com.here.xyz.jobs.steps.Step.InputSet.USER_INPUTS;
+import static com.here.xyz.jobs.steps.impl.transport.BuildHashedHeadIndexes.INDEX_PLAN;
+import static com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace.Format.ROWS_JSONB_V1;
 import static com.here.xyz.util.db.pg.IndexHelper.SystemIndex.NEXT_VERSION;
 import static com.here.xyz.util.db.pg.IndexHelper.SystemIndex.OPERATION;
 import static com.here.xyz.util.db.pg.IndexHelper.SystemIndex.VERSION_ID;
@@ -40,9 +42,13 @@ import com.here.xyz.jobs.steps.Step.InputSet;
 import com.here.xyz.jobs.steps.StepExecution;
 import com.here.xyz.jobs.steps.compiler.tools.IndexCompilerHelper;
 import com.here.xyz.jobs.steps.impl.AnalyzeSpaceTable;
+import com.here.xyz.jobs.steps.impl.AttachHashedHead;
 import com.here.xyz.jobs.steps.impl.CreateIndex;
 import com.here.xyz.jobs.steps.impl.DropIndexes;
+import com.here.xyz.jobs.steps.impl.transport.BuildHashedHeadIndexes;
 import com.here.xyz.jobs.steps.impl.transport.TaskedImportFilesToSpace;
+import com.here.xyz.jobs.steps.impl.transport.rows.ConvertGeoJsonToRows;
+import com.here.xyz.jobs.steps.impl.transport.rows.RemoveRowFiles;
 import com.here.xyz.models.hub.Ref;
 import com.here.xyz.util.db.pg.IndexHelper.Index;
 import com.here.xyz.util.db.pg.IndexHelper.SystemIndex;
@@ -51,6 +57,7 @@ import com.here.xyz.util.web.XyzWebClient.ErrorResponseException;
 import com.here.xyz.util.web.XyzWebClient.WebClientException;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -121,17 +128,27 @@ public class ImportFromFiles implements JobCompilationInterceptor {
 
   public static CompilationStepGraph compileWrapWithDropRecreateIndices(String spaceId, StepExecution stepExecution, List<Index> keepIndices) {
     //NOTE: drop/create indices is also used by SpaceCopy compiler
+    CompilationStepGraph wrappedStepGraph = (CompilationStepGraph) new CompilationStepGraph()
+        //Drop existing indices. A lazy space gets its table here, without the indices that are created afterwards.
+        .addExecution(dropIndexes(spaceId, keepIndices))
+        .addExecution(stepExecution);
+    return addRootIndexAndAnalyzeSteps(wrappedStepGraph, spaceId);
+  }
 
+  private static DropIndexes dropIndexes(String spaceId, List<Index> keepIndices) {
+    return new DropIndexes().withSpaceId(spaceId).withSpaceDeactivation(true).withIndexWhiteList(keepIndices)
+        .withMaterializeLazyTable(true);
+  }
+
+  /**
+   * Adds the creation of the indexes of the space table, the on-demand indexes and the analysis, which also reactivates the space.
+   */
+  private static CompilationStepGraph addRootIndexAndAnalyzeSteps(CompilationStepGraph wrappedStepGraph, String spaceId) {
     //NOTE: VIZ index will be created separately in a sequential step afterwards (see below)
     List<SystemIndex> indices = Stream.of(SystemIndex.values()).filter(index -> index != SystemIndex.VIZ).toList();
     //Split the work in three parallel tasks for now
     List<List<SystemIndex>> indexTasks = Lists.partition(indices, indices.size() / 3);
-
-    CompilationStepGraph wrappedStepGraph = (CompilationStepGraph) new CompilationStepGraph()
-        //Drop existing indices. A lazy space gets its table here, without the indices that are created afterwards.
-        .addExecution(new DropIndexes().withSpaceId(spaceId).withSpaceDeactivation(true).withIndexWhiteList(keepIndices)
-            .withMaterializeLazyTable(true))
-        .addExecution(stepExecution)
+    wrappedStepGraph
         //NOTE: Create *all* indices in parallel, make sure to (at least) keep the viz-index sequential #postgres-issue-with-partitions
         //No need to filter out indices from "keepIndices" as create index query checks for "IF NOT EXISTS"
         .addExecution(new CompilationStepGraph() //Create all the base indices semi-parallel
@@ -168,13 +185,64 @@ public class ImportFromFiles implements JobCompilationInterceptor {
   }
 
   public static CompilationStepGraph compileTaskedImportSteps(TaskedImportFilesToSpace importFilesStep) {
+    if (importFilesStep.getFormat() == ROWS_JSONB_V1)
+      throw new CompilationError("An import step with prepared row files (" + ROWS_JSONB_V1 + ") can not be compiled into an import "
+          + "graph, only GeoJSON inputs are converted into rows by the compiler.");
     try {
+      Optional<CompilationStepGraph> rowFlow = compileRowFlowIfSelected(importFilesStep);
+      if (rowFlow.isPresent())
+        return rowFlow.get();
       //Keep these indices when staged feature writes are used
       List<Index> whiteListIndex = importFilesStep.useFeatureWriter() ? List.of(VERSION_ID, NEXT_VERSION, OPERATION) : null;
       return compileWrapWithDropRecreateIndices(importFilesStep.getSpaceId(), importFilesStep, whiteListIndex);
     } catch (WebClientException e) {
       throw new CompilationError("Unexpected error occurred during compilation", e);
     }
+  }
+
+  /**
+   * @return The step graph of the row flow for the import step, if the setting EMPTY_LAYER_IMPORT_FLOW selects it
+   *     ({@link #rowFlowSelected()}, checked first, so that the trigger path adds no call to the Hub) and the target qualifies
+   *     ({@link TaskedImportFilesToSpace#qualifiesForRowFlow()}); empty otherwise
+   */
+  public static Optional<CompilationStepGraph> compileRowFlowIfSelected(TaskedImportFilesToSpace importFilesStep)
+      throws WebClientException {
+    if (!rowFlowSelected() || !importFilesStep.qualifiesForRowFlow())
+      return Optional.empty();
+    return Optional.of(compileRowFlowImportSteps(importFilesStep));
+  }
+
+  /**
+   * The row flow of an import into an empty layer: the GeoJSON inputs are converted into row files, which the import loads into a
+   * detached hash-partitioned head; then the row files are removed, the indexes of the leaves are built and the head is attached,
+   * followed by the same index and analyze steps as the trigger path.
+   */
+  private static CompilationStepGraph compileRowFlowImportSteps(TaskedImportFilesToSpace importStep) {
+    String spaceId = importStep.getSpaceId();
+    //Before the input sets change, so that the import keeps the estimates of its inputs
+    importStep.freezeInputEstimates();
+    ConvertGeoJsonToRows convert = new ConvertGeoJsonToRows()
+        .withInputSets(importStep.getInputSets())
+        .withRetainMetadata(importStep.isRetainMetadata())
+        .withEntityPerLine(importStep.getEntityPerLine())
+        .withUncompressedUploadBytesEstimation(importStep.getUncompressedUploadBytesEstimation())
+        .withNotReusable(true);
+    importStep
+        .withFormat(ROWS_JSONB_V1)
+        .withInputSets(List.of(new InputSet(convert.getOutputSet(ConvertGeoJsonToRows.ROWS))))
+        .withNotReusable(true);
+    BuildHashedHeadIndexes build = new BuildHashedHeadIndexes()
+        .withSpaceId(spaceId)
+        .withOnDemandIndexes(IndexCompilerHelper.getActiveSearchableProperties(spaceId))
+        .withUncompressedUploadBytesEstimation(importStep.getUncompressedUploadBytesEstimation());
+    CompilationStepGraph graph = (CompilationStepGraph) new CompilationStepGraph()
+        .addExecution(dropIndexes(spaceId, null))
+        .addExecution(convert)
+        .addExecution(importStep)
+        .addExecution(new RemoveRowFiles().withConversionStepId(convert.getId()))
+        .addExecution(build)
+        .addExecution(new AttachHashedHead().withSpaceId(spaceId).withInputSets(List.of(new InputSet(build.getOutputSet(INDEX_PLAN)))));
+    return addRootIndexAndAnalyzeSteps(graph, spaceId);
   }
 
   private static TaskedImportFilesToSpace.EntityPerLine getEntityPerLine(FileFormat format) {
