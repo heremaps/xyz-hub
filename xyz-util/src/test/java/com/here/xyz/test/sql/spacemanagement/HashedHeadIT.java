@@ -33,22 +33,33 @@ import com.here.xyz.test.sql.base.SQLITBase;
 import com.here.xyz.util.db.SQLQuery;
 import com.here.xyz.util.db.datasource.DataSourceProvider;
 import com.here.xyz.util.db.pg.IndexHelper;
+import com.here.xyz.util.db.pg.IndexHelper.SystemIndex;
+import com.here.xyz.util.db.pg.SQLError;
 import com.here.xyz.util.db.pg.XyzSpaceTableHelper;
+import com.here.xyz.util.db.pg.XyzSpaceTableHelper.HeadLayout;
+import java.io.IOException;
+import java.io.StringReader;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.postgresql.copy.CopyManager;
+import org.postgresql.core.BaseConnection;
 
 /**
  * Tests the hashed-head fixture of {@link XyzSpaceTableHelper} and the SQL helpers over the partition tree of common.sql on a
- * single head, a hash-partitioned head and a plain table.
+ * single head, a hash-partitioned head and a plain table, and the statements of the import into an empty layer that prepare,
+ * load and attach a detached hash-partitioned head.
  */
 @Tag("hashed-head")
 public class HashedHeadIT extends SQLITBase {
@@ -60,6 +71,7 @@ public class HashedHeadIT extends SQLITBase {
   private static final int ROWS = 2_000;
   private static final List<String> spaceTables = new ArrayList<>();
   private static final List<String> detachedHeads = new ArrayList<>();
+  private static final List<SystemIndex> SYSTEM_INDEXES = IndexHelper.systemIndexes(OLD_LAYOUT);
   private static DataSourceProvider dsp;
 
   @BeforeAll
@@ -308,6 +320,314 @@ public class HashedHeadIT extends SQLITBase {
       assertEquals(List.of(), queryStrings(history.formatted(regclass(head(table)))));
     }
     assertEquals(List.of(), queryStrings(history.formatted(regclass(PLAIN))));
+  }
+
+  @Test
+  public void prepareCreatesADetachedHashedHeadWithCollationC() throws Exception {
+    String table = PREFIX + "_pr";
+    createSpaceTable(table);
+    String idColumns = "SELECT c.relname || ':' || co.collname || ':' || a.attstorage::TEXT || ':' || a.attcompression::TEXT "
+        + "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'id' "
+        + "JOIN pg_collation co ON co.oid = a.attcollation WHERE n.nspname = '" + SCHEMA + "' AND c.relkind IN ('r', 'p') "
+        + "AND starts_with(c.relname, '" + table + "') ORDER BY c.relname COLLATE \"C\"";
+    List<String> before = queryStrings(idColumns);
+    assertEquals(3, before.size(), before.toString());
+    //Root, history partition and single head have the same storage and compression of id (":<storage>:<compression>")
+    Set<String> storageBefore = before.stream().map(row -> row.substring(row.indexOf(':', row.indexOf(':') + 1)))
+        .collect(Collectors.toSet());
+    assertEquals(1, storageBefore.size(), before.toString());
+
+    prepare(table);
+    assertEquals(new HeadLayout(true, true, false, HASHED_HEAD_LEAF_COUNT, expectedLeafNamesByRemainder(table)), headLayout(table));
+    //Root, history partition, head and leaves: collation C, the storage and compression of id as before
+    List<String> after = queryStrings(idColumns);
+    assertEquals(3 + HASHED_HEAD_LEAF_COUNT, after.size(), after.toString());
+    after.forEach(row -> assertTrue(row.endsWith(":C" + storageBefore.iterator().next()), row + " " + before));
+    assertEquals("r", queryString("SELECT relkind::TEXT FROM pg_class WHERE oid = " + regclass(table + "_p0")));
+    //No index on the head, every leaf carries the check of the head
+    assertEquals(0, queryLong("SELECT count(*) FROM pg_index i JOIN xyz_tree_leaves(" + regclass(head(table)) + ") l ON l = i.indrelid"));
+    assertEquals(HASHED_HEAD_LEAF_COUNT, queryLong("SELECT count(*) FROM pg_constraint co JOIN pg_inherits i ON i.inhrelid = co.conrelid "
+        + "WHERE i.inhparent = " + regclass(head(table)) + " AND co.conname = '" + head(table) + "_nv'"));
+
+    //A second run is a no-op
+    long headOid = queryLong("SELECT " + regclass(head(table)) + "::OID");
+    prepare(table);
+    assertEquals(headOid, queryLong("SELECT " + regclass(head(table)) + "::OID"));
+  }
+
+  @Test
+  public void prepareFailsOnATableWithRows() throws Exception {
+    String withHeadRow = PREFIX + "_n1", withHistoryRow = PREFIX + "_n2";
+    createSpaceTable(withHeadRow);
+    createSpaceTable(withHistoryRow);
+    insertRows(withHeadRow, 1, 1);
+    //A row of an older version, only in the history partition
+    execute("INSERT INTO " + qualified(withHistoryRow) + " (id, version, next_version, operation) VALUES ('old', 1, 2, 'I')");
+    assertEquals(1, queryLong("SELECT count(*) FROM " + qualified(withHistoryRow + "_p0")));
+    for (String table : List.of(withHeadRow, withHistoryRow)) {
+      SQLException exception = assertThrows(SQLException.class, () -> prepare(table));
+      assertEquals(SQLError.IMPORT_TARGET_NOT_EMPTY, SQLError.fromErrorCode(exception.getSQLState()), exception.getMessage());
+      assertEquals(new HeadLayout(true, false, true, 0, List.of()), headLayout(table));
+    }
+  }
+
+  @Test
+  public void prepareReplacesTheHashedHeadOfAnErasedTable() throws Exception {
+    String table = PREFIX + "_e";
+    createSpaceTable(table);
+    replaceHead(table, true);
+    insertRows(table, 1, 50);
+    //What EraseSpace does
+    execute("TRUNCATE TABLE " + qualified(table));
+    assertEquals(new HeadLayout(true, true, true, HASHED_HEAD_LEAF_COUNT, expectedLeafNamesByRemainder(table)), headLayout(table));
+    prepare(table);
+    assertEquals(new HeadLayout(true, true, false, HASHED_HEAD_LEAF_COUNT, expectedLeafNamesByRemainder(table)), headLayout(table));
+  }
+
+  @Test
+  public void loadAttachAndSequenceOfAHashedHead() throws Exception {
+    String table = PREFIX + "_l";
+    createSpaceTable(table);
+    prepare(table);
+    copyRows(head(table), "a\t1\tI\tauthor\t10\nb\t1\tI\tauthor\t30\nc\t1\tI\tauthor\t20\n");
+    //Each row is in the leaf of its hash
+    assertEquals(List.of("a", "b", "c"), queryStrings("SELECT h.id FROM " + qualified(head(table)) + " h "
+        + "JOIN xyz_hash_leaves(" + regclass(head(table)) + ") l ON l.leaf = h.tableoid "
+        + "WHERE satisfies_hash_partition(" + regclass(head(table)) + ", l.modulus, l.remainder, h.id) ORDER BY h.id"));
+
+    buildLeafIndexes(table);
+    //Each statement a second time: nothing changes
+    List<String> leafIndexes = leafIndexOids(table);
+    assertEquals(HASHED_HEAD_LEAF_COUNT * (SYSTEM_INDEXES.size() + 2), leafIndexes.size());
+    buildLeafIndexes(table);
+    assertEquals(leafIndexes, leafIndexOids(table));
+    assertEquals(List.of(), missingLeafIndexes(table));
+
+    buildHeadIndexes(table);
+    attach(table);
+    //The attach built no index, neither on a leaf nor anywhere else under the head
+    assertEquals(leafIndexes, leafIndexOids(table));
+    assertEquals(SYSTEM_INDEXES.size() + 2, queryLong("SELECT count(*) FROM pg_index WHERE indrelid = " + regclass(head(table))));
+    assertEquals(new HeadLayout(true, true, true, HASHED_HEAD_LEAF_COUNT, expectedLeafNamesByRemainder(table)), headLayout(table));
+    assertEquals(List.of(head(table) + "_primKey:p", head(table) + "_unique:u"), queryStrings("SELECT conname || ':' || contype::TEXT "
+        + "FROM pg_constraint WHERE conrelid = " + regclass(head(table)) + " AND contype IN ('p', 'u') ORDER BY conname COLLATE \"C\""));
+    assertEquals(3, queryLong("SELECT count(*) FROM " + qualified(table)));
+    //Every index of the root has the one of the head as partition
+    assertEquals(0, queryLong("SELECT count(*) FROM pg_index ri WHERE ri.indrelid = " + regclass(table) + " AND NOT EXISTS ("
+        + "SELECT 1 FROM pg_inherits i JOIN pg_index hi ON hi.indexrelid = i.inhrelid WHERE i.inhparent = ri.indexrelid "
+        + "AND hi.indrelid = " + regclass(head(table)) + ")"));
+    //A second run is a no-op
+    attach(table);
+
+    execute(XyzSpaceTableHelper.buildSetISequencePastMaxQuery(SCHEMA, table).substitute().text());
+    assertEquals(31, queryLong("SELECT nextval('" + qualified(table + "_i_seq") + "')"));
+  }
+
+  @Test
+  public void attachAndSequenceOfAnEmptyHashedHead() throws Exception {
+    String table = PREFIX + "_z";
+    createSpaceTable(table);
+    prepare(table);
+    buildLeafIndexes(table);
+    //A missing leaf index is listed, and the statements of the leaf create it again
+    String leaf = hashedHeadLeafName(table, 7);
+    String dropped = IndexHelper.leafIndexName(leaf, "viz");
+    execute("DROP INDEX " + qualified(dropped));
+    assertEquals(List.of(dropped), missingLeafIndexes(table));
+    runAll(IndexHelper.buildLeafIndexQueries(SCHEMA, leaf, SYSTEM_INDEXES, Map.of()));
+    assertEquals(List.of(), missingLeafIndexes(table));
+    List<String> leafIndexes = leafIndexOids(table);
+
+    buildHeadIndexes(table);
+    attach(table);
+    assertEquals(leafIndexes, leafIndexOids(table));
+    assertEquals(new HeadLayout(true, true, true, HASHED_HEAD_LEAF_COUNT, expectedLeafNamesByRemainder(table)), headLayout(table));
+    assertEquals(0, queryLong("SELECT count(*) FROM " + qualified(table)));
+    execute(XyzSpaceTableHelper.buildSetISequencePastMaxQuery(SCHEMA, table).substitute().text());
+    assertEquals(1, queryLong("SELECT nextval('" + qualified(table + "_i_seq") + "')"));
+  }
+
+  @Test
+  public void duplicateIdsOfALeaf() throws Exception {
+    String table = PREFIX + "_u";
+    createSpaceTable(table);
+    prepare(table);
+    String leaf = hashedHeadLeafName(table, 3);
+    List<String> ids = queryStrings("SELECT 'd' || g FROM generate_series(1, 1000) g WHERE satisfies_hash_partition("
+        + regclass(head(table)) + ", " + HASHED_HEAD_LEAF_COUNT + ", 3, 'd' || g) ORDER BY ('d' || g) COLLATE \"C\" LIMIT 3");
+    copyRows(head(table), ids.stream().map(id -> id + "\t1\tI\tauthor\t1\n").collect(Collectors.joining())
+        + ids.get(0) + "\t1\tI\tauthor\t2\n" + ids.get(1) + "\t1\tI\tauthor\t3\n");
+    SQLException exception = assertThrows(SQLException.class,
+        () -> runAll(IndexHelper.buildLeafIndexQueries(SCHEMA, leaf, SYSTEM_INDEXES, Map.of())));
+    assertEquals(SQLError.DUPLICATE_KEY, SQLError.fromErrorCode(exception.getSQLState()), exception.getMessage());
+    List<String> duplicates = XyzSpaceTableHelper.buildLoadDuplicateIdsQuery(SCHEMA, leaf, 100).run(dsp, rs -> {
+      List<String> rows = new ArrayList<>();
+      while (rs.next())
+        rows.add(rs.getLong("duplicate_ids") + ":" + rs.getString("id"));
+      return rows;
+    });
+    assertEquals(List.of("2:" + ids.get(0), "2:" + ids.get(1)), duplicates);
+    assertEquals(List.of(), XyzSpaceTableHelper.buildLoadDuplicateIdsQuery(SCHEMA, hashedHeadLeafName(table, 4), 100)
+        .run(dsp, rs -> rs.next() ? List.of(rs.getString("id")) : List.of()));
+  }
+
+  @Test
+  public void rootIndexesAfterTheAttachBuildOnlyOnTheHistoryPartition() throws Exception {
+    String table = PREFIX + "_ri";
+    createSpaceTable(table);
+    //The import into an empty layer drops the system indexes of the root first and creates them after the import
+    for (SystemIndex index : SYSTEM_INDEXES)
+      execute("DROP INDEX " + qualified(index.getIndexName(table)) + " CASCADE");
+    prepare(table);
+    copyRows(head(table), "a\t1\tI\tauthor\t1\nb\t1\tI\tauthor\t2\n");
+    buildLeafIndexes(table);
+    buildHeadIndexes(table);
+    attach(table);
+    List<String> leafIndexes = leafIndexOids(table);
+    String headIndexes = "SELECT array_agg(indexrelid ORDER BY indexrelid)::TEXT FROM pg_index WHERE indrelid = " + regclass(head(table));
+    String headIndexesBefore = queryString(headIndexes);
+
+    runAll(IndexHelper.buildSpaceTableIndexQueries(SCHEMA, table, SYSTEM_INDEXES));
+    //The root's indexes attached the ones of the head, and only the history partition got new ones
+    assertEquals(leafIndexes, leafIndexOids(table));
+    assertEquals(headIndexesBefore, queryString(headIndexes));
+    assertEquals(SYSTEM_INDEXES.size() + 2, queryLong("SELECT count(*) FROM pg_index WHERE indrelid = " + regclass(table + "_p0")));
+    assertEquals(SYSTEM_INDEXES.size() + 2, queryLong("SELECT count(*) FROM pg_index ri WHERE ri.indrelid = " + regclass(table)
+        + " AND EXISTS (SELECT 1 FROM pg_inherits i JOIN pg_index hi ON hi.indexrelid = i.inhrelid WHERE i.inhparent = ri.indexrelid "
+        + "AND hi.indrelid = " + regclass(head(table)) + ")"));
+  }
+
+  @Test
+  public void singleHeadBackOnAnEmptyHashedHead() throws Exception {
+    String table = PREFIX + "_b", withHistoryRow = PREFIX + "_bh";
+    for (String t : List.of(table, withHistoryRow)) {
+      createSpaceTable(t);
+      replaceHead(t, true);
+    }
+    //A layer whose head is empty but whose history partition holds a row
+    execute("INSERT INTO " + qualified(withHistoryRow) + " (id, version, next_version, operation) VALUES ('old', 1, 2, 'I')");
+    String historyPartition = "SELECT %s::OID || ':' || (SELECT count(*) FROM %s) || ':' "
+        + "|| (SELECT count(*) FROM pg_index WHERE indrelid = %1$s)";
+    for (String t : List.of(table, withHistoryRow)) {
+      String historyBefore = queryString(historyPartition.formatted(regclass(t + "_p0"), qualified(t + "_p0")));
+      replaceWithSingleHead(t);
+      assertEquals(new HeadLayout(true, false, true, 0, List.of()), headLayout(t));
+      //The head got the constraints and indexes of the root, and its collation of id
+      assertEquals(2, queryLong("SELECT count(*) FROM pg_constraint WHERE conrelid = " + regclass(head(t)) + " AND contype IN ('p', 'u')"));
+      assertEquals(SYSTEM_INDEXES.size() + 2, queryLong("SELECT count(*) FROM pg_index WHERE indrelid = " + regclass(head(t))));
+      assertEquals("C", queryString("SELECT co.collname FROM pg_attribute a JOIN pg_collation co ON co.oid = a.attcollation "
+          + "WHERE a.attrelid = " + regclass(head(t)) + " AND a.attname = 'id'"));
+      assertEquals(historyBefore, queryString(historyPartition.formatted(regclass(t + "_p0"), qualified(t + "_p0"))));
+      //A second run is a no-op
+      long headOid = queryLong("SELECT " + regclass(head(t)) + "::OID");
+      replaceWithSingleHead(t);
+      assertEquals(headOid, queryLong("SELECT " + regclass(head(t)) + "::OID"));
+    }
+  }
+
+  @Test
+  public void singleHeadBackChangesNothingOnAHeadWithRowsOrASingleHead() throws Exception {
+    for (String table : List.of(HASHED, SINGLE)) {
+      String head = "SELECT " + regclass(head(table)) + "::OID || ':' || (SELECT count(*) FROM " + qualified(head(table)) + ")";
+      String before = queryString(head);
+      replaceWithSingleHead(table);
+      assertEquals(before, queryString(head), table);
+    }
+  }
+
+  @Test
+  public void dropOfADetachedHeadAndASingleHeadAgain() throws Exception {
+    String table = PREFIX + "_dr";
+    createSpaceTable(table);
+    prepare(table);
+    execute(XyzSpaceTableHelper.buildDropDetachedHeadQuery(SCHEMA, table).substitute().text());
+    assertEquals(new HeadLayout(false, false, false, 0, List.of()), headLayout(table));
+    SQLQuery.batchOf(XyzSpaceTableHelper.buildCreateHeadPartitionQuery(SCHEMA, table, OLD_LAYOUT)).writeBatch(dsp);
+    assertEquals(new HeadLayout(true, false, true, 0, List.of()), headLayout(table));
+    //An attached head is never dropped
+    execute(XyzSpaceTableHelper.buildDropDetachedHeadQuery(SCHEMA, table).substitute().text());
+    assertEquals(new HeadLayout(true, false, true, 0, List.of()), headLayout(table));
+  }
+
+  @Test
+  public void cleanUpDropsATableWithADetachedHead() throws Exception {
+    String table = PREFIX + "_q";
+    createSpaceTable(table);
+    prepare(table);
+    String relations = "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        + "WHERE n.nspname = '" + SCHEMA + "' AND starts_with(c.relname, '" + table + "')";
+    assertTrue(queryLong(relations) > HASHED_HEAD_LEAF_COUNT);
+    SQLQuery.batchOf(XyzSpaceTableHelper.buildCleanUpQuery(SCHEMA, table, "_version_seq", OLD_LAYOUT)).writeBatch(dsp);
+    assertEquals(0, queryLong(relations));
+  }
+
+  private static void prepare(String table) throws SQLException {
+    execute(XyzSpaceTableHelper.buildPrepareDetachedHashedHeadQuery(SCHEMA, table, HASHED_HEAD_LEAF_COUNT).substitute().text());
+  }
+
+  private static void attach(String table) throws SQLException {
+    execute(XyzSpaceTableHelper.buildAttachHashedHeadQuery(SCHEMA, table).substitute().text());
+  }
+
+  /**
+   * Runs the statements of every leaf, as the leaf tasks of the import do.
+   */
+  private static void buildLeafIndexes(String table) throws SQLException {
+    for (int remainder = 0; remainder < HASHED_HEAD_LEAF_COUNT; remainder++)
+      runAll(IndexHelper.buildLeafIndexQueries(SCHEMA, hashedHeadLeafName(table, remainder), SYSTEM_INDEXES, Map.of()));
+  }
+
+  private static void buildHeadIndexes(String table) throws SQLException {
+    runAll(IndexHelper.buildHeadIndexQueries(SCHEMA, table, expectedLeafNamesByRemainder(table), SYSTEM_INDEXES, Map.of()));
+  }
+
+  private static List<String> missingLeafIndexes(String table) throws SQLException {
+    List<String> expected = expectedLeafNamesByRemainder(table).stream()
+        .flatMap(leaf -> IndexHelper.leafIndexNames(leaf, SYSTEM_INDEXES, List.of()).stream()).toList();
+    return IndexHelper.buildLoadMissingLeafIndexesQuery(SCHEMA, table, expected).run(dsp, rs -> {
+      List<String> rows = new ArrayList<>();
+      while (rs.next())
+        rows.add(rs.getString("missing_index"));
+      return rows;
+    });
+  }
+
+  /**
+   * @return The oids of all indexes of the leaves of the head, sorted
+   */
+  private static List<String> leafIndexOids(String table) throws SQLException {
+    return queryStrings("SELECT i.indexrelid::BIGINT::TEXT FROM xyz_tree_leaves(" + regclass(head(table)) + ") l "
+        + "JOIN pg_index i ON i.indrelid = l ORDER BY i.indexrelid");
+  }
+
+  /**
+   * Runs the substituted texts of the queries one by one, as the import embeds them.
+   */
+  private static void runAll(List<SQLQuery> queries) throws SQLException {
+    for (SQLQuery query : queries)
+      execute(query.substitute().text());
+  }
+
+  private static void replaceWithSingleHead(String table) throws SQLException {
+    execute(XyzSpaceTableHelper.buildReplaceEmptyHashedHeadWithSingleHeadQuery(SCHEMA, table).substitute().text());
+  }
+
+  private static HeadLayout headLayout(String table) throws SQLException {
+    return XyzSpaceTableHelper.buildLoadHeadLayoutQuery(SCHEMA, table).run(dsp, HeadLayout::fromResultSet);
+  }
+
+  /**
+   * Loads rows with the columns id, version, operation, author and i in the text format of COPY, as the import does.
+   */
+  private static void copyRows(String table, String rows) throws SQLException, IOException {
+    try (Connection connection = dsp.getWriter().getConnection()) {
+      new CopyManager(connection.unwrap(BaseConnection.class)).copyIn("COPY " + qualified(table)
+          + " (id, version, operation, author, i) FROM STDIN", new StringReader(rows));
+    }
+  }
+
+  private static List<String> expectedLeafNamesByRemainder(String table) {
+    return IntStream.range(0, HASHED_HEAD_LEAF_COUNT).mapToObj(remainder -> hashedHeadLeafName(table, remainder)).toList();
   }
 
   private static void createSpaceTable(String table) throws SQLException {

@@ -21,6 +21,7 @@ package com.here.xyz.psql;
 
 import static com.here.xyz.models.hub.Space.TABLE_NAME;
 import static com.here.xyz.util.Random.randomAlpha;
+import static com.here.xyz.util.db.ConnectorParameters.TableLayout.OLD_LAYOUT;
 import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HASHED_HEAD_LEAF_COUNT;
 import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HEAD_TABLE_SUFFIX;
 import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.hashedHeadLeafName;
@@ -55,6 +56,8 @@ import com.here.xyz.responses.StorageStatistics.SpaceByteSizes;
 import com.here.xyz.responses.XyzError;
 import com.here.xyz.responses.XyzResponse;
 import com.here.xyz.util.db.SQLQuery;
+import com.here.xyz.util.db.pg.IndexHelper;
+import com.here.xyz.util.db.pg.IndexHelper.OnDemandIndex;
 import com.here.xyz.util.db.pg.XyzSpaceTableHelper;
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -62,6 +65,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -387,6 +391,59 @@ public class PSQLHashedHeadIT extends PSQLAbstractIT {
     execute("ALTER TABLE " + qualified(table) + " DETACH PARTITION " + qualified(head(table)));
     SpaceByteSizes sizes = storageStatistics(table).getByteSizes().get(table);
     assertTrue(sizes.getContentBytes().getValue() > 0, sizes.getContentBytes().getValue().toString());
+  }
+
+  /**
+   * The on-demand indexes of an import into an empty layer: one datatype resolved on the detached head, the same kind of index on
+   * every leaf, attached to an index ON ONLY the head, which the index creation on the root after the attach finds and attaches.
+   */
+  @Test
+  public void onDemandIndexesOfALoadedHashedHead() throws Exception {
+    String table = createSpace(PREFIX + "_od", false);
+    execute(XyzSpaceTableHelper.buildPrepareDetachedHashedHeadQuery(SCHEMA, table, HASHED_HEAD_LEAF_COUNT).substitute().text());
+    assertEquals(Map.of("cat", "unknown"), resolveDatatypes(head(table), List.of("cat")));
+    insertRows(head(table), 1, 200);
+    Map<String, String> datatypes = resolveDatatypes(head(table), List.of("cat", "tags::array"));
+    assertEquals(Map.of("cat", "number", "tags::array", "array"), datatypes);
+
+    List<String> leaves = IntStream.range(0, HASHED_HEAD_LEAF_COUNT).mapToObj(remainder -> hashedHeadLeafName(table, remainder)).toList();
+    for (String leaf : leaves)
+      for (SQLQuery query : IndexHelper.buildLeafIndexQueries(SCHEMA, leaf, IndexHelper.systemIndexes(OLD_LAYOUT), datatypes))
+        execute(query.substitute().text());
+    //The pinned datatype: B-tree for the number, GIN for the array, on every leaf
+    assertEquals(List.of("btree:" + HASHED_HEAD_LEAF_COUNT, "gin:" + HASHED_HEAD_LEAF_COUNT), queryStrings("SELECT am.amname || ':' "
+        + "|| count(*) "
+        + "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am am ON am.oid = c.relam "
+        + "JOIN xyz_tree_leaves(" + regclass(head(table)) + ") l ON l = i.indrelid WHERE c.relname LIKE '%\\_m' "
+        + "GROUP BY am.amname ORDER BY am.amname"));
+    for (SQLQuery query : IndexHelper.buildHeadIndexQueries(SCHEMA, table, leaves, IndexHelper.systemIndexes(OLD_LAYOUT), datatypes))
+      execute(query.substitute().text());
+    execute(XyzSpaceTableHelper.buildAttachHashedHeadQuery(SCHEMA, table).substitute().text());
+    String leafIndexes = "SELECT array_agg(i.indexrelid ORDER BY i.indexrelid)::TEXT FROM xyz_tree_leaves(" + regclass(head(table))
+        + ") l JOIN pg_index i ON i.indrelid = l";
+    String leafIndexesBefore = queryString(leafIndexes);
+
+    //The index creation on the root, as today: name and datatype computed for the root
+    for (String propertyPath : datatypes.keySet()) {
+      IndexHelper.buildOnDemandIndexCreationQuery(SCHEMA, table, propertyPath, false).run(LAMBDA.dataSourceProvider);
+      String rootIndex = new OnDemandIndex().withPropertyPath(propertyPath).getIndexName(table);
+      String headIndex = new OnDemandIndex().withPropertyPath(propertyPath).getIndexName(head(table));
+      assertEquals(headIndex, queryString("SELECT xyz_index_name_for_property('" + head(table) + "', '" + propertyPath + "', 'm')"));
+      //The root's index has the head's as partition, and one on the history partition
+      assertEquals(List.of(headIndex, table + "_p0"), queryStrings("SELECT CASE WHEN c.relname = '" + headIndex + "' THEN c.relname "
+          + "ELSE t.relname END FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_index x ON x.indexrelid = c.oid "
+          + "JOIN pg_class t ON t.oid = x.indrelid WHERE i.inhparent = " + regclass(rootIndex) + " ORDER BY 1"));
+    }
+    assertEquals(leafIndexesBefore, queryString(leafIndexes));
+  }
+
+  static Map<String, String> resolveDatatypes(String headTable, List<String> propertyPaths) throws SQLException {
+    return IndexHelper.buildResolveOnDemandDatatypesQuery(SCHEMA, headTable, propertyPaths).run(LAMBDA.dataSourceProvider, rs -> {
+      Map<String, String> datatypes = new LinkedHashMap<>();
+      while (rs.next())
+        datatypes.put(rs.getString("property_path"), rs.getString("datatype"));
+      return datatypes;
+    });
   }
 
   static StorageStatistics storageStatistics(String... tables) throws Exception {

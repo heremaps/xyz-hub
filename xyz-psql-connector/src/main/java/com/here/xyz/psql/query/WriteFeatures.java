@@ -164,7 +164,8 @@ public class WriteFeatures extends ExtendedSpace<WriteFeaturesEvent, FeatureColl
         case EMPTY_TEMPLATE_WRITE -> new ErrorResponseException(EXCEPTION, LazySpaceTables.TEMPLATE_WRITE_MESSAGE, e)
             .withInternalDetails(details);
         //The feature writer takes a version first, so a write to the template fails on its exhausted sequence (2200H)
-        case XYZ_EXCEPTION, UNKNOWN -> new ErrorResponseException(EXCEPTION, LazySpaceTables.isTemplateWriteError(e)
+        //IMPORT_TARGET_NOT_EMPTY is raised by the import into an empty layer only, never by a write of features
+        case XYZ_EXCEPTION, IMPORT_TARGET_NOT_EMPTY, UNKNOWN -> new ErrorResponseException(EXCEPTION, LazySpaceTables.isTemplateWriteError(e)
             ? LazySpaceTables.TEMPLATE_WRITE_MESSAGE : e.getMessage(), e).withInternalDetails(details);
       };
     }

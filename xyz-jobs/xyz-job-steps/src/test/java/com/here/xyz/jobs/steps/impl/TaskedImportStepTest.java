@@ -231,6 +231,21 @@ public class TaskedImportStepTest extends StepTest {
     executeImportStep(TaskedImportFilesToSpace.Format.GEOJSON, 0, EntityPerLine.Feature);
   }
 
+  /**
+   * An erased layer whose head an import into an empty layer has hash-partitioned takes today's trigger path, which first puts a
+   * single head back, as the trigger cannot write into a hash-partitioned head.
+   */
+  @Test
+  public void testImport_inErasedHashedHead_GEOJSON_Entity_Feature() throws Exception {
+    replaceHeadWithHashedHead(SPACE_ID);
+    putRandomFeatureCollectionToSpace(SPACE_ID, 10);
+    sendHubRequest("DELETE", "/spaces/" + SPACE_ID + "/features?eraseContent=true", null);
+    String table = tableName(loadSpace(SPACE_ID));
+    Assertions.assertEquals("p", headRelkind(DB_URL, table));
+    executeImportStep(TaskedImportFilesToSpace.Format.GEOJSON, 0, EntityPerLine.Feature);
+    Assertions.assertEquals("r", headRelkind(DB_URL, table));
+  }
+
   /** Import in NON-Empty Layer + Entity: Feature */
   @Test
   public void testImport_inNonEmpty_GEOJSON_Entity_Feature() throws Exception {

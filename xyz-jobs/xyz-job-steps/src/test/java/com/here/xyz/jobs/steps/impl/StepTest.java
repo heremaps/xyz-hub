@@ -26,10 +26,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.here.xyz.jobs.util.test.StepTestBase;
 import com.here.xyz.models.hub.Space;
 import com.here.xyz.models.hub.Space.ConnectorRef;
+import com.here.xyz.util.db.SQLQuery;
+import com.here.xyz.util.db.pg.XyzSpaceTableHelper;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;
@@ -122,6 +125,40 @@ public abstract class StepTest extends StepTestBase {
       Thread.sleep(200);
     }
     assertTrue(tableExists(DB_URL, tableName(loadSpace(spaceId))), "The first write created the table of space " + spaceId);
+  }
+
+  /**
+   * Gives the space the head layout of an import into an empty layer: materializes it by a first write, empties its table and
+   * replaces the head by a head that is hash-partitioned by id into {@link XyzSpaceTableHelper#HASHED_HEAD_LEAF_COUNT} leaves,
+   * with id COLLATE "C". The space is empty afterwards.
+   */
+  protected void replaceHeadWithHashedHead(String spaceId) throws SQLException, InterruptedException {
+    materializeByFirstWrite(spaceId);
+    String table = tableName(loadSpace(spaceId));
+    try (Connection connection = DriverManager.getConnection(DB_URL, "postgres", "password");
+        Statement stmt = connection.createStatement()) {
+      //The fixture calls max_bigint() of the Hub's scripts
+      stmt.execute("SELECT set_config('search_path', concat_ws(', ', 'public', string_agg(quote_ident(nspname), ', ')), false) "
+          + "FROM pg_namespace WHERE nspname LIKE 'hub.%'");
+      stmt.execute("TRUNCATE TABLE public.\"" + table.replace("\"", "\"\"") + "\"");
+      for (SQLQuery query : XyzSpaceTableHelper.buildReplaceEmptyHeadWithHashedHeadQueries("public", table,
+          XyzSpaceTableHelper.HASHED_HEAD_LEAF_COUNT, true))
+        stmt.execute(query.substitute().text());
+    }
+  }
+
+  /**
+   * @return The relkind of the head partition of the table in the schema "public": "r" for a single head, "p" for a
+   *     hash-partitioned one
+   */
+  protected static String headRelkind(String dbUrl, String table) throws SQLException {
+    try (Connection connection = DriverManager.getConnection(dbUrl, "postgres", "password");
+        PreparedStatement stmt = connection.prepareStatement("SELECT relkind::TEXT FROM pg_class WHERE oid = to_regclass(?)")) {
+      stmt.setString(1, "public.\"" + (table + XyzSpaceTableHelper.HEAD_TABLE_SUFFIX).replace("\"", "\"\"") + "\"");
+      try (ResultSet rs = stmt.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
   }
 
   /**

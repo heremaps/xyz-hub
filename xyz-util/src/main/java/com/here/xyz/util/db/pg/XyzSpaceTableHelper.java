@@ -33,6 +33,8 @@ import com.here.xyz.util.db.ConnectorParameters.TableLayout;
 import com.here.xyz.util.db.SQLQuery;
 import com.here.xyz.util.db.pg.IndexHelper.SystemIndex;
 import java.nio.charset.StandardCharsets;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -356,7 +358,13 @@ public class XyzSpaceTableHelper {
       SQLQuery dropISequenceQuery = new SQLQuery("DROP SEQUENCE IF EXISTS ${schema}.${iSequence};")
               .withVariable("iSequence", table + "_i_seq") //Assuming iSequence suffix is "_i_seq"
               .withVariable(SCHEMA, schema);
+      //A head that an abandoned import left detached is no partition of the table, and its column i keeps the default on the
+      //sequence of the table, so the table could not be dropped while it exists. For an attached head the result is the same.
+      SQLQuery dropHeadQuery = new SQLQuery("DROP TABLE IF EXISTS ${schema}.${headTable}")
+              .withVariable(SCHEMA, schema)
+              .withVariable("headTable", table + HEAD_TABLE_SUFFIX);
 
+      queries.add(dropHeadQuery);
       queries.add(dropTableQuery);
       queries.add(dropISequenceQuery);
       queries.add(dropVersionSequenceQuery);
@@ -424,21 +432,7 @@ public class XyzSpaceTableHelper {
         + "  END IF;\n"
         + "  EXECUTE format('DROP TABLE IF EXISTS %s', head_table);\n");
     if (idCollateC)
-      //ALTER COLUMN ... TYPE resets the storage and compression of the column, and SET COMPRESSION on the root does not reach
-      //existing partitions, so both are restored on each table of the tree
-      block.append("  SELECT array_agg(format("
-          + "'ALTER TABLE ONLY %I.%I ALTER COLUMN id SET STORAGE %s, ALTER COLUMN id SET COMPRESSION %s', n.nspname, c.relname,\n"
-          + "      CASE a.attstorage WHEN 'p' THEN 'PLAIN' WHEN 'e' THEN 'EXTERNAL' WHEN 'm' THEN 'MAIN' ELSE 'EXTENDED' END,\n"
-          + "      CASE a.attcompression WHEN 'l' THEN 'lz4' WHEN 'p' THEN 'pglz' ELSE 'DEFAULT' END))\n"
-          + "    INTO restore_statements\n"
-          + "    FROM pg_partition_tree(root_table::REGCLASS) t\n"
-          + "      JOIN pg_class c ON c.oid = t.relid\n"
-          + "      JOIN pg_namespace n ON n.oid = c.relnamespace\n"
-          + "      JOIN pg_attribute a ON a.attrelid = t.relid AND a.attname = 'id';\n"
-          + "  EXECUTE format('ALTER TABLE %s ALTER COLUMN id TYPE TEXT COLLATE \"C\"', root_table);\n"
-          + "  FOREACH restore_statement IN ARRAY restore_statements LOOP\n"
-          + "    EXECUTE restore_statement;\n"
-          + "  END LOOP;\n");
+      appendIdCollateC(block, "  ");
     block.append("  EXECUTE format('CREATE TABLE %s PARTITION OF %s (CONSTRAINT %I CHECK (next_version = 9223372036854775807::BIGINT)) "
         + "FOR VALUES FROM (max_bigint()) TO (MAXVALUE) PARTITION BY HASH (id)', head_table, root_table, '"
         + escapeLiteral(headTable + "_nv") + "');\n");
@@ -447,6 +441,278 @@ public class XyzSpaceTableHelper {
           + remainder + ")', " + schemaLiteral + ", '" + escapeLiteral(hashedHeadLeafName(rootTable, remainder)) + "', head_table);\n");
     block.append("END $hh$");
     return List.of(new SQLQuery(block.toString()));
+  }
+
+  /**
+   * Appends the statements that change the collation of the column id of the table root_table and all tables of its partition
+   * tree to "C". ALTER COLUMN ... TYPE resets the storage and compression of the column, and SET COMPRESSION on the root does
+   * not reach existing partitions, so both are read before and restored on each table of the tree after.
+   * The block must declare the variables root_table, restore_statements and restore_statement.
+   */
+  private static void appendIdCollateC(StringBuilder block, String indent) {
+    block.append(indent + "SELECT array_agg(format("
+        + "'ALTER TABLE ONLY %I.%I ALTER COLUMN id SET STORAGE %s, ALTER COLUMN id SET COMPRESSION %s', n.nspname, c.relname,\n"
+        + indent + "    CASE a.attstorage WHEN 'p' THEN 'PLAIN' WHEN 'e' THEN 'EXTERNAL' WHEN 'm' THEN 'MAIN' ELSE 'EXTENDED' END,\n"
+        + indent + "    CASE a.attcompression WHEN 'l' THEN 'lz4' WHEN 'p' THEN 'pglz' ELSE 'DEFAULT' END))\n"
+        + indent + "  INTO restore_statements\n"
+        + indent + "  FROM pg_partition_tree(root_table::REGCLASS) t\n"
+        + indent + "    JOIN pg_class c ON c.oid = t.relid\n"
+        + indent + "    JOIN pg_namespace n ON n.oid = c.relnamespace\n"
+        + indent + "    JOIN pg_attribute a ON a.attrelid = t.relid AND a.attname = 'id';\n"
+        + indent + "EXECUTE format('ALTER TABLE %s ALTER COLUMN id TYPE TEXT COLLATE \"C\"', root_table);\n"
+        + indent + "FOREACH restore_statement IN ARRAY restore_statements LOOP\n"
+        + indent + "  EXECUTE restore_statement;\n"
+        + indent + "END LOOP;\n");
+  }
+
+  /**
+   * The layout of the head partition {@code <table>_head} of a space table, read from the catalog by
+   * {@link #buildLoadHeadLayoutQuery(String, String)}.
+   *
+   * @param exists Whether a table {@code <table>_head} exists
+   * @param partitioned Whether it is a partitioned table, i.e., a hash-partitioned head
+   * @param attached Whether it is a partition of the space table
+   * @param modulus The modulus of its hash partitions, 0 if it has none
+   * @param leaves The names of its hash partitions, ordered by remainder
+   */
+  public record HeadLayout(boolean exists, boolean partitioned, boolean attached, int modulus, List<String> leaves) {
+    /**
+     * Reads the one row of {@link #buildLoadHeadLayoutQuery(String, String)}.
+     */
+    public static HeadLayout fromResultSet(ResultSet rs) throws SQLException {
+      if (!rs.next())
+        throw new SQLException("The head layout query returned no row");
+      return new HeadLayout(rs.getBoolean("head_exists"), rs.getBoolean("partitioned"), rs.getBoolean("attached"),
+          rs.getInt("modulus"), List.of((String[]) rs.getArray("leaves").getArray()));
+    }
+  }
+
+  /**
+   * Reads the layout of the head of the given space table from the catalog. The head is looked up by its name, because a
+   * detached head is no partition of the table; its leaves are the hash partitions of its partition tree.
+   * The query always returns one row, see {@link HeadLayout#fromResultSet(ResultSet)}.
+   */
+  public static SQLQuery buildLoadHeadLayoutQuery(String schema, String rootTable) {
+    return new SQLQuery("""
+        SELECT c.oid IS NOT NULL AS head_exists, COALESCE(c.relkind = 'p', false) AS partitioned,
+            EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid
+                AND i.inhparent = to_regclass(format('%I.%I', #{schema}::TEXT, #{rootTable}::TEXT))) AS attached,
+            COALESCE((SELECT max(h.modulus) FROM xyz_hash_leaves(c.oid::REGCLASS) h), 0) AS modulus,
+            COALESCE((SELECT array_agg(l.relname::TEXT ORDER BY h.remainder) FROM xyz_hash_leaves(c.oid::REGCLASS) h
+                JOIN pg_class l ON l.oid = h.leaf), '{}'::TEXT[]) AS leaves
+          FROM (SELECT to_regclass(format('%I.%I', #{schema}::TEXT, #{headTable}::TEXT)) AS head) r
+            LEFT JOIN pg_class c ON c.oid = r.head
+        """)
+        .withNamedParameter("schema", schema)
+        .withNamedParameter("rootTable", rootTable)
+        .withNamedParameter("headTable", rootTable + HEAD_TABLE_SUFFIX);
+  }
+
+  /**
+   * Prepares an empty space table for the import into an empty layer: replaces its head by a detached head that is
+   * hash-partitioned by id into the given number of leaves {@code <table>_head_h<remainder>}, without any index.
+   * <p>
+   * The query is one DO block (one transaction) under an ACCESS EXCLUSIVE lock of the table. It does nothing if a detached
+   * hash-partitioned head with that number of leaves exists already, so a resumed import can run it again. Otherwise it fails
+   * with SQL state XYZ53 ({@link SQLError#IMPORT_TARGET_NOT_EMPTY}) if the table, including its history partitions, or a
+   * detached head holds any row. It then drops the existing head, whatever its layout, changes the collation of the column
+   * id of the table and its history partitions to "C" (keeping the storage and compression of the column) and creates the new
+   * head LIKE the table, with the defaults, storage and compression of its columns and a check constraint on next_version, so
+   * that the later attach skips the validation scan.
+   * </p>
+   * <p>
+   * The block uses the dollar-quote tag {@code $hh$} and no bind parameters, so its text can be embedded into the wrapping
+   * blocks of the job steps.
+   * </p>
+   *
+   * @param leaves The number of leaves, e.g. {@link #HASHED_HEAD_LEAF_COUNT}
+   */
+  public static SQLQuery buildPrepareDetachedHashedHeadQuery(String schema, String rootTable, int leaves) {
+    checkHashedHeadNames(rootTable, leaves);
+    String schemaLiteral = literal(schema);
+    String headTable = rootTable + HEAD_TABLE_SUFFIX;
+    StringBuilder block = new StringBuilder("DO $hh$\n"
+        + "DECLARE\n"
+        + headDeclarations(schema, rootTable)
+        + "  head_oid REGCLASS;\n"
+        + "  head_partitioned BOOLEAN := false;\n"
+        + "  head_attached BOOLEAN := false;\n"
+        + "  has_rows BOOLEAN;\n"
+        + "  restore_statements TEXT[];\n"
+        + "  restore_statement TEXT;\n"
+        + "BEGIN\n"
+        + "  EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', root_table);\n"
+        + "  head_oid := to_regclass(head_table);\n"
+        + "  IF head_oid IS NOT NULL THEN\n"
+        + "    SELECT c.relkind = 'p',\n"
+        + "        EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid AND i.inhparent = root_table::REGCLASS)\n"
+        + "      INTO head_partitioned, head_attached FROM pg_class c WHERE c.oid = head_oid;\n"
+        + "    IF head_partitioned AND NOT head_attached AND (SELECT count(*) = " + leaves + " AND bool_and(h.modulus = " + leaves + ")\n"
+        + "        FROM xyz_hash_leaves(head_oid) h) THEN\n"
+        + "      RETURN;\n"
+        + "    END IF;\n"
+        + "  END IF;\n"
+        + "  EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s)', root_table) INTO has_rows;\n"
+        + "  IF NOT has_rows AND head_oid IS NOT NULL AND NOT head_attached THEN\n"
+        + "    EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s)', head_table) INTO has_rows;\n"
+        + "  END IF;\n"
+        + "  IF has_rows THEN\n"
+        + "    RAISE EXCEPTION 'The space table % is not empty, the import into an empty layer cannot load it', root_table\n"
+        + "      USING ERRCODE = '" + SQLError.IMPORT_TARGET_NOT_EMPTY.errorCode + "';\n"
+        + "  END IF;\n"
+        + "  EXECUTE format('DROP TABLE IF EXISTS %s', head_table);\n"
+        + "  IF (SELECT co.collname FROM pg_attribute a JOIN pg_collation co ON co.oid = a.attcollation\n"
+        + "      WHERE a.attrelid = root_table::REGCLASS AND a.attname = 'id') IS DISTINCT FROM 'C' THEN\n");
+    appendIdCollateC(block, "    ");
+    block.append("  END IF;\n"
+        + "  EXECUTE format('CREATE TABLE %s (LIKE %s INCLUDING DEFAULTS INCLUDING STORAGE INCLUDING COMPRESSION, "
+        + "CONSTRAINT %I CHECK (next_version = 9223372036854775807::BIGINT)) PARTITION BY HASH (id)', head_table, root_table, "
+        + literal(headTable + "_nv") + ");\n");
+    for (int remainder = 0; remainder < leaves; remainder++)
+      block.append("  EXECUTE format('CREATE TABLE %I.%I PARTITION OF %s FOR VALUES WITH (MODULUS " + leaves + ", REMAINDER "
+          + remainder + ")', " + schemaLiteral + ", " + literal(hashedHeadLeafName(rootTable, remainder)) + ", head_table);\n");
+    block.append("END $hh$");
+    return new SQLQuery(block.toString());
+  }
+
+  /**
+   * Attaches the detached hash-partitioned head of the given space table to it. First it adds the unique constraints of the
+   * space table to the head where they are missing, which attach the constraints of the leaves without building an index. The
+   * indexes of the head have to exist before, built leaf by leaf and attached to indexes ON ONLY the head (see
+   * {@link IndexHelper}), so that the attach finds an equivalent index for each index of the table and builds none. The check
+   * constraint on next_version of the head lets the attach skip its validation scan.
+   * <p>
+   * The query is one DO block with the dollar-quote tag {@code $hh$} and does nothing if the head is attached already.
+   * </p>
+   */
+  public static SQLQuery buildAttachHashedHeadQuery(String schema, String rootTable) {
+    String headTable = rootTable + HEAD_TABLE_SUFFIX;
+    return new SQLQuery("DO $hh$\n"
+        + "DECLARE\n"
+        + headDeclarations(schema, rootTable)
+        + "BEGIN\n"
+        + "  IF EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = head_table::REGCLASS AND inhparent = root_table::REGCLASS) THEN\n"
+        + "    RETURN;\n"
+        + "  END IF;\n"
+        + addConstraintUnlessExists("head_table", headTable + "_unique", "UNIQUE (id, next_version)")
+        + addConstraintUnlessExists("head_table", headTable + "_primKey", "PRIMARY KEY (id, version, next_version)")
+        + "  EXECUTE format('ALTER TABLE %s ATTACH PARTITION %s FOR VALUES FROM (max_bigint()) TO (MAXVALUE)', root_table, head_table);\n"
+        + "END $hh$");
+  }
+
+  /**
+   * Sets the sequence of the column i of the given space table past the largest value of i in its head, so that later writes
+   * continue above the values an import has written. On an empty head the next value is 1. The query reads max(i) through the
+   * indexes on i, so it should run after they are built.
+   * <p>
+   * The query is one DO block with the dollar-quote tag {@code $hh$}.
+   * </p>
+   */
+  public static SQLQuery buildSetISequencePastMaxQuery(String schema, String rootTable) {
+    return new SQLQuery("DO $hh$\n"
+        + "BEGIN\n"
+        + "  PERFORM setval(format('%I.%I', " + literal(schema) + ", " + literal(sequenceName(rootTable, "i")) + ")::REGCLASS, "
+        + "COALESCE(max(i), 1), max(i) IS NOT NULL)\n"
+        + "    FROM " + quotedTable(schema, rootTable + HEAD_TABLE_SUFFIX) + ";\n"
+        + "END $hh$");
+  }
+
+  /**
+   * Lists the ids that occur more than once in the given table, e.g., a leaf whose unique index could not be built. Each row
+   * holds the number of such ids (column duplicate_ids) and one of them (column id), ordered by the bytes of the id.
+   *
+   * @param limit The maximum number of ids to list
+   */
+  public static SQLQuery buildLoadDuplicateIdsQuery(String schema, String leafTable, int limit) {
+    return new SQLQuery("SELECT count(*) OVER () AS duplicate_ids, id "
+        + "FROM (SELECT id FROM ${schema}.${leafTable} GROUP BY id HAVING count(*) > 1) d ORDER BY id COLLATE \"C\" LIMIT #{limit}")
+        .withVariable(SCHEMA, schema)
+        .withVariable("leafTable", leafTable)
+        .withNamedParameter("limit", limit);
+  }
+
+  /**
+   * Drops the head of the given space table if it is not attached to it, e.g., the head of an import that failed. An attached
+   * head is never dropped. The query holds only the drop and sets no timeout: the caller decides how long it may wait for its
+   * lock.
+   * <p>
+   * The query is one DO block with the dollar-quote tag {@code $hh$}.
+   * </p>
+   */
+  public static SQLQuery buildDropDetachedHeadQuery(String schema, String rootTable) {
+    return new SQLQuery("DO $hh$\n"
+        + "DECLARE\n"
+        + headDeclarations(schema, rootTable)
+        + "BEGIN\n"
+        + "  IF to_regclass(head_table) IS NULL OR EXISTS (SELECT 1 FROM pg_inherits\n"
+        + "      WHERE inhrelid = to_regclass(head_table) AND inhparent = to_regclass(root_table)) THEN\n"
+        + "    RETURN;\n"
+        + "  END IF;\n"
+        + "  EXECUTE format('DROP TABLE %s', head_table);\n"
+        + "END $hh$");
+  }
+
+  /**
+   * Puts today's single head back into a space table whose attached head is hash-partitioned and empty, e.g., a table that an
+   * import into an empty layer loaded and that was erased since. The import trigger of today's import into an empty layer cannot
+   * write into a hash-partitioned head.
+   * <p>
+   * The query is one DO block with the dollar-quote tag {@code $hh$}. If the head is no attached partitioned table, it only reads
+   * the catalog. If the head holds a row, it changes nothing. Otherwise it takes an ACCESS EXCLUSIVE lock of the table, drops the
+   * head and creates the head partition as {@link #buildCreateHeadPartitionQuery} does for {@link TableLayout#OLD_LAYOUT}, which
+   * gets the indexes, the constraints and the collation of the column id of the table. The history partitions stay as they are.
+   * </p>
+   */
+  public static SQLQuery buildReplaceEmptyHashedHeadWithSingleHeadQuery(String schema, String rootTable) {
+    String attachedPartitionedHead = "EXISTS (SELECT 1 FROM pg_class c JOIN pg_inherits i ON i.inhrelid = c.oid\n"
+        + "      WHERE c.oid = to_regclass(head_table) AND c.relkind = 'p' AND i.inhparent = to_regclass(root_table))";
+    return new SQLQuery("DO $hh$\n"
+        + "DECLARE\n"
+        + headDeclarations(schema, rootTable)
+        + "  has_rows BOOLEAN;\n"
+        + "BEGIN\n"
+        + "  IF NOT " + attachedPartitionedHead + " THEN\n"
+        + "    RETURN;\n"
+        + "  END IF;\n"
+        + "  EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', root_table);\n"
+        + "  IF NOT " + attachedPartitionedHead + " THEN\n"
+        + "    RETURN;\n"
+        + "  END IF;\n"
+        + "  EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s)', head_table) INTO has_rows;\n"
+        + "  IF has_rows THEN\n"
+        + "    RETURN;\n"
+        + "  END IF;\n"
+        + "  EXECUTE format('DROP TABLE %s', head_table);\n"
+        + "  EXECUTE format('CREATE TABLE %s PARTITION OF %s FOR VALUES FROM (max_bigint()) TO (MAXVALUE)', head_table, root_table);\n"
+        + "END $hh$");
+  }
+
+  /**
+   * The declarations of the variables root_table and head_table, the qualified and quoted names of the space table and its head.
+   */
+  private static String headDeclarations(String schema, String rootTable) {
+    return "  root_table TEXT := format('%I.%I', " + literal(schema) + ", " + literal(rootTable) + ");\n"
+        + "  head_table TEXT := format('%I.%I', " + literal(schema) + ", " + literal(rootTable + HEAD_TABLE_SUFFIX) + ");\n";
+  }
+
+  private static String addConstraintUnlessExists(String tableVariable, String constraintName, String definition) {
+    return "  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = " + tableVariable + "::REGCLASS AND conname = "
+        + literal(constraintName) + "::NAME) THEN\n"
+        + "    EXECUTE format('ALTER TABLE %s ADD CONSTRAINT %I " + definition + "', " + tableVariable + ", " + literal(constraintName)
+        + ");\n"
+        + "  END IF;\n";
+  }
+
+  private static String literal(String value) {
+    return "'" + escapeLiteral(value) + "'";
+  }
+
+  private static String quotedTable(String schema, String table) {
+    return quotedIdentifier(schema) + "." + quotedIdentifier(table);
+  }
+
+  private static String quotedIdentifier(String identifier) {
+    return "\"" + identifier.replace("\"", "\"\"") + "\"";
   }
 
   public record TableComment(String spaceId, TableLayout tableLayout) implements XyzSerializable{

@@ -538,6 +538,14 @@ $BODY$
   LANGUAGE plpgsql VOLATILE;
 ------------------------------------------------
 ------------------------------------------------
+--parent_only was added; drop the old signature so a reused versioned schema does not keep both overloads and the calls without it
+--become ambiguous
+--Qualified with current_schema() so it never drops a same-named function from another schema further down the search_path
+DO $$
+BEGIN
+    EXECUTE format('DROP FUNCTION IF EXISTS %I.xyz_index_creation_on_property_object(text, text, text, text, text, character, text)',
+        current_schema());
+END$$;
 CREATE OR REPLACE FUNCTION xyz_index_creation_on_property_object(
     schema text,
     spaceid text,
@@ -545,7 +553,8 @@ CREATE OR REPLACE FUNCTION xyz_index_creation_on_property_object(
     idx_name text,
     datatype text,
     source character,
-    target_column text DEFAULT 'jsondata')
+    target_column text DEFAULT 'jsondata',
+    parent_only boolean DEFAULT false)
   RETURNS text AS
 $BODY$
 	/**
@@ -562,12 +571,16 @@ $BODY$
 	*   @idx_name	- name of the index (use xyz_index_name_for_property())
 	*   @datatype	- data type of the property (use xyz_property_datatype())
 	*   @source		- source = 'm' | 'a' <=> manual | automatic
+	*   @target_column	- column of the indexed property, 'jsondata' for a property below properties
+	*   @parent_only	- whether to create the index ON ONLY the given partitioned table, without building an index on its
+	*			  partitions, whose indexes are attached to it later
 	*
 	* Returns:
 	*	@idx_name	- name of the created Index
 	*/
 
 	DECLARE
+        only_clause text := CASE WHEN parent_only THEN 'ONLY ' ELSE '' END;
         root_path text := CASE WHEN target_column = 'jsondata'
                             THEN '''properties''->'
                           ELSE ''
@@ -595,14 +608,14 @@ $BODY$
         IF propkey = 'f.geometry.type' THEN
             /** special handling for geometryType */
             EXECUTE format('CREATE INDEX IF NOT EXISTS %I '
-                ||'ON %I.%I '
+                ||'ON %s%I.%I '
                 ||' USING btree '
-                ||' (GeometryType(geo))', idx_name, schema, spaceid, idx_type);
+                ||' (GeometryType(geo))', idx_name, only_clause, schema, spaceid, idx_type);
         ELSE
             EXECUTE format('CREATE INDEX IF NOT EXISTS %I '
-                ||'ON %I.%I '
+                ||'ON %s%I.%I '
                 ||' USING %s '
-                ||'((%s->%s %s))', idx_name, schema, spaceid, idx_type, target_column, root_path, prop_path);
+                ||'((%s->%s %s))', idx_name, only_clause, schema, spaceid, idx_type, target_column, root_path, prop_path);
         END IF;
 
 		EXECUTE format('COMMENT ON INDEX %I.%I '

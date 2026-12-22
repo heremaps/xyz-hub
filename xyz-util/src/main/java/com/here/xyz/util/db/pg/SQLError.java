@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017-2025 HERE Europe B.V.
+ * Copyright (C) 2017-2026 HERE Europe B.V.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -31,6 +31,9 @@ public enum SQLError {
   XYZ_EXCEPTION("XYZ50"),
   //Raised by the guard triggers of the empty-space template, see LazySpaceTables
   EMPTY_TEMPLATE_WRITE("XYZ52"),
+  //Raised by the prepare of the detached hashed head (XyzSpaceTableHelper#buildPrepareDetachedHashedHeadQuery) if the space
+  //table or a detached head holds a row, so the import into an empty layer cannot load it
+  IMPORT_TARGET_NOT_EMPTY("XYZ53"),
   DUPLICATE_KEY("23505"),
   UNKNOWN("");
 
