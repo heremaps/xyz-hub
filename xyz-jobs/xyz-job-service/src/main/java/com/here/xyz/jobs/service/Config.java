@@ -112,6 +112,13 @@ public class Config extends com.here.xyz.jobs.steps.Config {
   public boolean VERSION_AWARE_CONFLICT_CHECK_ENABLED = false;
 
   /**
+   * The number of times in a row that compiling a job again right before its first start may fail with an error that is expected to
+   * go away (see {@link com.here.xyz.jobs.steps.JobCompiler.TransientCompilationError}). Up to then, the job stays PENDING and the next
+   * check of the pending jobs tries again. The attempt that reaches this number fails the job.
+   */
+  public int MAX_TRANSIENT_REPLAN_FAILURES = 10;
+
+  /**
    * A string that contains the full qualified class names of Job plugins, separated by comma
    */
   public String JOB_PLUGINS;
