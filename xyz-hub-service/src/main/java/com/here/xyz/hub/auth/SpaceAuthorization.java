@@ -56,6 +56,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
@@ -284,12 +285,27 @@ public class SpaceAuthorization extends Authorization {
             requestRights.manageSpaces(xyzhubFilter);
           }
 
+          //Extending a space makes its features readable through the composite space, so it requires the right to read them
+          if (isExtensionEdit(task.isCreate(), head, target))
+            requireReadingExtendedSpaces(requestRights, task.resolvedExtendedSpaces);
+
           evaluateRights(requestRights, tokenRights, task, callback);
         }).exceptionally(t -> {
           logger.error((Marker) task.context.get("marker"), "Exception while checking connector permissions", t);
           callback.exception(t);
           return null;
         });
+  }
+
+  /**
+   * Whether the operation sets the extension of a space on creation or changes the space it extends on update.
+   */
+  static boolean isExtensionEdit(boolean isCreate, Space head, Space target) {
+    if (target == null || target.getExtension() == null)
+      return false;
+    if (isCreate || head == null || head.getExtension() == null)
+      return true;
+    return !Objects.equals(head.getExtension().getSpaceId(), target.getExtension().getSpaceId());
   }
 
   private static Set getConnectorIds(@Nonnull final String field, @Nonnull final Map target, @Nullable final Map head) {

@@ -633,6 +633,7 @@ public class SpaceTaskHandler {
         }
 
         task.resolvedExtensions = space.resolveCompositeParams(extendedSpace);
+        task.resolvedExtendedSpaces.add(extendedSpace);
 
         //Check for extensions with more than 2 levels
         if (extendedSpace.getExtension() != null) {
@@ -653,6 +654,7 @@ public class SpaceTaskHandler {
                 else{
                   extendedSpace.getExtension().resolvedSpace = secondLvlExtendedSpace;
                   task.resolvedExtensions = space.resolveCompositeParams(extendedSpace);
+                  task.resolvedExtendedSpaces.add(secondLvlExtendedSpace);
                   //Store searchableProperties from base (but without storing them later)
                   if (task.isCreate())
                     task.resolvedSearchableProperties = secondLvlExtendedSpace.getSearchableProperties();

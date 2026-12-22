@@ -20,12 +20,16 @@
 package com.here.xyz.hub.auth;
 
 import static com.here.xyz.hub.auth.XyzHubActionMatrix.DELETE_FEATURES;
+import static com.here.xyz.hub.auth.XyzHubActionMatrix.READ_FEATURES;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.here.xyz.events.ContextAwareEvent.SpaceContext;
 import com.here.xyz.hub.connectors.models.Space;
 import com.here.xyz.hub.task.ModifyFeatureOp;
+import com.here.xyz.models.hub.Space.Extension;
 import com.here.xyz.models.hub.jwt.AttributeMap;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -78,5 +82,39 @@ public class FeatureAuthorizationTest {
 
   private static ModifyFeatureOp emptyOp() {
     return new ModifyFeatureOp(List.of(), false);
+  }
+
+  @Test
+  public void writesOutsideTheExtensionContextRequireReadingBothLevels() {
+    Space base = ownedSpace("base", OTHER_OWNER);
+    Space middle = ownedSpace("middle", OWNER);
+    middle.setExtension(new Extension().withSpaceId("base"));
+    middle.getExtension().resolvedSpace = base;
+    Space composite = ownedSpace("composite", OWNER);
+    composite.setExtension(new Extension().withSpaceId("middle"));
+    composite.getExtension().resolvedSpace = middle;
+
+    XyzHubActionMatrix requestRights = FeatureAuthorization.extendedSpacesReadRights(composite, SpaceContext.DEFAULT);
+    assertEquals(2, requestRights.get(READ_FEATURES).size());
+    assertFalse(readRights(OWNER).matches(requestRights));
+    assertTrue(FeatureAuthorization.extendedSpacesReadRights(composite, SpaceContext.EXTENSION).isEmpty());
+    assertTrue(FeatureAuthorization.extendedSpacesReadRights(ownedSpace("plain", OWNER), SpaceContext.DEFAULT).isEmpty());
+  }
+
+  @Test
+  public void anUnresolvedExtendedSpaceIsDenied() {
+    Space composite = (Space) ownedSpace("composite", OWNER).withExtension(new Extension().withSpaceId("base"));
+    assertThrows(IllegalStateException.class, () -> FeatureAuthorization.extendedSpacesReadRights(composite, SpaceContext.DEFAULT));
+  }
+
+  private static Space ownedSpace(String id, String owner) {
+    Space space = new Space();
+    space.setId(id);
+    space.setOwner(owner);
+    return space;
+  }
+
+  private static XyzHubActionMatrix readRights(String owner) {
+    return new XyzHubActionMatrix().readFeatures(new AttributeMap().withValue(XyzHubAttributeMap.OWNER, owner));
   }
 }

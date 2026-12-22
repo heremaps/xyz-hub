@@ -513,6 +513,16 @@ public class FeatureApi extends SpaceBasedApi {
             return space.resolveStorage(getMarker(context))
                 .compose(connector -> resolveListenersAndProcessors(getMarker(context), space))
                 .compose(v -> resolveExtendedSpaces(getMarker(context), space))
+                //The write loads (and may return) features of the extended spaces, outside the EXTENSION context
+                .compose(v -> {
+                  try {
+                    FeatureAuthorization.authorizeReadingExtendedSpaces(context, space, spaceContext);
+                    return Future.<Void>succeededFuture();
+                  }
+                  catch (HttpException e) {
+                    return Future.failedFuture(e);
+                  }
+                })
                 .compose(v -> enforceUsageQuotas(context, space, spaceContext, isDelete && !isWrite))
                 //Perform the actual feature writing
                 .compose(v -> FeatureHandler.writeFeatures(getMarker(context), space, modifications, spaceContext, author, responseDataExpected, baseRef))
