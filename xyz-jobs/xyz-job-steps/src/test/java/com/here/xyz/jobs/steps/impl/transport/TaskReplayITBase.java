@@ -789,7 +789,15 @@ abstract class TaskReplayITBase extends StepTestBase {
    * which waits for an advisory lock of the test as soon as the transaction stored a committed progress.
    */
   protected void killAtCommit(ImportTask task, SQLQuery taskQuery) throws Exception {
-    String jobTable = qualified(task.jobTable());
+    killAtCommit(task.jobTable(), taskQuery);
+  }
+
+  /**
+   * @param jobTableName The name of the job table of the task
+   * @see #killAtCommit(ImportTask, SQLQuery)
+   */
+  protected void killAtCommit(String jobTableName, SQLQuery taskQuery) throws Exception {
+    String jobTable = qualified(jobTableName);
     String lockKeys = blockLockKey1 + ", " + BLOCK_LOCK_KEY_2;
     execute("CREATE CONSTRAINT TRIGGER block_before_commit AFTER UPDATE ON " + jobTable
         + " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION " + qualified("block_before_commit") + "()");

@@ -1304,6 +1304,110 @@ END;
 $BODY$;
 
 /**
+ * Function: perform_statement_task
+ * (one statement of a task, e.g., one index of a leaf of a hash-partitioned head)
+ *
+ * Purpose:
+ *   Runs one statement of a task in its own transaction, stores the number of the statement as the committed progress of the
+ *   task and reports it to the step, so that the step starts the next statement of the task.
+ *
+ * Arguments:
+ *   - task_id (INT): Identifier of the task.
+ *   - leaf (TEXT): The table the statements of the task work on, reported in the task output.
+ *   - statement_no (INT): The number of the statement within the statements of the task, starting at 1.
+ *   - statement_count (INT): The number of statements of the task.
+ *   - statement (TEXT): The statement. It must not contain the dollar-quote tags of this function.
+ *   - unique_leaf (TEXT): The leaf whose unique index the statement builds, NULL for any other statement.
+ *   - step_payload (JSON): Step context payload.
+ *   - lambda_function_arn (TEXT): ARN of the Lambda function for progress reporting.
+ *   - lambda_region (TEXT): AWS region of the Lambda function.
+ *   - failure_callback (TEXT): Callback to execute on failure.
+ *
+ * Behavior:
+ *   - Every value enters the executed block as a quoted literal, so a statement may contain quotes and dollar-quoted blocks.
+ *   - If the statement fails with a unique violation and unique_leaf is set, it raises XYZ54 with the message
+ *     'Duplicate ids in leaf <leaf>: <detail of the violation>', which names one duplicated id.
+ *   - Stores {"type": "LeafIndexOutput", "leaf": ..., "progress": {"endI": statement_no}, "total": statement_count} as the
+ *     committed progress of the task (store_committed_output) in the same transaction as the statement, and reports it with
+ *     report_task_progress, which sends it after the COMMIT.
+ *   - On error, executes the failure callback.
+ *
+ * Returns:
+ *   - VOID
+ */
+CREATE OR REPLACE FUNCTION perform_statement_task(
+        task_id INT,
+        leaf TEXT,
+        statement_no INT,
+        statement_count INT,
+        statement TEXT,
+        unique_leaf TEXT,
+        step_payload JSON,
+        lambda_function_arn TEXT,
+        lambda_region TEXT,
+        failure_callback TEXT
+	)
+    RETURNS void
+    LANGUAGE 'plpgsql'
+    VOLATILE
+AS $BODY$
+DECLARE
+	sql_text TEXT;
+BEGIN
+	sql_text = $wrappedouter$ DO
+	$wrappedinner$
+	DECLARE
+        task_output JSONB;
+        violation_detail TEXT;
+
+        task_id INT := $wrappedouter$ || task_id || $wrappedouter$::INT;
+        leaf TEXT := $wrappedouter$ || quote_literal(leaf) || $wrappedouter$::TEXT;
+        statement_no INT := $wrappedouter$ || statement_no || $wrappedouter$::INT;
+        statement_count INT := $wrappedouter$ || statement_count || $wrappedouter$::INT;
+        statement_text TEXT := $wrappedouter$ || quote_literal(statement) || $wrappedouter$::TEXT;
+        unique_leaf TEXT := $wrappedouter$ || quote_nullable(unique_leaf) || $wrappedouter$::TEXT;
+		step_payload JSON := $wrappedouter$ || quote_literal(step_payload::TEXT) || $wrappedouter$::JSON;
+		lambda_function_arn TEXT := $wrappedouter$ || quote_literal(lambda_function_arn) || $wrappedouter$::TEXT;
+		lambda_region TEXT := $wrappedouter$ || quote_literal(lambda_region) || $wrappedouter$::TEXT;
+	BEGIN
+        BEGIN
+            EXECUTE statement_text;
+        EXCEPTION
+            WHEN unique_violation THEN
+                IF unique_leaf IS NULL THEN
+                    RAISE;
+                END IF;
+                GET STACKED DIAGNOSTICS violation_detail = PG_EXCEPTION_DETAIL;
+                RAISE EXCEPTION 'Duplicate ids in leaf %: %', unique_leaf, violation_detail USING ERRCODE = 'XYZ54';
+        END;
+
+        task_output := jsonb_build_object(
+                'type', 'LeafIndexOutput',
+                'leaf', leaf,
+                'progress', jsonb_build_object('endI', statement_no),
+                'total', statement_count
+            );
+        PERFORM store_committed_output(task_id, task_output);
+		PERFORM report_task_progress(
+			 lambda_function_arn,
+			 lambda_region,
+			 step_payload,
+			 task_id,
+		     task_output
+		);
+
+		EXCEPTION
+		 	WHEN OTHERS THEN
+		 		BEGIN
+		 			$wrappedouter$ || failure_callback || $wrappedouter$
+		 		END;
+	END;
+	$wrappedinner$ $wrappedouter$;
+	EXECUTE sql_text;
+END;
+$BODY$;
+
+/**
  * Writes one bounded range of staged features without invoking the PLV8 FeatureWriter.
  *
  * The function currently supports the OLD_LAYOUT table shape used by tasked imports.

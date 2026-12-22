@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017-2024 HERE Europe B.V.
+ * Copyright (C) 2017-2026 HERE Europe B.V.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -33,7 +33,8 @@ import java.util.Map;
     @JsonSubTypes.Type(value = CreatedVersion.class, name = "CreatedVersion"),
     @JsonSubTypes.Type(value = TileInvalidations.class, name = "TileInvalidationList"),
     @JsonSubTypes.Type(value = S3Marker.class, name = "S3Marker"),
-    @JsonSubTypes.Type(value = WrittenFeatureCounts.class, name = "WrittenFeatureCounts")
+    @JsonSubTypes.Type(value = WrittenFeatureCounts.class, name = "WrittenFeatureCounts"),
+    @JsonSubTypes.Type(value = HashedHeadIndexPlan.class, name = "HashedHeadIndexPlan")
 })
 public abstract class ModelBasedOutput extends Output<ModelBasedOutput> {
   @Override

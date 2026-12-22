@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017-2025 HERE Europe B.V.
+ * Copyright (C) 2017-2026 HERE Europe B.V.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -25,8 +25,10 @@ import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.CountInput;
 import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.Empty;
 import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.ExportInput;
 import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.ImportInput;
+import com.here.xyz.jobs.steps.impl.transport.tasks.inputs.LeafIndexInput;
 import com.here.xyz.jobs.steps.impl.transport.tasks.outputs.ExportOutput;
 import com.here.xyz.jobs.steps.impl.transport.tasks.outputs.ImportOutput;
+import com.here.xyz.jobs.steps.impl.transport.tasks.outputs.LeafIndexOutput;
 
 @JsonIgnoreProperties(ignoreUnknown = true)
 @JsonSubTypes({
@@ -34,9 +36,11 @@ import com.here.xyz.jobs.steps.impl.transport.tasks.outputs.ImportOutput;
         @JsonSubTypes.Type(value = Empty.class, name = "Empty"),
         @JsonSubTypes.Type(value = ExportInput.class, name = "ExportInput"),
         @JsonSubTypes.Type(value = ImportInput.class, name = "ImportInput"),
+        @JsonSubTypes.Type(value = LeafIndexInput.class, name = "LeafIndexInput"),
 
         @JsonSubTypes.Type(value = ExportOutput.class, name = "ExportOutput"),
-        @JsonSubTypes.Type(value = ImportOutput.class, name = "ImportOutput")
+        @JsonSubTypes.Type(value = ImportOutput.class, name = "ImportOutput"),
+        @JsonSubTypes.Type(value = LeafIndexOutput.class, name = "LeafIndexOutput")
 })
 public interface TaskPayload extends Typed {
 }

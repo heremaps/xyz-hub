@@ -960,12 +960,18 @@ public abstract class TaskedSpaceBasedStep<T extends TaskedSpaceBasedStep, I ext
   @Override
   protected boolean onAsyncFailure() {
     try {
-      //TODO: Inspect the error provided in the status and decide whether it is retryable (return-value)
-      //For now we set all failures to be retryable
-      boolean isRetryable = true;
+      boolean isRetryable = isRetryableAsyncFailure();
 
-      if (!isRetryable)
+      if (!isRetryable) {
+        try {
+          onFatalAsyncFailure();
+        }
+        catch (Exception e) {
+          //The step fails as not retryable anyway, the clean-up below still runs
+          errorLog(STEP_ON_ASYNC_FAILURE, e, "The handling of the fatal failure failed.");
+        }
         cleanUpDbResources(STEP_ON_ASYNC_FAILURE);
+      }
 
       return isRetryable;
     }
@@ -973,6 +979,30 @@ public abstract class TaskedSpaceBasedStep<T extends TaskedSpaceBasedStep, I ext
       throw new RuntimeException(e);
     }
   }
+
+  /**
+   * Decides whether an asynchronous failure of the step, e.g., the failure of one of its task queries, can be retried. The error
+   * that the database reported is available in the status of the step ({@code getStatus().getErrorCode()} and
+   * {@code getErrorMessage()}).
+   * <p>
+   * Default: every failure is retryable.
+   * </p>
+   *
+   * @return {@code false} if the step must fail for good, then {@link #onFatalAsyncFailure()} and the clean-up of the step run
+   */
+  protected boolean isRetryableAsyncFailure() {
+    return true;
+  }
+
+  /**
+   * Hook invoked once for an asynchronous failure that {@link #isRetryableAsyncFailure()} classified as not retryable, before the
+   * temporary resources of the step are cleaned up. It may change the error message in the status of the step, which is reported
+   * afterwards. An exception thrown here is logged and does not change the result: the step still fails as not retryable.
+   * <p>
+   * Default: nothing.
+   * </p>
+   */
+  protected void onFatalAsyncFailure() throws Exception {}
 
   private void cleanUpDbResources(LogPhase logPhase) throws WebClientException, SQLException, TooManyResourcesClaimed, IOException {
     try {
@@ -1380,6 +1410,25 @@ public abstract class TaskedSpaceBasedStep<T extends TaskedSpaceBasedStep, I ext
         return XyzSerializable.deserialize(taskOutput, new TypeReference<O>() {});
       } catch (JsonProcessingException e) {
         throw new RuntimeException("Can not deserialize task_output for taskId=" + taskId, e);
+      }
+    });
+  }
+
+  /**
+   * Loads the input of a single task item, e.g., to start the next query of a task in {@link #onTaskProgress(int, TaskPayload)}.
+   *
+   * @param taskId The id of the task whose input should be loaded.
+   * @return The deserialized input payload of type {@code I}, or {@code null} if no task item matches the given {@code taskId}.
+   */
+  protected I loadTaskInput(int taskId) throws WebClientException, SQLException, TooManyResourcesClaimed {
+    return runReadQuerySync(getQueryBuilder().buildLoadInputQuery(taskId), db(WRITER), 0, rs -> {
+      try {
+        if (!rs.next()) return null;
+        String taskInput = rs.getString("task_input");
+        if (taskInput == null) return null;
+        return XyzSerializable.deserialize(taskInput, new TypeReference<I>() {});
+      } catch (JsonProcessingException e) {
+        throw new RuntimeException("Can not deserialize task_input for taskId=" + taskId, e);
       }
     });
   }

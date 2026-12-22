@@ -131,6 +131,12 @@ public class Config extends BaseConfig {
    */
   public Integer CREATE_INDEX_MAX_PARALLEL_MAINTENANCE_WORKERS;
   /**
+   * The value of maintenance_work_mem for the database session of each leaf build of the step BuildHashedHeadIndexes, a positive
+   * integer with the unit kB, MB or GB, e.g. 512MB. Unset or blank: 1GB, not the database's value. An invalid value fails the import
+   * before its load.
+   */
+  public String HASHED_HEAD_LEAF_MAINTENANCE_WORK_MEM;
+  /**
    * The ARN of the worker function of the conversion of GeoJSON inputs into rows (ConvertGeoJsonToRows). Required for that step.
    */
   public String ROW_CONVERSION_WORKER_ARN;

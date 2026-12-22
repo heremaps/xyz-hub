@@ -22,18 +22,21 @@ package com.here.xyz.jobs.steps.impl.transport;
 import static com.here.xyz.jobs.RuntimeInfo.State.RUNNING;
 import static com.here.xyz.jobs.steps.impl.transport.TaskedSpaceBasedStep.NO_TASKS_SUCCESS_CALLBACK_TIMEOUT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.here.xyz.XyzSerializable;
 import com.here.xyz.XyzSerializable.Static;
 import com.here.xyz.jobs.steps.Config;
 import java.lang.reflect.Field;
+import java.sql.SQLException;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 /**
  * A step without task items reports its success through the success callback which it requests during its execution.
  * A STATE_CHECK must only report the success as a fallback, if that callback did not arrive in time.
+ * An asynchronous failure is retryable unless the step classifies it as fatal, which runs the fatal hook and the clean-up once.
  */
 class TaskedSpaceBasedStepExecutionStateTest {
 
@@ -80,6 +83,35 @@ class TaskedSpaceBasedStepExecutionStateTest {
     assertEquals("RUNNING", String.valueOf(storedStep.getExecutionState()));
   }
 
+  @Test
+  void fatalAsyncFailure_runsTheHookAndTheCleanUpOnce() {
+    FailureClassifyingStep step = new FailureClassifyingStep(false, false);
+    assertFalse(step.onAsyncFailure());
+    assertEquals(1, step.fatalHookCalls);
+    assertEquals(1, step.cleanUpCalls);
+  }
+
+  @Test
+  void fatalAsyncFailure_staysNotRetryableIfTheHookThrows() {
+    FailureClassifyingStep step = new FailureClassifyingStep(false, true);
+    assertFalse(step.onAsyncFailure());
+    assertEquals(1, step.fatalHookCalls);
+    assertEquals(1, step.cleanUpCalls);
+  }
+
+  @Test
+  void retryableAsyncFailure_runsNeitherTheHookNorTheCleanUp() {
+    FailureClassifyingStep step = new FailureClassifyingStep(true, false);
+    assertTrue(step.onAsyncFailure());
+    assertEquals(0, step.fatalHookCalls);
+    assertEquals(0, step.cleanUpCalls);
+  }
+
+  @Test
+  void asyncFailureIsRetryableByDefault() {
+    assertTrue(new TaskedImportFilesToSpace().isRetryableAsyncFailure());
+  }
+
   private static TaskedImportFilesToSpace stepWithoutTasks(long successCallbackRequestedAt) throws ReflectiveOperationException {
     TaskedImportFilesToSpace step = new TaskedImportFilesToSpace().withSpaceId("someSpace");
     step.getStatus().withState(RUNNING);
@@ -92,5 +124,40 @@ class TaskedSpaceBasedStepExecutionStateTest {
     Field field = TaskedSpaceBasedStep.class.getDeclaredField(name);
     field.setAccessible(true);
     field.set(step, value);
+  }
+
+  /**
+   * Records the calls of the fatal hook and of the clean-up hook. The clean-up hook ends the clean-up as for a task table that does
+   * not exist anymore (42P01), so that no database is needed.
+   */
+  private static class FailureClassifyingStep extends TaskedImportFilesToSpace {
+    private final boolean retryable;
+    private final boolean fatalHookThrows;
+    int fatalHookCalls;
+    int cleanUpCalls;
+
+    FailureClassifyingStep(boolean retryable, boolean fatalHookThrows) {
+      this.retryable = retryable;
+      this.fatalHookThrows = fatalHookThrows;
+      withSpaceId("someSpace");
+    }
+
+    @Override
+    protected boolean isRetryableAsyncFailure() {
+      return retryable;
+    }
+
+    @Override
+    protected void onFatalAsyncFailure() {
+      fatalHookCalls++;
+      if (fatalHookThrows)
+        throw new IllegalStateException("The fatal hook failed");
+    }
+
+    @Override
+    protected void finalCleanUp(boolean noTasksCreated) throws SQLException {
+      cleanUpCalls++;
+      throw new SQLException("The task table does not exist", "42P01");
+    }
   }
 }
