@@ -38,7 +38,9 @@ import java.util.stream.IntStream;
 
 public class GetStorageStatistics extends XyzQueryRunner<GetStorageStatisticsEvent, StorageStatistics> {
 
-  private static final String TABLE_NAME = "table_name";
+  private static final String ROOT_NAME = "root_name";
+  private static final String KIND = "kind";
+  private static final String HISTORY = "history";
   private static final String TABLE_BYTES = "table_bytes";
   private static final String INDEX_BYTES = "index_bytes";
   private final String connectorId;
@@ -63,32 +65,48 @@ public class GetStorageStatistics extends XyzQueryRunner<GetStorageStatisticsEve
     String tableNameParameters = IntStream.range(0, tableNames.size())
         .mapToObj(i -> "#{tableName" + i + "}")
         .collect(Collectors.joining(","));
+    //One row per root with the content of its head, summed over the leaves of the head's partition tree, and one per history
+    //partition. The head is the partition of the root which is no history partition, or a detached head of the same name.
     SQLQuery query = new SQLQuery("""
         WITH roots AS (
-          SELECT to_regclass(t) as root_oid
+          SELECT DISTINCT c.oid AS root_oid, c.relname AS root_name, c.relnamespace
           FROM unnest(ARRAY[${{tableNames}}]) AS t
-          WHERE to_regclass(t) IS NOT NULL
+          JOIN pg_class c ON c.oid = to_regclass(t)
         ),
-        parts AS (
-          SELECT DISTINCT relid
+        history AS (
+          SELECT r.root_name, h.partition
           FROM roots r,
-               LATERAL pg_partition_tree(r.root_oid)
-          WHERE level > 0
+               LATERAL xyz_history_partitions(r.root_oid) h
         ),
-        sizes AS (
-          SELECT
-            oid,
-            pg_total_relation_size(oid) AS total_bytes,
-            pg_indexes_size(oid) AS index_bytes
-          FROM pg_class
-          WHERE oid IN (SELECT relid FROM parts)
+        heads AS (
+          SELECT r.root_name, i.inhrelid AS head
+          FROM roots r
+          JOIN pg_inherits i ON i.inhparent = r.root_oid
+          WHERE NOT EXISTS (SELECT 1 FROM history h WHERE h.partition::oid = i.inhrelid)
+          UNION
+          SELECT r.root_name, d.oid
+          FROM roots r
+          JOIN pg_class d ON d.relnamespace = r.relnamespace AND d.relname = r.root_name || '_head' AND NOT d.relispartition
+        ),
+        leaves AS (
+          SELECT DISTINCT h.root_name, l AS leaf
+          FROM heads h,
+               LATERAL xyz_tree_leaves(h.head::regclass) l
         )
         SELECT
-          c.relname AS table_name,
-          s.total_bytes - s.index_bytes AS table_bytes,
-          s.index_bytes
-        FROM pg_class c
-        JOIN sizes s ON s.oid = c.oid;
+          root_name,
+          'content' AS kind,
+          sum(pg_total_relation_size(leaf) - pg_indexes_size(leaf))::BIGINT AS table_bytes,
+          sum(pg_indexes_size(leaf))::BIGINT AS index_bytes
+        FROM leaves
+        GROUP BY root_name
+        UNION ALL
+        SELECT
+          root_name,
+          'history' AS kind,
+          pg_total_relation_size(partition) - pg_indexes_size(partition) AS table_bytes,
+          pg_indexes_size(partition) AS index_bytes
+        FROM history;
         """)
         .withQueryFragment("tableNames", tableNameParameters)
         .withTimeout(15);
@@ -127,10 +145,9 @@ public class GetStorageStatistics extends XyzQueryRunner<GetStorageStatisticsEve
 
     //Read the space / history info from the returned ResultSet
     while (rs.next()) {
-      String tableName = rs.getString(TABLE_NAME);
-      boolean isHistoryTable = isHistoryTable(tableName);
-      tableName = tableName.substring(0, tableName.lastIndexOf('_'));
-      Set<String> spaceIds = tableNameToSpaceIds.getOrDefault(tableName, Set.of(tableName));
+      String rootName = rs.getString(ROOT_NAME);
+      boolean isHistoryTable = HISTORY.equals(rs.getString(KIND));
+      Set<String> spaceIds = tableNameToSpaceIds.getOrDefault(rootName, Set.of(rootName));
 
       long tableBytes = rs.getLong(TABLE_BYTES),
            indexBytes = rs.getLong(INDEX_BYTES);
@@ -152,15 +169,5 @@ public class GetStorageStatistics extends XyzQueryRunner<GetStorageStatisticsEve
           .withContentBytes(new Value<>(0L).withEstimated(true)));
 
     return stats;
-  }
-
-  private static boolean isHistoryTable(String tableName) {
-    int suffixPos = tableName.lastIndexOf('_');
-    if (suffixPos == -1)
-      return false;
-    String suffix = tableName.substring(suffixPos);
-    if (suffix.startsWith("_p")) //The table is a history partition
-      return true;
-    return false;
   }
 }

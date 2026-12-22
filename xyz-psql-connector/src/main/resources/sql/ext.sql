@@ -364,6 +364,8 @@ $BODY$
 
 	DECLARE
 		bboxx box2d;
+		/** the n of SYSTEM_ROWS(n), per leaf of a partitioned table */
+		leaf_samplecnt integer;
 	BEGIN
 
 		IF tablesamplecnt IS NULL THEN
@@ -373,17 +375,30 @@ $BODY$
 				) INTO bboxx;
 			RETURN bboxx;
 		ELSE
-			EXECUTE
-				format( 'select ST_EstimatedExtent('''||schema||''','''||space_id||''', ''geo'')') INTO bboxx;
+			IF (SELECT relkind FROM pg_class WHERE oid = to_regclass(format('%I.%I', schema, space_id))) = 'p' THEN
+				/** A partitioned table has no storage of its own: combine the estimated extents of its leaves (NULL without statistics).
+				    ST_Extent skips the NULLs. A filter on the extent would be pushed down to the scan of pg_class and call
+				    ST_EstimatedExtent for tables without the column geo. */
+				SELECT ST_Extent(e::geometry) INTO bboxx FROM (
+					SELECT ST_EstimatedExtent(n.nspname, c.relname, 'geo') AS e
+					FROM xyz_tree_leaves(to_regclass(format('%I.%I', schema, space_id))) l
+						JOIN pg_class c ON c.oid = l
+						JOIN pg_namespace n ON n.oid = c.relnamespace
+				) leaf_extents;
+			ELSE
+				EXECUTE
+					format( 'select ST_EstimatedExtent('''||schema||''','''||space_id||''', ''geo'')') INTO bboxx;
+			END IF;
 			IF bboxx IS NOT NULL THEN
 				RETURN bboxx;
 			END IF;
 		END IF;
 
 		/** IF we are here we cant get information via ST_EstimatedExtent so we are using a sample of the data */
+		leaf_samplecnt := xyz_tree_sample_rows(format('%I.%I', schema, space_id)::regclass, tablesamplecnt);
 		EXECUTE
 			format( 'select ST_Extent(geo) '
-				||' FROM '||quote_ident(schema)||'.'||quote_ident(space_id)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
+				||' FROM '||quote_ident(schema)||'.'||quote_ident(space_id)||' TABLESAMPLE SYSTEM_ROWS('||leaf_samplecnt||') '
 			) INTO bboxx;
 
 		IF bboxx IS NULL THEN
@@ -752,6 +767,8 @@ $BODY$
 	DECLARE
 		/** used for big-spaces and get filled via pg_class */
 		estimate_cnt bigint;
+		/** the n of SYSTEM_ROWS(n), per leaf of a partitioned table */
+		leaf_samplecnt integer;
 
 		/** list of indexes which are already available in the space */
 		idxlist jsonb;
@@ -786,28 +803,33 @@ $BODY$
 					|| '			GROUP BY propkey ORDER by propkey,count DESC '
 					|| ') C';
 		ELSE
-			SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = format('%I.%I', $1, $2)::regclass;
+			estimate_cnt := xyz_tree_reltuples(format('%I.%I', $1, $2)::regclass);
+			leaf_samplecnt := xyz_tree_sample_rows(format('%I.%I', $1, $2)::regclass, tablesamplecnt);
 
+			/** SYSTEM_ROWS(n) returns up to n rows per leaf of a partitioned table, so the sample takes xyz_tree_sample_rows() rows per leaf,
+			    about tablesamplecnt rows in total. The counts are scaled by the rows of the sample. */
 			RETURN QUERY EXECUTE
-				'SELECT DISTINCT ON(propkey) * FROM (  '
+				'WITH sample AS MATERIALIZED ( '
+				|| '	SELECT jsondata FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||leaf_samplecnt||') '
+				|| '), sample_size AS ( SELECT GREATEST(COUNT(*), 1) AS n FROM sample ) '
+				|| 'SELECT DISTINCT ON(propkey) * FROM (  '
 				|| '	SELECT propkey, '
-				|| '		(SELECT TRUNC(((COUNT(*)/1000::real) * '||estimate_cnt||')::numeric, 0)::BIGINT as count '
-				|| '			FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
-				|| '			WHERE jsondata#> xyz_property_path_to_array(''properties.''||propkey)  IS NOT NULL), '
+				|| '		(SELECT TRUNC(((COUNT(*) FILTER (WHERE jsondata#> xyz_property_path_to_array(''properties.''||propkey)  IS NOT NULL) '
+				|| '				/ GREATEST(COUNT(*), 1)::real) * '||estimate_cnt||')::numeric, 0)::BIGINT as count '
+				|| '			FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||leaf_samplecnt||')), '
 				|| '		true as searchable, '
-				|| '		(SELECT * from xyz_property_datatype('''||schema||''','''||spaceid||''',propkey,'||tablesamplecnt||')) as datatype '
+				|| '		(SELECT * from xyz_property_datatype('''||schema||''','''||spaceid||''',propkey,'||leaf_samplecnt||')) as datatype '
 				|| '	   FROM( '
 				|| '		select distinct split_part(idx_property,'','',1) as propkey from xyz_index_list_all_available('''||schema||''','''||spaceid||''') '
 				|| '			WHERE src IN (''a'',''m'', ''o'') '
 				|| '	   ) B group by propkey '
 				|| '	UNION '
 				|| '	SELECT  propkey, '
-				|| '		TRUNC(((COUNT(*)/1000::real) * '||estimate_cnt||')::numeric, 0)::BIGINT as count, '
+				|| '		TRUNC(((COUNT(*)/(SELECT n FROM sample_size)::real) * '||estimate_cnt||')::numeric, 0)::BIGINT as count, '
 				|| '		(SELECT '''||idxlist||''' @>  to_jsonb(propkey)) as searchable, '
-				|| '		(SELECT * from xyz_property_datatype('''||schema||''','''||spaceid||''',propkey,'||tablesamplecnt||')) as datatype '
+				|| '		(SELECT * from xyz_property_datatype('''||schema||''','''||spaceid||''',propkey,'||leaf_samplecnt||')) as datatype '
 				|| '			FROM( '
-				|| '				SELECT jsonb_object_keys(jsondata->''properties'') as propkey '
-				|| '				FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
+				|| '				SELECT jsonb_object_keys(jsondata->''properties'') as propkey FROM sample '
 				|| '		) A WHERE propkey!=''@ns:com:here:xyz'' '
 				|| '			GROUP BY propkey ORDER by propkey,count DESC '
 				|| ') C';
@@ -819,17 +841,25 @@ $BODY$
 ------------------------------------------------
 CREATE OR REPLACE FUNCTION xyz_is_space_table(schema TEXT, tableName TEXT) RETURNS BOOLEAN AS
 $BODY$
+DECLARE
+    rel REGCLASS;
 BEGIN
-    -- TODO: Improve this function to not rely on the table's name anymore
     IF length(tableName) < 6 THEN
         RETURN TRUE;
     END IF;
+    rel := to_regclass(format('%I.%I', schema, tableName));
+    IF rel IS NOT NULL THEN
+        -- The head and the history partitions of a space table and the partitions of a partitioned head are partitions
+        RETURN tableName != 'spatial_ref_sys' AND -- It's the spatial reference system table fro postGIS (system table)
+               NOT (SELECT relispartition FROM pg_class WHERE oid = rel);
+    END IF;
+    -- A table which does not exist is judged by its name
     RETURN tableName != 'spatial_ref_sys' AND -- It's the spatial reference system table fro postGIS (system table)
            substring(tableName, length(tableName) - 4) != '_head' AND -- It's a HEAD partition
            tableName  !~ '.+\_p[0-9]'; -- It's a history partition
 END
 $BODY$
-LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE;
+LANGUAGE plpgsql STABLE PARALLEL SAFE;
 ------------------------------------------------
 ------------------------------------------------
 CREATE OR REPLACE FUNCTION xyz_statistic_all_spaces(
@@ -1234,6 +1264,8 @@ $BODY$
 	DECLARE
 		/** used for big-spaces and get filled via pg_class */
 		estimate_cnt bigint;
+		/** the n of SYSTEM_ROWS(n), per leaf of a partitioned table */
+		leaf_samplecnt integer;
 
 		/** list of indexes which are already available in the space */
 		idxlist jsonb;
@@ -1254,15 +1286,20 @@ $BODY$
 				|| ' 	) a '
 				|| 'WHERE key!=''@ns:com:here:xyz'' GROUP BY key ORDER by count DESC, key';
 		ELSE
-			SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = format('%I.%I', $1, $2)::regclass;
+			estimate_cnt := xyz_tree_reltuples(format('%I.%I', $1, $2)::regclass);
+			leaf_samplecnt := xyz_tree_sample_rows(format('%I.%I', $1, $2)::regclass, tablesamplecnt);
 
+			/** SYSTEM_ROWS(n) returns up to n rows per leaf of a partitioned table, so the sample takes xyz_tree_sample_rows() rows per leaf,
+			    about tablesamplecnt rows in total. The counts are scaled by the rows of the sample. */
 			RETURN QUERY EXECUTE
-				'SELECT  key, '
-				|| '	 TRUNC(((COUNT(key)/'||tablesamplecnt||'::real)* '||estimate_cnt||')::numeric, 0)::INTEGER as count, '
+				'WITH sample AS MATERIALIZED ( '
+				|| '	SELECT jsondata FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||leaf_samplecnt||') '
+				|| '), sample_size AS ( SELECT GREATEST(COUNT(*), 1) AS n FROM sample ) '
+				|| 'SELECT  key, '
+				|| '	 TRUNC(((COUNT(key)/(SELECT n FROM sample_size)::real)* '||estimate_cnt||')::numeric, 0)::INTEGER as count, '
 				|| '	 (SELECT position(key in '''||idxlist||''') > 0) as searchable '
 				|| 'FROM( '
-				|| '	SELECT jsonb_object_keys(jsondata->''properties'') as key '
-				|| '		FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
+				|| '	SELECT jsonb_object_keys(jsondata->''properties'') as key FROM sample '
 				|| ' 	) a '
 				|| 'WHERE key!=''@ns:com:here:xyz'' GROUP BY key ORDER by count DESC, key ';
 		END IF;
@@ -1295,6 +1332,8 @@ $BODY$
 	DECLARE
 		/** used for big-spaces and get filled via pg_class */
 		estimate_cnt bigint;
+		/** the n of SYSTEM_ROWS(n), per leaf of a partitioned table */
+		leaf_samplecnt integer;
 	BEGIN
 		IF samplecnt is NULL THEN
 			RETURN QUERY EXECUTE
@@ -1306,14 +1345,19 @@ $BODY$
 				|| ' 	) a '
 				|| 'GROUP BY tag ORDER by count DESC, tag';
 		ELSE
-			SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = format('%I.%I', $1, $2)::regclass;
+			estimate_cnt := xyz_tree_reltuples(format('%I.%I', $1, $2)::regclass);
+			leaf_samplecnt := xyz_tree_sample_rows(format('%I.%I', $1, $2)::regclass, samplecnt);
 
+			/** SYSTEM_ROWS(n) returns up to n rows per leaf of a partitioned table, so the sample takes xyz_tree_sample_rows() rows per leaf,
+			    about samplecnt rows in total. The counts are scaled by the rows of the sample. */
 			RETURN QUERY EXECUTE
-				'SELECT  tag, '
-				|| '	 TRUNC(((COUNT(tag)/'||samplecnt||'::real)* '||estimate_cnt||')::numeric, 0)::INTEGER as count '
+				'WITH sample AS MATERIALIZED ( '
+				|| '	SELECT jsondata FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||leaf_samplecnt||') '
+				|| '), sample_size AS ( SELECT GREATEST(COUNT(*), 1) AS n FROM sample ) '
+				|| 'SELECT  tag, '
+				|| '	 TRUNC(((COUNT(tag)/(SELECT n FROM sample_size)::real)* '||estimate_cnt||')::numeric, 0)::INTEGER as count '
 				|| 'FROM( '
-				|| '	SELECT jsonb_array_elements(jsondata->''properties''->''@ns:com:here:xyz''->''tags'') as tag '
-				|| '		FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||samplecnt||') '
+				|| '	SELECT jsonb_array_elements(jsondata->''properties''->''@ns:com:here:xyz''->''tags'') as tag FROM sample '
 				|| ' 	) a '
 				|| 'GROUP BY tag ORDER by count DESC, tag';
 		END IF;
@@ -1386,6 +1430,10 @@ $BODY$
 	*   bbox			- bbox in which the space objects are located
 	*   searchable		- ALL | PARTIAL
 	*/
+	DECLARE
+		/** the n of SYSTEM_ROWS(n) of the geometry types, per leaf of a partitioned table; the functions called below convert
+		    tablesamplecnt themselves */
+		leaf_samplecnt integer := xyz_tree_sample_rows(format('%I.%I', schema, spaceid)::regclass, tablesamplecnt);
 
 	BEGIN
 		RETURN QUERY EXECUTE
@@ -1396,10 +1444,10 @@ $BODY$
 			||'	format(''{"value": %s, "estimated" : true}'', count)::jsonb as count,  '
 			||'	format(''{"value": "%s", "estimated" : true}'', bbox)::jsonb as bbox,  '
 			||'	prop->>''searchable'' as searchable  FROM ('
-			||'	SELECT pg_total_relation_size('||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||') AS tablesize, '
+			||'	SELECT xyz_tree_total_relation_size('||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||') AS tablesize, '
 			||'	(SELECT jsonb_agg(type) as geometryTypes from ('
 			||'		SELECT distinct xyz_geotype(geo) as type '
-			||'			FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||tablesamplecnt||') '
+			||'			FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' TABLESAMPLE SYSTEM_ROWS('||leaf_samplecnt||') '
 			||'		) geo_type '
 			||'	), '
 			||'	(select format(''{"searchable": "%s", "properties" : %s}'',searchable, COALESCE (properties,''[]''))::jsonb '
@@ -1426,7 +1474,7 @@ $BODY$
 			||'			select * FROM xyz_tag_statistic('''||schema||''','''||spaceid||''', '||tablesamplecnt||') '
 			||'		) as tag_stat '
 			||'	),'
-			||'	reltuples AS count, '
+			||'	xyz_tree_reltuples('||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||'::regclass)::REAL AS count, '
 			||' (SELECT xyz_space_bbox('''||schema||''','''||spaceid||''', '||tablesamplecnt||')) AS bbox '
 			||'		FROM pg_class '
 			||'	WHERE oid='||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||'::regclass) A';
@@ -1492,7 +1540,7 @@ $BODY$
 			RETURN;
 		END IF;
 
-		SELECT reltuples into estimate_cnt FROM pg_class WHERE oid = format('%I.%I', $1, xyz_get_head_table(schema, spaceid))::regclass;
+		estimate_cnt := xyz_tree_reltuples(format('%I.%I', $1, xyz_get_head_table(schema, spaceid))::regclass);
 
 		IF estimate_cnt > big_space_threshold THEN
 			RETURN QUERY EXECUTE 'select * from xyz_statistic_xl_space('''||schema||''', ''' || xyz_get_head_table(schema, spaceid) || ''' , '||tablesamplecnt||')';
@@ -1613,7 +1661,7 @@ $BODY$
 			||'	format(''{"value": %s, "estimated" : false}'', count)::jsonb as count,  '
 			||'	format(''{"value": "%s", "estimated" : false}'', bbox)::jsonb as bbox,  '
 			||'	''ALL''::text AS searchable  FROM ('
-			||'		SELECT pg_total_relation_size('||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||') AS tablesize, '
+			||'		SELECT xyz_tree_total_relation_size('||quote_literal(quote_ident(schema)||'.'||quote_ident(spaceid))||') AS tablesize, '
 			||'		(SELECT jsonb_agg(type) as geometryTypes from ( '
 			||'			SELECT distinct xyz_geotype(geo) as type '
 			||'				FROM '||quote_ident(schema)||'.'||quote_ident(spaceid)||' '
@@ -2261,10 +2309,7 @@ DECLARE
     minRangeMin BIGINT;
 BEGIN
     -- Get range-min value of the oldest history partition
-    minRangeMin := (WITH partition_ranges as (
-        SELECT substring(pg_get_expr(relpartbound, oid, true), 19) as range_expression
-            FROM pg_class WHERE relname LIKE tableName || '_p%' AND relkind = 'r'
-    ) SELECT min(substring(range_expression, 0, position('''' IN range_expression))::BIGINT) FROM partition_ranges);
+    minRangeMin := (SELECT min(range_min) FROM xyz_history_partitions(format('%I.%I', schema, tableName)::REGCLASS));
 
     -- Drop according partitions
     FOR partitionNo IN (minRangeMin / partitionSize)..((minVersion + 1) / partitionSize - 1) LOOP

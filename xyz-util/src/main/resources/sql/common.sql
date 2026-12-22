@@ -205,14 +205,14 @@ BEGIN
 	--min_version is always 0 here, the Hub computes the real lower bound (see FeatureTaskHandler)
 	IF space_ext_table IS NULL THEN
 		EXECUTE format(
-		    'SELECT 0::BIGINT, MAX(version), pg_total_relation_size(%1$L) FROM %1$s',
+		    'SELECT 0::BIGINT, MAX(version), xyz_tree_total_relation_size(%1$L) FROM %1$s',
 		    space_table
 		) INTO min_version, max_version, table_size;
 
 		RETURN QUERY SELECT table_size, A.table_count, A.is_estimated, min_version, max_version
 		FROM fetch_table_count(space_table) A;
 	ELSE
-		EXECUTE format('SELECT 0::BIGINT, MAX(version), pg_total_relation_size(%1$L) FROM %1$s',
+		EXECUTE format('SELECT 0::BIGINT, MAX(version), xyz_tree_total_relation_size(%1$L) FROM %1$s',
 			(CASE context
 				WHEN 'SUPER' THEN space_ext_table
 				ELSE space_table
@@ -225,7 +225,7 @@ BEGIN
 		    WHEN 'EXTENSION' THEN RETURN QUERY SELECT table_size, A.table_count, A.is_estimated, min_version, max_version
 				FROM fetch_table_count(space_table) A;
 		    WHEN 'DEFAULT' THEN
-				table_size = table_size + pg_total_relation_size(space_ext_table);
+				table_size = table_size + xyz_tree_total_relation_size(space_ext_table);
 				RETURN QUERY
 					SELECT table_size, SUM(C.table_count)::BIGINT, BOOL_OR(C.is_estimated), min_version, max_version
 					FROM(
@@ -252,7 +252,8 @@ CREATE OR REPLACE FUNCTION fetch_table_count(
 RETURNS TABLE(table_count bigint, is_estimated boolean) AS
 $BODY$
 BEGIN
-	SELECT reltuples INTO table_count FROM pg_class WHERE oid = space_table;
+	--Summed over the leaves, so that it stays current for a partitioned head, which autovacuum never analyzes
+	table_count := xyz_tree_reltuples(space_table);
 
 	--TODO: table_count = -1 => limit query runtime to max 2sec
 
@@ -310,6 +311,41 @@ LANGUAGE sql STABLE STRICT
 PARALLEL SAFE;
 
 /**
+ * Returns the n of TABLESAMPLE SYSTEM_ROWS(n) for a sample of about sample_rows rows of a table in total.
+ * SYSTEM_ROWS(n) returns up to n rows from each leaf of a partitioned table, so this is sample_rows divided by the number of
+ * leaves, rounded up. For a table which is neither partitioned nor a partition, or a partition without partitions of its own,
+ * it is sample_rows.
+ */
+CREATE OR REPLACE FUNCTION xyz_tree_sample_rows(rel REGCLASS, sample_rows INTEGER) RETURNS INTEGER AS
+$BODY$
+    SELECT ceil(sample_rows::NUMERIC / GREATEST(count(*), 1))::INTEGER FROM xyz_tree_leaves(rel);
+$BODY$
+LANGUAGE sql STABLE STRICT
+PARALLEL SAFE;
+
+/**
+ * Returns the basis of a row count estimate from the planner statistics of a table (e.g. reltuples * selectivity of a bbox), as one
+ * row: the leaf of its partition tree with the most rows, and the rows of all its leaves.
+ * The leaves of a hash-partitioned head split the rows by a hash of the id, so every leaf has the same spatial distribution, and
+ * the selectivity of one leaf stands for all of them. A partitioned table has no statistics of its own.
+ * Unlike xyz_tree_reltuples(), a leaf which was never analyzed counts as empty, as it does in a sum of per-leaf estimates; the rows
+ * are -1 ("unknown") only if no leaf was analyzed or if there is no leaf.
+ * For a table without partitions, this is the table itself and its own reltuples. A partitioned table without partitions
+ * returns itself and -1.
+ */
+CREATE OR REPLACE FUNCTION xyz_tree_estimation_basis(rel REGCLASS) RETURNS TABLE(leaf REGCLASS, reltuples DOUBLE PRECISION) AS
+$BODY$
+    SELECT COALESCE(l.leaf, rel), r.reltuples
+    FROM (SELECT CASE WHEN count(*) = 0 OR bool_and(c.reltuples < 0) THEN -1
+                      ELSE sum(GREATEST(c.reltuples, 0)::DOUBLE PRECISION) END AS reltuples
+          FROM xyz_tree_leaves(rel) t JOIN pg_class c ON c.oid = t) r
+      LEFT JOIN LATERAL (SELECT c.oid::REGCLASS AS leaf FROM xyz_tree_leaves(rel) t JOIN pg_class c ON c.oid = t
+                         ORDER BY c.reltuples DESC, c.oid LIMIT 1) l ON true;
+$BODY$
+LANGUAGE sql STABLE STRICT
+PARALLEL SAFE;
+
+/**
  * Lists the hash partitions of a hash-partitioned table (e.g. a hash-partitioned head), ordered by remainder.
  * Returns no row for any other table. Works on a detached head as well.
  */
@@ -321,6 +357,24 @@ $BODY$
       CROSS JOIN LATERAL regexp_match(pg_get_expr(c.relpartbound, c.oid),
           '^FOR VALUES WITH \(modulus (\d+), remainder (\d+)\)$') bound
     WHERE i.inhparent = head AND bound IS NOT NULL
+    ORDER BY 2;
+$BODY$
+LANGUAGE sql STABLE STRICT
+PARALLEL SAFE;
+
+/**
+ * Lists the history partitions of a space table (the root), ordered by the lower bound of their version range.
+ * These are the direct range partitions of the root whose upper bound is a number. The head partition's upper bound is
+ * MAXVALUE, so it is never listed, and neither is any partition of the head.
+ */
+CREATE OR REPLACE FUNCTION xyz_history_partitions(root REGCLASS) RETURNS TABLE(partition REGCLASS, range_min BIGINT, range_max BIGINT) AS
+$BODY$
+    SELECT c.oid::REGCLASS, bound[1]::BIGINT, bound[2]::BIGINT
+    FROM pg_inherits i
+      JOIN pg_class c ON c.oid = i.inhrelid
+      CROSS JOIN LATERAL regexp_match(pg_get_expr(c.relpartbound, c.oid),
+          '^FOR VALUES FROM \(''(-?\d+)''\) TO \(''(-?\d+)''\)$') bound
+    WHERE i.inhparent = root AND bound IS NOT NULL
     ORDER BY 2;
 $BODY$
 LANGUAGE sql STABLE STRICT

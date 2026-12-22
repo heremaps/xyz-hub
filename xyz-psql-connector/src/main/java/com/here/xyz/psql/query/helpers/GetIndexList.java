@@ -96,10 +96,10 @@ public class GetIndexList extends QueryRunner<String, List<String>> {
           from xyz_index_list_all_available( #{schema},#{table} )
           where true and
           #{threshold} <=
-          ( select sum( coalesce( c.reltuples::bigint, 0 ) )
+          ( select sum( coalesce( xyz_tree_reltuples( x.r )::bigint, 0 ) )
             from unnest( #{headTables}::text[] ) t(n)
-            join pg_class c on c.oid = to_regclass( format( '%I.%I', #{schema}::text, t.n ) )
-            where c.relkind = 'r'
+            cross join lateral ( select to_regclass( format( '%I.%I', #{schema}::text, t.n ) ) r ) x
+            where x.r is not null
           )
          ) o
         ),

@@ -117,17 +117,14 @@ public class GetFeaturesByBBoxTweaked<E extends GetFeaturesByBBoxEvent, R extend
     super.handleFeature(rs, result);
   }
 
-  static private boolean isVeryLargeSpace( String rTuples )
+  /**
+   * @param headTuples The estimated row count of the head, summed over its leaves if it is partitioned (-1 if unknown),
+   *  see {@link SamplingStrengthEstimation#headTuples}
+   * @return Whether the head has 350M rows or more
+   */
+  static boolean isVeryLargeSpace( long headTuples )
   { long tresholdVeryLargeSpace = 350000000L; // 350M Objects
-
-    if( rTuples == null ) return false;
-
-    String[] a = rTuples.split("~");
-    if(a[0] == null) return false;
-
-    try{ return tresholdVeryLargeSpace <= Long.parseLong(a[0]); } catch( NumberFormatException ignored){}
-
-    return false;
+    return tresholdVeryLargeSpace <= headTuples;
   }
 
   public static Map<String, Object> getTweakParams(GetFeaturesByBBoxEvent event) {
@@ -179,7 +176,7 @@ public class GetFeaturesByBBoxTweaked<E extends GetFeaturesByBBoxEvent, R extend
 
     HashMap<String, Object> hmap = new HashMap<>();
 
-    hmap.put("sortByHashedValue", isVeryLargeSpace(estimationResult.rTuples));
+    hmap.put("sortByHashedValue", isVeryLargeSpace(estimationResult.headTuples));
 
     boolean bDefaultSelectionHandling = (tweakParams.get(TweaksSQL.ENSURE_DEFAULT_SELECTION) == Boolean.TRUE );
 

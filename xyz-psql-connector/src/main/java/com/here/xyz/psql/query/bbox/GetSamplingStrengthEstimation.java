@@ -20,6 +20,7 @@
 package com.here.xyz.psql.query.bbox;
 
 import static com.here.xyz.psql.query.GetFeaturesByBBox.getTileFromBbox;
+import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.HEAD_TABLE_SUFFIX;
 import static com.here.xyz.util.db.pg.XyzSpaceTableHelper.SCHEMA;
 
 import com.here.xyz.connectors.ErrorResponseException;
@@ -43,12 +44,16 @@ public class GetSamplingStrengthEstimation<E extends GetFeaturesByBBoxEvent> ext
   private static String
    requestedTileBoundsSql = DhString.format("ST_MakeEnvelope(%%.%1$df,%%.%1$df,%%.%1$df,%%.%1$df, 4326)", 14 /*GEOMETRY_DECIMAL_DIGITS*/);
   private static TupleTime tTime = new TupleTime();
+  //Per child of the root (the head and the history partitions): the rows of all its leaves and the leaf with the most rows, whose
+  //selectivity stands for all leaves of a hash-partitioned head (xyz_tree_estimation_basis)
   private static String estWithPgClass = "   select i.schema, i.space, i.colname, "
      + "          t.tile, t.tid, "
      + "          true as bstats, "
-     + "          coalesce(c2.relname, c1.relname) as tblname, "
-     + "          coalesce( c2.reltuples, c1.reltuples ) reltuples "
-     + "   from indata i, unnest( i.tiles) with ordinality t(tile,tid), pg_class c1 left join pg_inherits pm on ( c1.oid = pm.inhparent ) left join pg_class c2 on ( c2.oid = pm.inhrelid ) "
+     //A subquery by oid, as a join could make the planner scan all of pg_class
+     + "          ( select lc.relname from pg_class lc where lc.oid = b.leaf ) as tblname, "
+     + "          b.reltuples as reltuples "
+     + "   from indata i, unnest( i.tiles) with ordinality t(tile,tid), pg_class c1 left join pg_inherits pm on ( c1.oid = pm.inhparent ) "
+     + "   cross join lateral xyz_tree_estimation_basis( coalesce( pm.inhrelid, c1.oid )::regclass ) b "
      + "   where c1.oid = format('%s.%s',i.schema,i.space)::regclass";
   private static String estWithoutPgClass = "   select i.schema, i.space, i.colname, "
      + "          t.tile, t.tid, "
@@ -64,12 +69,17 @@ public class GetSamplingStrengthEstimation<E extends GetFeaturesByBBoxEvent> ext
      + "   from iindata ii "
      + "   group by tid "
      + " ) "
-     + " SELECT max(estim)::INTEGER AS rcount, max(rtup) AS rtuples FROM iiidata ";
-  private String rTuples;
+     + " SELECT max(estim)::INTEGER AS rcount, max(rtup) AS rtuples, %3$s AS headtuples FROM iiidata ";
+  //The rows of the head: of a single head its own reltuples, of a partitioned head the sum over its leaves (-1 if one was never analyzed)
+  private static String headTuplesSql =
+      "xyz_tree_reltuples( coalesce( to_regclass('${schema}.${headPartition}'), '${schema}.${headTable}'::regclass ) )::BIGINT";
+  private TableTuples tableTuples;
   private String tableCacheKey;
 
+  private record TableTuples(String rTuples, long headTuples) {}
+
   private static class TupleTime {
-    private static Map<String, String> rTuplesMap = new ConcurrentHashMap<>();
+    private static Map<String, TableTuples> rTuplesMap = new ConcurrentHashMap<>();
     private long expireTs = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(15);
     private boolean expired() {
       return System.currentTimeMillis() > expireTs;
@@ -86,9 +96,9 @@ public class GetSamplingStrengthEstimation<E extends GetFeaturesByBBoxEvent> ext
     if (tTime.expired())
       tTime = new TupleTime();
     tableCacheKey = getSchema() + "." + getDefaultTable(event);
-    rTuples = TupleTime.rTuplesMap.get(tableCacheKey);
+    tableTuples = TupleTime.rTuplesMap.get(tableCacheKey);
 
-    return buildEstimateSamplingStrengthQuery(event, event.getBbox(), rTuples);
+    return buildEstimateSamplingStrengthQuery(event, event.getBbox(), tableTuples == null ? null : tableTuples.rTuples());
   }
 
   @Override
@@ -96,11 +106,12 @@ public class GetSamplingStrengthEstimation<E extends GetFeaturesByBBoxEvent> ext
     if (rs.next()) {
       SamplingStrengthEstimation result = new SamplingStrengthEstimation();
       result.rCount = rs.getInt("rcount");
-      if (rTuples == null) {
-        rTuples = rs.getString("rtuples");
-        TupleTime.rTuplesMap.put(tableCacheKey, rTuples);
+      if (tableTuples == null) {
+        tableTuples = new TableTuples(rs.getString("rtuples"), rs.getLong("headtuples"));
+        TupleTime.rTuplesMap.put(tableCacheKey, tableTuples);
       }
-      result.rTuples = rTuples;
+      result.rTuples = tableTuples.rTuples();
+      result.headTuples = tableTuples.headTuples();
       return result;
     }
     throw new RuntimeException("No values were returned for SamplingStrengthEstimation");
@@ -108,6 +119,10 @@ public class GetSamplingStrengthEstimation<E extends GetFeaturesByBBoxEvent> ext
 
   public static class SamplingStrengthEstimation {
     public String rTuples;
+    /**
+     * The estimated row count of the head, summed over its leaves if it is partitioned; -1 if unknown
+     */
+    public long headTuples;
     public int rCount;
   }
 
@@ -143,9 +158,12 @@ public class GetSamplingStrengthEstimation<E extends GetFeaturesByBBoxEvent> ext
       sb.append((flag++ > 0 ? "," : "") + DhString.format(requestedTileBoundsSql, b.minLon(), b.minLat(), b.maxLon(), b.maxLat()));
 
     String estimateSubSql = relTuples == null ? estWithPgClass : DhString.format(estWithoutPgClass, relTuples);
+    //The head's rows are cached together with relTuples
+    String headTuplesSubSql = relTuples == null ? headTuplesSql : "NULL::BIGINT";
 
-    return new SQLQuery(DhString.format(estimateCountByBboxesSql, sb.toString(), estimateSubSql))
+    return new SQLQuery(DhString.format(estimateCountByBboxesSql, sb.toString(), estimateSubSql, headTuplesSubSql))
         .withVariable(SCHEMA, getSchema())
-        .withVariable("headTable", getDefaultTable((E) event));
+        .withVariable("headTable", getDefaultTable((E) event))
+        .withVariable("headPartition", getDefaultTable((E) event) + HEAD_TABLE_SUFFIX);
   }
 }
