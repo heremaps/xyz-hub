@@ -34,10 +34,15 @@ time is mostly the image build.
 
 ```
 xyz-models ──┐
-             ├─> xyz-util ─> xyz-psql-connector ─> xyz-job-steps ─> xyz-job-service ─> xyz-hub-service ─> xyz-hub-test
-xyz-connectors ┘     │                                                                  ▲
-                     └─> xyz-iceberg-connector ─────────────────────────────────────────┘
+             ├─> xyz-util ─> xyz-service-commons ─> xyz-psql-connector ─> xyz-job-steps ─> xyz-job-service ─> xyz-hub-service ─> xyz-hub-test
+xyz-connectors ┘     │                                                                                        ▲
+                     └─> xyz-iceberg-connector ───────────────────────────────────────────────────────────────┘
 ```
+
+`xyz-util` holds the plain helpers without Vert.x, for libraries and batch jobs as well; a maven-enforcer
+`bannedDependencies` rule fails its build on any `io.vertx` dependency. The Vert.x-based service code (`Core`,
+`BaseHttpServerVerticle`, `Api`, `Async`, `LogUtil`, the async web clients, the OpenAPI helpers) is in
+`xyz-service-commons`, in the same packages.
 
 `xyz-hub-service` depends on `xyz-job-service`, not the reverse. Apart from the first two modules, only
 `xyz-iceberg-connector` builds next to the main chain, so `mvn -T` gains little.

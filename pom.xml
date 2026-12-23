@@ -52,6 +52,7 @@
     <module>xyz-psql-connector</module>
     <module>xyz-iceberg-connector</module>
     <module>xyz-util</module>
+    <module>xyz-service-commons</module>
     <module>xyz-jobs</module>
   </modules>
 
@@ -267,6 +268,11 @@
       <dependency>
         <groupId>${project.groupId}</groupId>
         <artifactId>xyz-util</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>${project.groupId}</groupId>
+        <artifactId>xyz-service-commons</artifactId>
         <version>${project.version}</version>
       </dependency>
       <!--

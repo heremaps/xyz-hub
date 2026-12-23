@@ -233,6 +233,11 @@
       <groupId>${project.groupId}</groupId>
       <artifactId>xyz-util</artifactId>
     </dependency>
+    <!-- JsonObject in NLConnector -->
+    <dependency>
+      <artifactId>vertx-core</artifactId>
+      <groupId>io.vertx</groupId>
+    </dependency>
 
     <!-- Cache -->
     <dependency>

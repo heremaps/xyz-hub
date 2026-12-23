@@ -132,6 +132,33 @@
     </testResources>
     <plugins>
       <!--
+        xyz-util is used by libraries and batch jobs (e.g. on Spark) that must not get Vert.x. The Vert.x-based service code
+        lives in xyz-service-commons.
+      -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-enforcer-plugin</artifactId>
+        <version>3.5.0</version>
+        <executions>
+          <execution>
+            <id>ban-vertx</id>
+            <goals>
+              <goal>enforce</goal>
+            </goals>
+            <configuration>
+              <rules>
+                <bannedDependencies>
+                  <excludes>
+                    <exclude>io.vertx</exclude>
+                  </excludes>
+                  <message>xyz-util must not depend on Vert.x (also not transitively). Put Vert.x-based code into xyz-service-commons.</message>
+                </bannedDependencies>
+              </rules>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <!--
         Publish the test classes as a separate test-jar artifact.
         This makes the engine-agnostic FeatureWriter test framework
         (com.here.xyz.test.featurewriter.TestSuite / SpaceWriter and the SQL scenario suites)
@@ -165,24 +192,10 @@
   </build>
 
   <dependencies>
-    <!-- Vert.x -->
+    <!-- HttpResponseStatus of HttpException and DetailedHttpException, ByteBufAllocator of NettyDefaults -->
     <dependency>
-      <artifactId>vertx-core</artifactId>
-      <groupId>io.vertx</groupId>
-    </dependency>
-    <dependency>
-      <artifactId>vertx-config</artifactId>
-      <groupId>io.vertx</groupId>
-    </dependency>
-    <dependency>
-      <artifactId>vertx-web-validation</artifactId>
-      <groupId>io.vertx</groupId>
-    </dependency>
-    <!-- Only for the services that load OpenAPI contracts (MediaTypeRegistries), not for the lambdas that use xyz-util -->
-    <dependency>
-      <artifactId>vertx-openapi</artifactId>
-      <groupId>io.vertx</groupId>
-      <optional>true</optional>
+      <groupId>io.netty</groupId>
+      <artifactId>netty-codec-http</artifactId>
     </dependency>
 
     <!-- XYZ libraries -->

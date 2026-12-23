@@ -36,7 +36,6 @@ import com.here.xyz.models.geojson.implementation.Point;
 import com.here.xyz.models.geojson.implementation.Polygon;
 
 import com.here.xyz.util.service.BaseConfig;
-import com.here.xyz.util.service.BaseHttpServerVerticle;
 import java.util.List;
 
 /**
@@ -205,13 +204,8 @@ public class GeometryValidator {
         expandEnvelopeByPositions(part, envelope);
   }
 
-  public static void validateSpatialFilter(SpatialFilter spatialFilter) throws BaseHttpServerVerticle.ValidationException {
-    try {
-      GeometryValidator.validateGeometry(spatialFilter.getGeometry(), spatialFilter.getRadius());
-    }
-    catch (GeometryException e){
-      throw new BaseHttpServerVerticle.ValidationException(e.getMessage());
-    }
+  public static void validateSpatialFilter(SpatialFilter spatialFilter) throws GeometryException {
+    GeometryValidator.validateGeometry(spatialFilter.getGeometry(), spatialFilter.getRadius());
   }
 
   public static boolean isWorldBoundingBox(Geometry geometry) {

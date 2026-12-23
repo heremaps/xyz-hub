@@ -24,6 +24,7 @@ mvn -o clean verify -DskipTests=false        # everything, roughly 6 minutes
 | `xyz-models`, `xyz-connectors` | unit | nothing |
 | `xyz-iceberg-connector` | unit | nothing |
 | `xyz-hub-service` | unit | nothing |
+| `xyz-service-commons` | unit | nothing |
 | `xyz-psql-connector` | 15 ITs | postgres |
 | `xyz-util` | SQL FeatureWriter suites, SQL helpers | postgres |
 | `xyz-util` | `Hub*TestSuiteIT` | full stack |
@@ -39,7 +40,7 @@ Each needs everything the ones above it need.
 ### 1. Unit tests — nothing running
 
 ```bash
-mvn -o test -DskipTests=false -pl xyz-models,xyz-connectors,xyz-iceberg-connector,xyz-hub-service
+mvn -o test -DskipTests=false -pl xyz-models,xyz-connectors,xyz-iceberg-connector,xyz-service-commons,xyz-hub-service
 ```
 
 `IcebergConnectorLambdaHandlerTest` covers the Lambda entry point of the Iceberg connector. The `lambda` classifier jar it is deployed as comes from `mvn -DskipTests -pl xyz-iceberg-connector -am package`.
