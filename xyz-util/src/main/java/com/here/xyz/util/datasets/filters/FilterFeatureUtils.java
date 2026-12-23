@@ -23,7 +23,7 @@ import com.here.xyz.models.geojson.implementation.Feature;
 import com.here.xyz.models.geojson.implementation.Geometry;
 import com.here.xyz.util.geo.GeoTools;
 import com.here.xyz.util.geo.GeometryValidator;
-import com.here.xyz.util.service.BaseHttpServerVerticle.ValidationException;
+import com.here.xyz.util.geo.GeometryValidator.GeometryException;
 import com.jayway.jsonpath.JsonPath;
 import java.util.Collection;
 import java.util.Collections;
@@ -43,6 +43,12 @@ public class FilterFeatureUtils {
   private static final PreparedGeometryFactory GEOMETRY_FACTORY = new PreparedGeometryFactory();
 
   private FilterFeatureUtils() {
+  }
+
+  private static class ValidationException extends Exception {
+    ValidationException(String message, Exception cause) {
+      super(message, cause);
+    }
   }
 
   public static Collection<Feature> filterFeatures(Collection<Pair<Feature, Geometry>> featuresWithGeometries, Filters filters) {
@@ -99,7 +105,7 @@ public class FilterFeatureUtils {
       } catch (FactoryException | TransformException | org.geotools.api.referencing.operation.TransformException e) {
         logger.error("Encountered error when applying buffering using geotools in spatial filter: {}", e.getMessage());
         throw new IllegalArgumentException("Error applying buffer to spatial filter geometry", e);
-      } catch (ValidationException e) {
+      } catch (GeometryException e) {
         throw new IllegalArgumentException("Error validating spatial filter", e);
       }
     };

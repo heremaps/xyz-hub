@@ -22,7 +22,7 @@
   <parent>
     <groupId>com.here.xyz</groupId>
     <artifactId>xyz-jobs</artifactId>
-    <version>4.2.4-SNAPSHOT</version>
+    <version>4.3.0-SNAPSHOT</version>
   </parent>
 
   <name>XYZ Job Steps</name>
@@ -41,6 +41,10 @@
     <dependency>
       <groupId>${project.groupId}</groupId>
       <artifactId>xyz-util</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>${project.groupId}</groupId>
+      <artifactId>xyz-service-commons</artifactId>
     </dependency>
     <!--
       Provides the engine-agnostic FeatureWriter test framework

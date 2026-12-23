@@ -35,6 +35,7 @@ import com.here.xyz.models.hub.Ref;
 import com.here.xyz.responses.StatisticsResponse;
 import com.here.xyz.util.geo.GeoTools;
 import com.here.xyz.util.geo.GeometryValidator;
+import com.here.xyz.util.geo.GeometryValidator.GeometryException;
 import com.here.xyz.util.service.BaseHttpServerVerticle.ValidationException;
 import com.here.xyz.util.web.HubWebClient;
 import com.here.xyz.util.web.XyzWebClient.WebClientException;
@@ -106,7 +107,12 @@ public class ExportToFiles implements JobCompilationInterceptor {
     SpatialFilter spatialFilter = source.getFilters().getSpatialFilter();
 
     if (spatialFilter != null) {
-      GeometryValidator.validateSpatialFilter(spatialFilter);
+      try {
+        GeometryValidator.validateSpatialFilter(spatialFilter);
+      }
+      catch (GeometryException e) {
+        throw new ValidationException(e.getMessage());
+      }
       Geometry jtsGeometry = spatialFilter.getGeometry().getJTSGeometry();
 
       if (jtsGeometry != null && !jtsGeometry.isValid())

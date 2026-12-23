@@ -65,6 +65,7 @@ import com.here.xyz.responses.StatisticsResponse;
 import com.here.xyz.util.db.SQLQuery;
 import com.here.xyz.util.geo.GeoTools;
 import com.here.xyz.util.geo.GeometryValidator;
+import com.here.xyz.util.geo.GeometryValidator.GeometryException;
 import com.here.xyz.util.service.BaseHttpServerVerticle.ValidationException;
 import com.here.xyz.util.web.XyzWebClient.WebClientException;
 import java.io.IOException;
@@ -409,7 +410,12 @@ public class ExportSpaceToFiles extends TaskedSpaceBasedStep<ExportSpaceToFiles,
         throw new ValidationException("Invalid arguments! Geometry cant be null!");
 
       //Before the JTS conversion, so that the position count rejects an oversized filter first
-      GeometryValidator.validateSpatialFilter(spatialFilter);
+      try {
+        GeometryValidator.validateSpatialFilter(spatialFilter);
+      }
+      catch (GeometryException e) {
+        throw new ValidationException(e.getMessage());
+      }
       Geometry jtsGeometry = spatialFilter.getGeometry().getJTSGeometry();
 
       //Enhanced Check validation check of Geometry with JTS

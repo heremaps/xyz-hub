@@ -33,6 +33,7 @@ import com.here.xyz.hub.task.SubscriptionHandler;
 import com.here.xyz.models.filters.SpatialFilter;
 import com.here.xyz.models.hub.Subscription;
 import com.here.xyz.util.geo.GeometryValidator;
+import com.here.xyz.util.geo.GeometryValidator.GeometryException;
 import com.here.xyz.util.service.BaseHttpServerVerticle.ValidationException;
 import com.here.xyz.util.service.HttpException;
 import com.jayway.jsonpath.InvalidPathException;
@@ -207,7 +208,7 @@ public class SubscriptionApi extends SpaceBasedApi {
     if (spatialFilter != null) {
       try {
         GeometryValidator.validateSpatialFilter(spatialFilter);
-      } catch (ValidationException e) {
+      } catch (GeometryException e) {
         throw new HttpException(BAD_REQUEST, "Validation failed. Invalid spatial filter: " + e.getMessage());
       }
     }
