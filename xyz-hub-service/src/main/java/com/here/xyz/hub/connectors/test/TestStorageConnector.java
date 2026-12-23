@@ -62,6 +62,10 @@ import org.apache.commons.lang3.RandomStringUtils;
 public class TestStorageConnector extends StorageConnector {
   //NOTE: this is a special space ID. For it the connector will return a feature with a random id for each tile request.
   public static final String RANDOM_FEATURE_SPACE = "random_feature_test";
+  /**
+   * The prefix of the space IDs for which a search fails with {@code ILLEGAL_ARGUMENT}. A prefix, so that tests in parallel forks
+   * can each append their own suffix.
+   */
   public static final String ILLEGAL_ARGUMENT_SPACE = "illegal_argument_test";
   public static final String HUGE_RESPONSE_SPACE = "huge_response_test_";
   private static Feature sampleKBFeature = new Feature()
@@ -73,7 +77,7 @@ public class TestStorageConnector extends StorageConnector {
 
   @Override
   protected SuccessResponse processModifySpaceEvent(ModifySpaceEvent event) throws Exception {
-    if (RANDOM_FEATURE_SPACE.equals(event.getSpace()) || ILLEGAL_ARGUMENT_SPACE.equals(event.getSpace())
+    if (RANDOM_FEATURE_SPACE.equals(event.getSpace()) || event.getSpace().startsWith(ILLEGAL_ARGUMENT_SPACE)
         || event.getSpace().contains(HUGE_RESPONSE_SPACE))
       return new SuccessResponse();
 
@@ -142,7 +146,7 @@ public class TestStorageConnector extends StorageConnector {
 
   @Override
   protected FeatureCollection processSearchForFeaturesEvent(SearchForFeaturesEvent event) throws Exception {
-    if (ILLEGAL_ARGUMENT_SPACE.equals(event.getSpace()))
+    if (event.getSpace().startsWith(ILLEGAL_ARGUMENT_SPACE))
       throw new ErrorResponseException(ILLEGAL_ARGUMENT, "Invalid request parameters.");
 
     throw new ErrorResponseException(event.getStreamId(), XyzError.forValue(event.getSpace()), event.getSpace() + " message.");
