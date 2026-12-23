@@ -34,9 +34,11 @@ time is mostly the image build.
 
 ```
 xyz-models ──┐
-             ├─> xyz-util ─> xyz-service-commons ─> xyz-psql-connector ─> xyz-job-steps ─> xyz-job-service ─> xyz-hub-service ─> xyz-hub-test
-xyz-connectors ┘     │                                                                                        ▲
-                     └─> xyz-iceberg-connector ───────────────────────────────────────────────────────────────┘
+             ├─> xyz-util ─> xyz-psql-connector ─> xyz-job-steps ─> xyz-job-service ─> xyz-hub-service ─> xyz-hub-test
+xyz-connectors ┘     │  │                              ▲                                       ▲
+                     │  └─> xyz-service-commons ───────┘ (also used by xyz-job-service,        │
+                     │                                    xyz-hub-service and xyz-hub-test)    │
+                     └─> xyz-iceberg-connector ────────────────────────────────────────────────┘
 ```
 
 `xyz-util` holds the plain helpers without Vert.x, for libraries and batch jobs as well; a maven-enforcer
